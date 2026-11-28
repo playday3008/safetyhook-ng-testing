@@ -101,3 +101,20 @@ TEST_CASE("protect on a free range fails", "[memory]") {
     REQUIRE_FALSE(tok.has_value());
     REQUIRE(tok.error().code == shng::errc::failed_to_protect);
 }
+
+TEMPLATE_TEST_CASE("prepare then protect and write succeed",
+                   "[memory]",
+                   mem::win_nt,
+                   mem::win_nt_fallback,
+                   mem::win_write_process_memory,
+                   mem::win_nt_write) {
+    TestType::prepare();
+
+    const std::array<std::uint8_t, 1> original {0xC3};
+    auto                              code = shng::test::make_code(original);
+    REQUIRE(code.address() != 0);
+
+    const std::array<std::uint8_t, 1> patch {0x90};
+    REQUIRE(TestType::write(code.address(), patch).has_value());
+    REQUIRE(*reinterpret_cast<const std::uint8_t *>(code.address()) == 0x90);
+}

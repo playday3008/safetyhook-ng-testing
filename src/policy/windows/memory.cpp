@@ -40,6 +40,12 @@ namespace shng::memory {
             return reinterpret_cast<nt_write_fn>(resolve(g_nt_write, "NtWriteVirtualMemory"));
         }
 
+        void prepare_impl() {
+            os::info();
+            nt_protect_ptr();
+            nt_write_ptr();
+        }
+
         enum class backend : std::uint8_t { virt, nt, nt_then_virt };
 
         auto to_native(os::access prot) -> DWORD {
@@ -166,18 +172,19 @@ namespace shng::memory {
 
             std::uint32_t fail = 0;
             bool          ok   = true;
+            SIZE_T        done = 0;
             switch (w) {
                 case writer::copy:
                     std::memcpy(dst, bytes.data(), bytes.size());
+                    done = bytes.size();
                     break;
                 case writer::process: {
-                    SIZE_T done = 0;
-                    ok          = WriteProcessMemory(GetCurrentProcess(),
-                                                     dst,
-                                                     bytes.data(),
-                                                     bytes.size(),
-                                                     &done) != 0 &&
-                                  done == bytes.size();
+                    ok = WriteProcessMemory(GetCurrentProcess(),
+                                            dst,
+                                            bytes.data(),
+                                            bytes.size(),
+                                            &done) != 0 &&
+                         done == bytes.size();
                     if (!ok) {
                         fail = GetLastError();
                     }
@@ -189,7 +196,6 @@ namespace shng::memory {
                         ok = false;
                         break;
                     }
-                    SIZE_T     done   = 0;
                     const auto status = fn(GetCurrentProcess(),
                                            dst,
                                            const_cast<std::uint8_t *>(bytes.data()),
@@ -204,10 +210,12 @@ namespace shng::memory {
             }
 
             restore_impl(be, *tok);
+            if (done != 0) {
+                os::flush_icache(address, done);
+            }
             if (!ok) {
                 return make_error(errc::failed_to_write, address, fail);
             }
-            os::flush_icache(address, bytes.size());
             return {};
         }
     } // namespace
@@ -226,6 +234,10 @@ namespace shng::memory {
         return write_impl(backend::virt, writer::copy, address, bytes);
     }
 
+    void win_nt::prepare() {
+        prepare_impl();
+    }
+
     auto win_nt::protect(std::uintptr_t address, std::size_t size, os::access prot)
         -> std::expected<restore_token, error> {
         return protect_impl(backend::nt, address, size, prot);
@@ -238,6 +250,10 @@ namespace shng::memory {
     auto win_nt::write(std::uintptr_t address, std::span<const std::uint8_t> bytes)
         -> std::expected<void, error> {
         return write_impl(backend::nt, writer::copy, address, bytes);
+    }
+
+    void win_nt_fallback::prepare() {
+        prepare_impl();
     }
 
     auto win_nt_fallback::protect(std::uintptr_t address, std::size_t size, os::access prot)
@@ -254,6 +270,10 @@ namespace shng::memory {
         return write_impl(backend::nt_then_virt, writer::copy, address, bytes);
     }
 
+    void win_write_process_memory::prepare() {
+        prepare_impl();
+    }
+
     auto
         win_write_process_memory::protect(std::uintptr_t address, std::size_t size, os::access prot)
             -> std::expected<restore_token, error> {
@@ -268,6 +288,10 @@ namespace shng::memory {
         win_write_process_memory::write(std::uintptr_t address, std::span<const std::uint8_t> bytes)
             -> std::expected<void, error> {
         return write_impl(backend::nt_then_virt, writer::process, address, bytes);
+    }
+
+    void win_nt_write::prepare() {
+        prepare_impl();
     }
 
     auto win_nt_write::protect(std::uintptr_t address, std::size_t size, os::access prot)

@@ -25,6 +25,8 @@ namespace shng::memory {
 
     /// NtProtectVirtualMemory (resolved from ntdll once) plus memcpy.
     struct win_nt {
+        /// Resolves ntdll entry points outside any thread freeze. Call before freezing threads.
+        SHNG_API static void prepare();
         SHNG_API static auto protect(std::uintptr_t address, std::size_t size, os::access prot)
             -> std::expected<restore_token, error>;
         SHNG_API static void restore(const restore_token &token);
@@ -34,6 +36,8 @@ namespace shng::memory {
 
     /// Nt first, VirtualProtect when the Nt path is unavailable or fails. Platform default.
     struct win_nt_fallback {
+        /// Resolves ntdll entry points outside any thread freeze. Call before freezing threads.
+        SHNG_API static void prepare();
         SHNG_API static auto protect(std::uintptr_t address, std::size_t size, os::access prot)
             -> std::expected<restore_token, error>;
         SHNG_API static void restore(const restore_token &token);
@@ -43,6 +47,8 @@ namespace shng::memory {
 
     /// Protection through win_nt_fallback, bytes through WriteProcessMemory on the current process.
     struct win_write_process_memory {
+        /// Resolves ntdll entry points outside any thread freeze. Call before freezing threads.
+        SHNG_API static void prepare();
         SHNG_API static auto protect(std::uintptr_t address, std::size_t size, os::access prot)
             -> std::expected<restore_token, error>;
         SHNG_API static void restore(const restore_token &token);
@@ -52,6 +58,8 @@ namespace shng::memory {
 
     /// Protection through win_nt_fallback, bytes through NtWriteVirtualMemory.
     struct win_nt_write {
+        /// Resolves ntdll entry points outside any thread freeze. Call before freezing threads.
+        SHNG_API static void prepare();
         SHNG_API static auto protect(std::uintptr_t address, std::size_t size, os::access prot)
             -> std::expected<restore_token, error>;
         SHNG_API static void restore(const restore_token &token);
