@@ -1,5 +1,67 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+
+#include <expected>
+#include <span>
+
+#include <safetyhook-ng/config.hpp>
+#include <safetyhook-ng/error.hpp>
+#include <safetyhook-ng/os.hpp>
+#include <safetyhook-ng/policy/memory.hpp>
+
 /// Windows memory policies.
 
-namespace shng::memory {} // namespace shng::memory
+namespace shng::memory {
+    /// VirtualProtect plus memcpy.
+    struct win_virtual {
+        SHNG_API static auto protect(std::uintptr_t address, std::size_t size, os::access prot)
+            -> std::expected<restore_token, error>;
+        SHNG_API static void restore(const restore_token &token);
+        SHNG_API static auto write(std::uintptr_t address, std::span<const std::uint8_t> bytes)
+            -> std::expected<void, error>;
+    };
+
+    /// NtProtectVirtualMemory (resolved from ntdll once) plus memcpy.
+    struct win_nt {
+        SHNG_API static auto protect(std::uintptr_t address, std::size_t size, os::access prot)
+            -> std::expected<restore_token, error>;
+        SHNG_API static void restore(const restore_token &token);
+        SHNG_API static auto write(std::uintptr_t address, std::span<const std::uint8_t> bytes)
+            -> std::expected<void, error>;
+    };
+
+    /// Nt first, VirtualProtect when the Nt path is unavailable or fails. Platform default.
+    struct win_nt_fallback {
+        SHNG_API static auto protect(std::uintptr_t address, std::size_t size, os::access prot)
+            -> std::expected<restore_token, error>;
+        SHNG_API static void restore(const restore_token &token);
+        SHNG_API static auto write(std::uintptr_t address, std::span<const std::uint8_t> bytes)
+            -> std::expected<void, error>;
+    };
+
+    /// Protection through win_nt_fallback, bytes through WriteProcessMemory on the current process.
+    struct win_write_process_memory {
+        SHNG_API static auto protect(std::uintptr_t address, std::size_t size, os::access prot)
+            -> std::expected<restore_token, error>;
+        SHNG_API static void restore(const restore_token &token);
+        SHNG_API static auto write(std::uintptr_t address, std::span<const std::uint8_t> bytes)
+            -> std::expected<void, error>;
+    };
+
+    /// Protection through win_nt_fallback, bytes through NtWriteVirtualMemory.
+    struct win_nt_write {
+        SHNG_API static auto protect(std::uintptr_t address, std::size_t size, os::access prot)
+            -> std::expected<restore_token, error>;
+        SHNG_API static void restore(const restore_token &token);
+        SHNG_API static auto write(std::uintptr_t address, std::span<const std::uint8_t> bytes)
+            -> std::expected<void, error>;
+    };
+
+    static_assert(memory_policy<win_virtual>);
+    static_assert(memory_policy<win_nt>);
+    static_assert(memory_policy<win_nt_fallback>);
+    static_assert(memory_policy<win_write_process_memory>);
+    static_assert(memory_policy<win_nt_write>);
+} // namespace shng::memory

@@ -1,0 +1,103 @@
+#include <cstddef>
+#include <cstdint>
+
+#include <array>
+
+#include <catch2/catch_template_test_macros.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <safetyhook-ng/os.hpp>
+#include <safetyhook-ng/policy/memory.hpp>
+
+#include "support/code_buffer.hpp"
+
+namespace {
+    using shng::os::access;
+    namespace mem = shng::memory;
+
+    constexpr auto rx  = access::read | access::execute;
+    constexpr auto rwx = access::read | access::write | access::execute;
+
+    auto prot_at(std::uintptr_t address) -> access {
+        auto r = shng::os::query(address);
+        REQUIRE(r.has_value());
+        return r->prot;
+    }
+} // namespace
+
+TEMPLATE_TEST_CASE("memory policy writes RX code and restores protection",
+                   "[memory]",
+                   mem::win_virtual,
+                   mem::win_nt,
+                   mem::win_nt_fallback,
+                   mem::win_write_process_memory,
+                   mem::win_nt_write) {
+    const std::array<std::uint8_t, 1> original {0xC3};
+    auto                              code = shng::test::make_code(original);
+    REQUIRE(code.address() != 0);
+
+    const auto page = shng::os::info().page_size;
+    auto       tok  = mem::win_virtual::protect(code.address(), page, rx);
+    REQUIRE(tok.has_value());
+    REQUIRE(prot_at(code.address()) == rx);
+
+    const std::array<std::uint8_t, 2> patch {0x90, 0xC3};
+    auto                              res = TestType::write(code.address(), patch);
+    REQUIRE(res.has_value());
+
+    const auto *bytes = reinterpret_cast<const std::uint8_t *>(code.address());
+    REQUIRE(bytes[0] == 0x90);
+    REQUIRE(bytes[1] == 0xC3);
+    REQUIRE(prot_at(code.address()) == rx);
+}
+
+TEMPLATE_TEST_CASE("protect spanning two regions restores both",
+                   "[memory]",
+                   mem::win_virtual,
+                   mem::win_nt,
+                   mem::win_nt_fallback) {
+    const auto page = shng::os::info().page_size;
+    auto       base = shng::os::allocate(2 * page, access::read | access::write);
+    REQUIRE(base.has_value());
+    auto first = mem::win_virtual::protect(*base + page, page, access::read);
+    REQUIRE(first.has_value());
+
+    auto tok = TestType::protect(*base, 2 * page, rwx);
+    REQUIRE(tok.has_value());
+    REQUIRE(tok->count == 2);
+    REQUIRE(prot_at(*base) == rwx);
+    REQUIRE(prot_at(*base + page) == rwx);
+
+    TestType::restore(*tok);
+    REQUIRE(prot_at(*base) == (access::read | access::write));
+    REQUIRE(prot_at(*base + page) == access::read);
+
+    shng::os::free(*base, 2 * page);
+}
+
+TEST_CASE("protect over more than four regions fails", "[memory]") {
+    const auto page = shng::os::info().page_size;
+    auto       base = shng::os::allocate(5 * page, access::read | access::write);
+    REQUIRE(base.has_value());
+    for (std::size_t i = 1; i < 5; i += 2) {
+        REQUIRE(mem::win_virtual::protect(*base + i * page, page, access::read).has_value());
+    }
+
+    auto tok = mem::win_nt_fallback::protect(*base, 5 * page, rwx);
+    REQUIRE_FALSE(tok.has_value());
+    REQUIRE(tok.error().code == shng::errc::failed_to_protect);
+    REQUIRE(prot_at(*base) == (access::read | access::write));
+
+    shng::os::free(*base, 5 * page);
+}
+
+TEST_CASE("protect on a free range fails", "[memory]") {
+    const auto page = shng::os::info().page_size;
+    auto       base = shng::os::allocate(page, access::read | access::write);
+    REQUIRE(base.has_value());
+    shng::os::free(*base, page);
+
+    auto tok = mem::win_nt_fallback::protect(*base, page, rwx);
+    REQUIRE_FALSE(tok.has_value());
+    REQUIRE(tok.error().code == shng::errc::failed_to_protect);
+}
