@@ -2,6 +2,7 @@ add_executable(safetyhook-ng.tests
     test_config.cpp
     test_error.cpp
     test_heap.cpp
+    test_policy_concepts.cpp
 )
 
 if(WIN32)

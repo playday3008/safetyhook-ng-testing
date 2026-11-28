@@ -1,0 +1,95 @@
+#include <cstddef>
+#include <cstdint>
+
+#include <bit>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <safetyhook-ng/error.hpp>
+#include <safetyhook-ng/os.hpp>
+
+namespace {
+    using shng::os::access;
+
+#if defined(_MSC_VER)
+    __declspec(noinline)
+#else
+    __attribute__((noinline))
+#endif
+    int some_noinline_fn(int x) {
+        return x + 1;
+    }
+
+    auto addr(const void *p) -> std::uintptr_t {
+        return reinterpret_cast<std::uintptr_t>(p);
+    }
+} // namespace
+
+TEST_CASE("info reports sane page size") {
+    const auto &i = shng::os::info();
+    REQUIRE(i.page_size >= 4096);
+    REQUIRE(std::has_single_bit(i.page_size));
+    REQUIRE(i.max_address > i.min_address);
+}
+
+TEST_CASE("query on code reports executable") {
+    volatile auto fn = &some_noinline_fn;
+    REQUIRE(fn(1) == 2);
+    const auto a = addr(reinterpret_cast<const void *>(fn));
+    auto       r = shng::os::query(a);
+    REQUIRE(r.has_value());
+    REQUIRE(shng::os::has(r->prot, access::execute));
+    REQUIRE_FALSE(r->free);
+    REQUIRE(a >= r->base);
+    REQUIRE(a < r->base + r->size);
+}
+
+TEST_CASE("query on stack reports read-write") {
+    int  local = 0;
+    auto r     = shng::os::query(addr(&local));
+    REQUIRE(r.has_value());
+    REQUIRE(shng::os::has(r->prot, access::read | access::write));
+    REQUIRE_FALSE(r->free);
+}
+
+TEST_CASE("allocate then query") {
+    const auto page = shng::os::info().page_size;
+    auto       mem  = shng::os::allocate(page, access::read | access::write);
+    REQUIRE(mem.has_value());
+    auto r = shng::os::query(*mem);
+    REQUIRE(r.has_value());
+    REQUIRE(r->prot == (access::read | access::write));
+    REQUIRE_FALSE(r->free);
+    shng::os::free(*mem, page);
+}
+
+TEST_CASE("allocate_at lands exactly or fails") {
+    const auto &i    = shng::os::info();
+    auto        seed = shng::os::allocate(i.page_size, access::read | access::write);
+    REQUIRE(seed.has_value());
+    shng::os::free(*seed, i.page_size);
+
+    auto gap = shng::os::query(*seed);
+    REQUIRE(gap.has_value());
+    REQUIRE(gap->free);
+
+    const auto want = (gap->base + i.allocation_granularity - 1) / i.allocation_granularity *
+                      i.allocation_granularity;
+    auto       got  = shng::os::allocate_at(want, i.page_size, access::read | access::write);
+    if (got) {
+        REQUIRE(*got == want);
+        shng::os::free(*got, i.page_size);
+    } else {
+        REQUIRE(got.error().code == shng::errc::no_memory_in_range);
+    }
+}
+
+TEST_CASE("free gap is reported free") {
+    const auto page = shng::os::info().page_size;
+    auto       mem  = shng::os::allocate(page, access::read | access::write);
+    REQUIRE(mem.has_value());
+    shng::os::free(*mem, page);
+    auto r = shng::os::query(*mem);
+    REQUIRE(r.has_value());
+    REQUIRE(r->free);
+}
