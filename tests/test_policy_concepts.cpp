@@ -94,6 +94,10 @@ namespace {
     int twice(int x) {
         return x * 2;
     }
+
+    int thrice(int x) noexcept {
+        return x * 3;
+    }
 } // namespace
 
 TEST_CASE("memory archetype satisfies memory_policy") {
@@ -175,4 +179,30 @@ TEST_CASE("function_ref is trivially copyable") {
     REQUIRE(a().has_value());
     REQUIRE(b().has_value());
     REQUIRE(n == 2);
+}
+
+TEST_CASE("function_ref wraps a noexcept function pointer without keeping the pointer object") {
+    // The ref must hold the function itself, so it has to survive the pointer variable being
+    // overwritten or destroyed.
+    int (*volatile slot)(int) noexcept = &thrice;
+    int (*lvalue)(int) noexcept        = slot;
+    detail::function_ref<int(int)> from_lvalue {lvalue};
+    lvalue = nullptr;
+    REQUIRE(from_lvalue(2) == 6);
+
+    auto make = [] {
+        int (*local)(int) noexcept = &thrice;
+        return detail::function_ref<int(int)> {local};
+    };
+    auto from_scope = make();
+    char clobber[256];
+    for (auto &c : clobber) {
+        c = 0x55;
+    }
+    REQUIRE(from_scope(3) == 9);
+
+    detail::function_ref<int(int)> from_prvalue {static_cast<int (*)(int) noexcept>(&thrice)};
+    REQUIRE(from_prvalue(4) == 12);
+    detail::function_ref<int(int)> from_name {thrice};
+    REQUIRE(from_name(5) == 15);
 }

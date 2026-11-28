@@ -17,6 +17,8 @@ namespace shng::detail {
         template<class F>
             requires(!std::is_same_v<std::remove_cvref_t<F>, function_ref> &&
                      !std::is_function_v<std::remove_reference_t<F>> &&
+                     !(std::is_pointer_v<std::remove_cvref_t<F>> &&
+                       std::is_function_v<std::remove_pointer_t<std::remove_cvref_t<F>>>) &&
                      std::is_invocable_r_v<R, std::remove_reference_t<F> &, Args...>)
         function_ref(F &&f) noexcept
             : object_(const_cast<void *>(static_cast<const void *>(std::addressof(f)))),
