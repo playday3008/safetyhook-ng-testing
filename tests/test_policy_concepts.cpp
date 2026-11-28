@@ -150,8 +150,11 @@ TEST_CASE("function_ref calls a capturing lambda") {
     base = 20;
     REQUIRE(ref(5) == 25);
 
-    int                          calls = 0;
-    detail::function_ref<void()> bump {[&calls] { ++calls; }};
+    int  calls = 0;
+    auto inc   = [&calls] {
+        ++calls;
+    };
+    detail::function_ref<void()> bump {inc};
     bump();
     bump();
     REQUIRE(calls == 2);
