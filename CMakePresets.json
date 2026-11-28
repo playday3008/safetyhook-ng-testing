@@ -1,0 +1,404 @@
+{
+    "version": 6,
+    "configurePresets": [
+        {
+            "name": "linux-x64-gcc",
+            "displayName": "Linux x64 GCC",
+            "generator": "Ninja Multi-Config",
+            "binaryDir": "${sourceDir}/build/linux-x64-gcc",
+            "cacheVariables": {
+                "CMAKE_CONFIGURATION_TYPES": "Release;Debug",
+                "SHNG_BUILD_TESTS": "ON",
+                "SHNG_WERROR": "ON",
+                "CMAKE_C_COMPILER": "gcc",
+                "CMAKE_CXX_COMPILER": "g++"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            }
+        },
+        {
+            "name": "linux-x64-clang",
+            "displayName": "Linux x64 Clang",
+            "generator": "Ninja Multi-Config",
+            "binaryDir": "${sourceDir}/build/linux-x64-clang",
+            "cacheVariables": {
+                "CMAKE_CONFIGURATION_TYPES": "Release;Debug",
+                "SHNG_BUILD_TESTS": "ON",
+                "SHNG_WERROR": "ON",
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_COMPILER": "clang++"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            }
+        },
+        {
+            "name": "linux-x86-gcc",
+            "displayName": "Linux x86 GCC",
+            "generator": "Ninja Multi-Config",
+            "binaryDir": "${sourceDir}/build/linux-x86-gcc",
+            "toolchainFile": "${sourceDir}/cmake/toolchains/linux-x86.cmake",
+            "cacheVariables": {
+                "CMAKE_CONFIGURATION_TYPES": "Release;Debug",
+                "SHNG_BUILD_TESTS": "ON",
+                "SHNG_WERROR": "ON",
+                "CMAKE_C_COMPILER": "gcc",
+                "CMAKE_CXX_COMPILER": "g++"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            }
+        },
+        {
+            "name": "wine-x64",
+            "displayName": "Wine x64",
+            "generator": "Ninja Multi-Config",
+            "binaryDir": "${sourceDir}/build/wine-x64",
+            "toolchainFile": "${sourceDir}/cmake/toolchains/msvc-wine-clang-cl-x64.cmake",
+            "cacheVariables": {
+                "CMAKE_CONFIGURATION_TYPES": "Release;Debug",
+                "SHNG_BUILD_TESTS": "ON",
+                "SHNG_WERROR": "ON"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            }
+        },
+        {
+            "name": "wine-x86",
+            "displayName": "Wine x86",
+            "generator": "Ninja Multi-Config",
+            "binaryDir": "${sourceDir}/build/wine-x86",
+            "toolchainFile": "${sourceDir}/cmake/toolchains/msvc-wine-clang-cl-x86.cmake",
+            "cacheVariables": {
+                "CMAKE_CONFIGURATION_TYPES": "Release;Debug",
+                "SHNG_BUILD_TESTS": "ON",
+                "SHNG_WERROR": "ON"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            }
+        },
+        {
+            "name": "windows-x64",
+            "displayName": "Windows x64 ClangCL",
+            "generator": "Visual Studio 18 2026",
+            "binaryDir": "${sourceDir}/build/windows-x64",
+            "architecture": "x64",
+            "cacheVariables": {
+                "SHNG_BUILD_TESTS": "ON",
+                "SHNG_WERROR": "ON"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            },
+            "toolset": "ClangCL"
+        },
+        {
+            "name": "windows-x86",
+            "displayName": "Windows x86 ClangCL",
+            "generator": "Visual Studio 18 2026",
+            "binaryDir": "${sourceDir}/build/windows-x86",
+            "architecture": "Win32",
+            "cacheVariables": {
+                "SHNG_BUILD_TESTS": "ON",
+                "SHNG_WERROR": "ON"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            },
+            "toolset": "ClangCL"
+        },
+        {
+            "name": "windows-x64-msvc",
+            "displayName": "Windows x64 MSVC",
+            "generator": "Visual Studio 18 2026",
+            "binaryDir": "${sourceDir}/build/windows-x64-msvc",
+            "architecture": "x64",
+            "cacheVariables": {
+                "SHNG_BUILD_TESTS": "ON",
+                "SHNG_WERROR": "ON"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            }
+        }
+    ],
+    "buildPresets": [
+        {
+            "name": "linux-x64-gcc-release",
+            "configurePreset": "linux-x64-gcc",
+            "configuration": "Release"
+        },
+        {
+            "name": "linux-x64-gcc-debug",
+            "configurePreset": "linux-x64-gcc",
+            "configuration": "Debug"
+        },
+        {
+            "name": "linux-x64-clang-release",
+            "configurePreset": "linux-x64-clang",
+            "configuration": "Release"
+        },
+        {
+            "name": "linux-x64-clang-debug",
+            "configurePreset": "linux-x64-clang",
+            "configuration": "Debug"
+        },
+        {
+            "name": "linux-x86-gcc-release",
+            "configurePreset": "linux-x86-gcc",
+            "configuration": "Release"
+        },
+        {
+            "name": "linux-x86-gcc-debug",
+            "configurePreset": "linux-x86-gcc",
+            "configuration": "Debug"
+        },
+        {
+            "name": "wine-x64-release",
+            "configurePreset": "wine-x64",
+            "configuration": "Release"
+        },
+        {
+            "name": "wine-x64-debug",
+            "configurePreset": "wine-x64",
+            "configuration": "Debug"
+        },
+        {
+            "name": "wine-x86-release",
+            "configurePreset": "wine-x86",
+            "configuration": "Release"
+        },
+        {
+            "name": "wine-x86-debug",
+            "configurePreset": "wine-x86",
+            "configuration": "Debug"
+        },
+        {
+            "name": "windows-x64-release",
+            "configurePreset": "windows-x64",
+            "configuration": "Release"
+        },
+        {
+            "name": "windows-x64-debug",
+            "configurePreset": "windows-x64",
+            "configuration": "Debug"
+        },
+        {
+            "name": "windows-x86-release",
+            "configurePreset": "windows-x86",
+            "configuration": "Release"
+        },
+        {
+            "name": "windows-x86-debug",
+            "configurePreset": "windows-x86",
+            "configuration": "Debug"
+        },
+        {
+            "name": "windows-x64-msvc-release",
+            "configurePreset": "windows-x64-msvc",
+            "configuration": "Release"
+        },
+        {
+            "name": "windows-x64-msvc-debug",
+            "configurePreset": "windows-x64-msvc",
+            "configuration": "Debug"
+        }
+    ],
+    "testPresets": [
+        {
+            "name": "linux-x64-gcc-release",
+            "configurePreset": "linux-x64-gcc",
+            "configuration": "Release",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "linux-x64-gcc-debug",
+            "configurePreset": "linux-x64-gcc",
+            "configuration": "Debug",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "linux-x64-clang-release",
+            "configurePreset": "linux-x64-clang",
+            "configuration": "Release",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "linux-x64-clang-debug",
+            "configurePreset": "linux-x64-clang",
+            "configuration": "Debug",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "linux-x86-gcc-release",
+            "configurePreset": "linux-x86-gcc",
+            "configuration": "Release",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "linux-x86-gcc-debug",
+            "configurePreset": "linux-x86-gcc",
+            "configuration": "Debug",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "wine-x64-release",
+            "configurePreset": "wine-x64",
+            "configuration": "Release",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "wine-x64-debug",
+            "configurePreset": "wine-x64",
+            "configuration": "Debug",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "wine-x86-release",
+            "configurePreset": "wine-x86",
+            "configuration": "Release",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "wine-x86-debug",
+            "configurePreset": "wine-x86",
+            "configuration": "Debug",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "windows-x64-release",
+            "configurePreset": "windows-x64",
+            "configuration": "Release",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "windows-x64-debug",
+            "configurePreset": "windows-x64",
+            "configuration": "Debug",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "windows-x86-release",
+            "configurePreset": "windows-x86",
+            "configuration": "Release",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "windows-x86-debug",
+            "configurePreset": "windows-x86",
+            "configuration": "Debug",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "windows-x64-msvc-release",
+            "configurePreset": "windows-x64-msvc",
+            "configuration": "Release",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "windows-x64-msvc-debug",
+            "configurePreset": "windows-x64-msvc",
+            "configuration": "Debug",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        }
+    ]
+}

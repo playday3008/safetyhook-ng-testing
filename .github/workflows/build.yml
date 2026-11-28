@@ -1,0 +1,136 @@
+name: Build
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+env:
+  LLVM_VERSION: '22'
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  format:
+    name: Format Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-llvm
+        with:
+          llvm-version: ${{ env.LLVM_VERSION }}
+          extra-tools: clang-format
+
+      - name: clang-format check
+        run: |
+          find $(ls -d include src tests module 2>/dev/null) -type f \( -name '*.cpp' -o -name '*.hpp' -o -name '*.cppm' \) -print0 \
+            | xargs -0 clang-format --dry-run --Werror
+
+  tidy:
+    name: Clang-Tidy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-llvm
+        with:
+          llvm-version: ${{ env.LLVM_VERSION }}
+          extra-tools: clang clang++ clang-tidy
+
+      - name: Configure
+        run: cmake --preset linux-x64-clang
+
+      - name: Build Debug
+        run: cmake --build --preset linux-x64-clang-debug
+
+      - name: Filter compile DB to Debug
+        run: |
+          dir=build/linux-x64-clang
+          python3 -c "import json,sys;j=[e for e in json.load(sys.stdin) if '/Debug/' in e.get('command','')];assert j,'empty compile db after Debug filter';json.dump(j,sys.stdout)" < "$dir/compile_commands.json" > "$dir/cc_debug.json"
+          mv "$dir/cc_debug.json" "$dir/compile_commands.json"
+
+      - name: clang-tidy check
+        run: |
+          dir=build/linux-x64-clang
+          jq -r '.[].file' "$dir/compile_commands.json" \
+            | grep -E "^$PWD/src/.*\\.cpp$" | sort -u \
+            | xargs -P "$(nproc)" -n 1 clang-tidy -p "$dir" --warnings-as-errors='*'
+
+  linux:
+    name: Linux (${{ matrix.preset }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [linux-x64-gcc, linux-x64-clang, linux-x86-gcc]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build clang
+          if [ "${{ matrix.preset }}" = "linux-x86-gcc" ]; then
+            sudo apt-get install -y gcc-multilib g++-multilib
+          fi
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Build Release
+        run: cmake --build --preset ${{ matrix.preset }}-release
+
+      - name: Test Release
+        run: ctest --preset ${{ matrix.preset }}-release
+
+      - name: Build Debug
+        run: cmake --build --preset ${{ matrix.preset }}-debug
+
+      - name: Test Debug
+        run: ctest --preset ${{ matrix.preset }}-debug
+
+  windows:
+    name: Windows (${{ matrix.preset }})
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [windows-x64, windows-x86, windows-x64-msvc]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Build Release
+        run: cmake --build --preset ${{ matrix.preset }}-release
+
+      - name: Test Release
+        run: ctest --preset ${{ matrix.preset }}-release
+
+      - name: Build Debug
+        run: cmake --build --preset ${{ matrix.preset }}-debug
+
+      - name: Test Debug
+        run: ctest --preset ${{ matrix.preset }}-debug

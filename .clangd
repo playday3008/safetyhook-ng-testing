@@ -1,0 +1,29 @@
+CompileFlags:
+  CompilationDatabase: ./build/
+
+InlayHints:
+  Enabled: true
+  ParameterNames: true
+  DeducedTypes: true
+
+Hover:
+  ShowAKA: true
+
+Completion:
+  AllScopes: true
+
+Index:
+  Background: Build
+
+Documentation:
+  CommentFormat: Doxygen
+
+---
+If:
+  PathMatch: [.*\.in]
+Diagnostics:
+  Suppress:
+    - '*'
+  ClangTidy:
+    Remove:
+      - '*'

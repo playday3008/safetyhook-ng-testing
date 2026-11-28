@@ -1,0 +1,34 @@
+add_executable(safetyhook-ng.tests
+    test_config.cpp
+)
+
+if(WIN32)
+    include("${CMAKE_CURRENT_LIST_DIR}/windows.cmake")
+else()
+    include("${CMAKE_CURRENT_LIST_DIR}/linux.cmake")
+endif()
+
+target_link_libraries(safetyhook-ng.tests PRIVATE
+    safetyhook-ng
+    Catch2::Catch2WithMain
+)
+
+target_include_directories(safetyhook-ng.tests PRIVATE
+    "${PROJECT_SOURCE_DIR}/include"
+    "${PROJECT_SOURCE_DIR}/src"
+)
+
+target_compile_options(safetyhook-ng.tests PRIVATE ${SHNG_WARNING_OPTIONS})
+
+set_target_properties(safetyhook-ng.tests PROPERTIES
+    CXX_STANDARD 23
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
+)
+
+# PRE_TEST defers enumeration to test time, so a cross-compiled test binary is
+# not executed during the build.
+list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")
+include(Catch)
+catch_discover_tests(safetyhook-ng.tests DISCOVERY_MODE PRE_TEST)

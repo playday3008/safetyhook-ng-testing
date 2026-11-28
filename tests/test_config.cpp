@@ -1,0 +1,20 @@
+#include <safetyhook-ng/config.hpp>
+
+#include <catch2/catch_test_macros.hpp>
+
+TEST_CASE("exactly one architecture macro matches the pointer size") {
+    constexpr int matches = 0
+#ifdef SHNG_ARCH_X86
+                            + 1
+#endif
+#ifdef SHNG_ARCH_X64
+                            + 1
+#endif
+        ;
+#if defined(SHNG_ARCH_X64)
+    STATIC_REQUIRE(sizeof(void *) == 8);
+#elif defined(SHNG_ARCH_X86)
+    STATIC_REQUIRE(sizeof(void *) == 4);
+#endif
+    STATIC_REQUIRE(matches == 1);
+}
