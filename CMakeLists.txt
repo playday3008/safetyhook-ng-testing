@@ -39,6 +39,7 @@ set(SHNG_WARNING_OPTIONS
 
 set(SHNG_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/error.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/heap.cpp"
 )
 if(WIN32)
     include(cmake/sources-windows.cmake)

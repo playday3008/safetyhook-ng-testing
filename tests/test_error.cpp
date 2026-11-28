@@ -1,0 +1,27 @@
+#include <cstdint>
+
+#include <set>
+#include <string_view>
+#include <utility>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <safetyhook-ng/error.hpp>
+
+TEST_CASE("every errc has a distinct non-empty string") {
+    std::set<std::string_view> seen;
+    for (std::uint8_t i = 0; i <= std::to_underlying(shng::errc::already_enabled); ++i) {
+        const auto s = shng::to_string(static_cast<shng::errc>(i));
+        CHECK_FALSE(s.empty());
+        CHECK(seen.insert(s).second);
+    }
+    CHECK(seen.size() == std::to_underlying(shng::errc::already_enabled) + 1u);
+}
+
+TEST_CASE("make_error carries code, address and os code") {
+    const auto e = shng::make_error(shng::errc::failed_to_protect, 0x1000, 5);
+    CHECK(e.error().code == shng::errc::failed_to_protect);
+    CHECK(e.error().address == 0x1000);
+    CHECK(e.error().os_code == 5);
+    CHECK(e.error().attempt_count == 0);
+}

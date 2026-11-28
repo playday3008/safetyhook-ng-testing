@@ -1,5 +1,7 @@
 add_executable(safetyhook-ng.tests
     test_config.cpp
+    test_error.cpp
+    test_heap.cpp
 )
 
 if(WIN32)
@@ -16,6 +18,7 @@ target_link_libraries(safetyhook-ng.tests PRIVATE
 target_include_directories(safetyhook-ng.tests PRIVATE
     "${PROJECT_SOURCE_DIR}/include"
     "${PROJECT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}"
 )
 
 target_compile_options(safetyhook-ng.tests PRIVATE ${SHNG_WARNING_OPTIONS})
@@ -32,3 +35,7 @@ set_target_properties(safetyhook-ng.tests PROPERTIES
 list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")
 include(Catch)
 catch_discover_tests(safetyhook-ng.tests DISCOVERY_MODE PRE_TEST)
+
+# set_heap is once-only per process, so each of these runs in a fresh process.
+add_test(NAME isolated.set_heap COMMAND safetyhook-ng.tests "[isolated]")
+add_test(NAME isolated.set_heap_after_use COMMAND safetyhook-ng.tests "[isolated_mark]")
