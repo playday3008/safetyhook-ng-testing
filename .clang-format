@@ -85,12 +85,12 @@ IncludeCategories:
   # External libraries
   - Regex: '^<(capstone|catch2)/'
     Priority: 40
-  # Angle-bracket fallback
-  - Regex: '^<'
-    Priority: 25
   # Project public headers
   - Regex: '^<safetyhook-ng/'
     Priority: 50
+  # Angle-bracket fallback
+  - Regex: '^<'
+    Priority: 25
   # Other project headers
   - Regex: '^"'
     Priority: 80
