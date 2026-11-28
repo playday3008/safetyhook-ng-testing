@@ -170,6 +170,20 @@ namespace shng::memory {
         }
     } // namespace
 
+    void posix_mprotect::prepare() {
+        // info() is a function-local static: its first call may take the guard lock.
+        static_cast<void>(os::info());
+    }
+
+    void linux_raw_syscall::prepare() {
+        static_cast<void>(os::info());
+    }
+
+    void linux_proc_self_mem::prepare() {
+        static_cast<void>(os::info());
+        static_cast<void>(mem_fd());
+    }
+
     auto posix_mprotect::protect(std::uintptr_t address, std::size_t size, os::access prot)
         -> std::expected<restore_token, error> {
         return protect_with<&libc_mprotect>(address, size, prot);

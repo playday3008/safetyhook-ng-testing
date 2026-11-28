@@ -1,14 +1,18 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
+#include <algorithm>
 #include <array>
 #include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -45,6 +49,50 @@ namespace {
     auto read_proc_maps() -> std::string {
         std::ifstream in("/proc/self/maps");
         return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    }
+
+    struct maps_line {
+        std::size_t    offset;
+        std::uintptr_t start;
+        std::uintptr_t end;
+        access         prot;
+    };
+
+    auto parse_maps(const std::string &text) -> std::vector<maps_line> {
+        std::vector<maps_line> out;
+        for (std::size_t at = 0; at < text.size();) {
+            char     *rest = nullptr;
+            maps_line l {.offset = at, .start = 0, .end = 0, .prot = access::none};
+            l.start = std::strtoull(text.c_str() + at, &rest, 16);
+            l.end   = std::strtoull(rest + 1, &rest, 16);
+            ++rest;
+            if (rest[0] == 'r') {
+                l.prot = l.prot | access::read;
+            }
+            if (rest[1] == 'w') {
+                l.prot = l.prot | access::write;
+            }
+            if (rest[2] == 'x') {
+                l.prot = l.prot | access::execute;
+            }
+            out.push_back(l);
+            const auto nl = text.find('\n', at);
+            at            = nl == std::string::npos ? text.size() : nl + 1;
+        }
+        return out;
+    }
+
+    /// Open descriptors of this process that refer to /proc/<pid>/mem.
+    auto mem_fds_of(pid_t pid) -> int {
+        const std::filesystem::path want = "/proc/" + std::to_string(pid) + "/mem";
+        int                         n    = 0;
+        for (const auto &e : std::filesystem::directory_iterator("/proc/self/fd")) {
+            std::error_code ec;
+            if (std::filesystem::read_symlink(e.path(), ec) == want) {
+                ++n;
+            }
+        }
+        return n;
     }
 } // namespace
 
@@ -181,15 +229,35 @@ TEST_CASE("maps parser handles more than 4 KiB of maps", "[memory][os]") {
         REQUIRE(m != MAP_FAILED);
         maps.push_back(m);
     }
-    REQUIRE(read_proc_maps().size() > 4096);
+    // Target one of our mappings whose line starts past the parser's first 4 KiB read, and whose
+    // neighbours cannot merge with it, so base and size are exact.
+    const auto       lines = parse_maps(read_proc_maps());
+    const maps_line *target {};
+    for (std::size_t i = 0; i < lines.size() && target == nullptr; ++i) {
+        const auto &l    = lines[i];
+        const bool  ours = std::ranges::find(maps, reinterpret_cast<void *>(l.start)) != maps.end();
+        const bool  alone_before = i == 0 || lines[i - 1].end != l.start ||
+                                   lines[i - 1].prot != l.prot;
+        const bool  alone_after  = i + 1 == lines.size() || lines[i + 1].start != l.end ||
+                                   lines[i + 1].prot != l.prot;
+        if (l.offset > 4096 && ours && alone_before && alone_after) {
+            target = &l;
+        }
+    }
+    REQUIRE(target != nullptr);
 
-    const auto last = reinterpret_cast<std::uintptr_t>(maps.back());
-    auto       r    = shng::os::query(last);
+    auto r = shng::detail::maps::find(target->start);
     REQUIRE(r.has_value());
     REQUIRE_FALSE(r->free);
-    REQUIRE(r->base <= last);
-    REQUIRE(last < r->base + r->size);
-    REQUIRE(r->prot == ((count - 1) % 2 == 0 ? access::read : rw));
+    REQUIRE(r->base == target->start);
+    REQUIRE(r->size == target->end - target->start);
+    REQUIRE(r->prot == target->prot);
+
+    auto q = shng::os::query(target->end - 1);
+    REQUIRE(q.has_value());
+    REQUIRE(q->base == target->start);
+    REQUIRE(q->size == target->end - target->start);
+    REQUIRE(q->prot == target->prot);
 
     for (void *m : maps) {
         ::munmap(m, page());
@@ -210,6 +278,46 @@ TEST_CASE("maps parser reports the gap between two mappings as free", "[memory][
 
     shng::os::free(*mem, p);
     shng::os::free(*mem + 2 * p, p);
+}
+
+TEMPLATE_TEST_CASE("prepare then protect and write succeed",
+                   "[memory]",
+                   shng::memory::posix_mprotect,
+                   shng::memory::linux_raw_syscall,
+                   shng::memory::linux_proc_self_mem) {
+    TestType::prepare();
+
+    constexpr std::array<std::uint8_t, 1> ret {0xC3};
+    auto                                  code = shng::test::make_code(ret);
+    REQUIRE(code.address() != 0);
+    auto token = TestType::protect(code.address(), page(), rx);
+    REQUIRE(token.has_value());
+
+    constexpr std::array<std::uint8_t, 2> nop_ret {0x90, 0xC3};
+    REQUIRE(TestType::write(code.address(), nop_ret).has_value());
+    REQUIRE(std::memcmp(reinterpret_cast<const void *>(code.address()), nop_ret.data(), 2) == 0);
+    REQUIRE(prot_at(code.address()) == rx);
+    code.as<void()>()();
+}
+
+TEST_CASE("proc_self_mem prepare opens the descriptor, also after fork", "[memory]") {
+    shng::memory::linux_proc_self_mem::prepare();
+    REQUIRE(mem_fds_of(::getpid()) >= 1);
+
+    // The child inherits the parent's descriptor, which writes to the parent. prepare() in the
+    // child must open one bound to the child itself.
+    const pid_t child = ::fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        const int before = mem_fds_of(::getpid());
+        shng::memory::linux_proc_self_mem::prepare();
+        const int after = mem_fds_of(::getpid());
+        ::_exit(before == 0 && after == 1 ? 0 : 1);
+    }
+    int status = 0;
+    REQUIRE(::waitpid(child, &status, 0) == child);
+    REQUIRE(WIFEXITED(status));
+    REQUIRE(WEXITSTATUS(status) == 0);
 }
 
 #endif
