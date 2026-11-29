@@ -28,6 +28,7 @@ namespace shng::detail {
 namespace shng::detail::maps {
     /// Describes the mapping that contains `address`, merged with neighbouring mappings that
     /// touch it and share its protection, or the gap around `address` as a free region.
-    /// Streams `/proc/self/maps` through a stack buffer and never touches the heap.
+    /// Streams `/proc/thread-self/maps` (`/proc/self/maps` on kernels without it) through a
+    /// stack buffer and never touches the heap.
     auto find(std::uintptr_t address) -> std::expected<os::region, error>;
 } // namespace shng::detail::maps

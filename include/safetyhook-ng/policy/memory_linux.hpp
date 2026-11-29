@@ -47,9 +47,10 @@ namespace shng::memory {
             -> std::expected<void, error>;
     };
 
-    /// Protects through posix_mprotect, but writes with `pwrite` on `/proc/self/mem`, which
-    /// ignores page protection, so a write never changes it. The descriptor is opened on first
-    /// use, kept for the life of the process, and reopened after fork().
+    /// Protects through posix_mprotect, but writes with `pwrite` on `/proc/thread-self/mem`
+    /// (`/proc/self/mem` on kernels without it), which ignores page protection, so a write never
+    /// changes it. The descriptor is opened on first use, kept for the life of the process, and
+    /// reopened after fork().
     struct linux_proc_self_mem {
         /// Like posix_mprotect::prepare, and also opens the `/proc/self/mem` descriptor, or
         /// reopens it in a forked child. A failure to open is reported by the next write().

@@ -146,7 +146,13 @@ namespace shng::memory {
                 return static_cast<int>(static_cast<std::uint32_t>(cur));
             }
 
-            const int fd = ::open("/proc/self/mem", O_RDWR | O_CLOEXEC);
+            // The descriptor holds the address space, not the opening thread, so it stays valid
+            // after that thread exits. /proc/self/mem cannot be opened once the leader is a
+            // zombie; kernels before 3.17 lack thread-self.
+            int fd = ::open("/proc/thread-self/mem", O_RDWR | O_CLOEXEC);
+            if (fd < 0) {
+                fd = ::open("/proc/self/mem", O_RDWR | O_CLOEXEC);
+            }
             if (fd < 0) {
                 return make_error(errc::failed_to_write, 0, static_cast<std::uint32_t>(errno));
             }

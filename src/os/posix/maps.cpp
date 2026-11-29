@@ -28,11 +28,16 @@ namespace shng::detail::maps {
             return std::uintptr_t {static_cast<unsigned char>(u | 0x20U)} - 'a' + 10;
         }
 
-        /// Calls `fn(const mapping &)` for each line of /proc/self/maps until it returns false.
+        /// Calls `fn(const mapping &)` for each line of the maps file until it returns false.
         /// Parses byte by byte, so a line of any length fits the fixed buffer.
         template<class Fn>
         auto for_each_mapping(const Fn &fn) -> std::expected<void, error> {
-            const int fd = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+            // /proc/self names the thread-group leader, whose maps read empty once it has exited
+            // as a zombie while other threads run. Kernels before 3.17 lack thread-self.
+            int fd = ::open("/proc/thread-self/maps", O_RDONLY | O_CLOEXEC);
+            if (fd < 0) {
+                fd = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+            }
             if (fd < 0) {
                 return make_error(errc::failed_to_query, 0, static_cast<std::uint32_t>(errno));
             }

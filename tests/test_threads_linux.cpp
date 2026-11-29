@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <span>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <thread>
@@ -26,6 +27,7 @@
 #include <safetyhook-ng/inline_hook.hpp>
 #include <safetyhook-ng/options.hpp>
 #include <safetyhook-ng/policy/default_policies.hpp>
+#include <safetyhook-ng/policy/memory.hpp>
 #include <safetyhook-ng/policy/patch.hpp>
 #include <safetyhook-ng/policy/threads.hpp>
 
@@ -383,63 +385,140 @@ namespace {
         }
     }
 
-    /// Runs in a forked child once its main thread has exited and become a zombie leader.
-    /// Calls the policy directly: a hook would also need /proc/self/maps, which reads empty
-    /// once the leader is a zombie. Exits 0 only if the freeze succeeds and the spinner stays
-    /// parked while fn runs.
-    void *freeze_after_leader_exit(void *leader) {
-        const pid_t pid = *static_cast<const pid_t *>(leader);
-        for (int i = 0; i < 5000 && !is_zombie(pid); ++i) {
+    /// Waits for `child` for up to 10 s, killing it after that. Returns its wait status, or -1
+    /// if it had to be killed.
+    auto wait_child(pid_t child) -> int {
+        int status = 0;
+        for (int i = 0; i < 10000; ++i) {
+            if (waitpid(child, &status, WNOHANG) == child) {
+                return status;
+            }
             usleep(1000);
         }
-        if (!is_zombie(pid)) {
+        kill(child, SIGKILL);
+        waitpid(child, &status, 0);
+        return -1;
+    }
+
+    pid_t g_leader = 0;
+
+    /// Waits until the leader of this (child) process is a zombie, or exits 2.
+    void await_zombie_leader() {
+        for (int i = 0; i < 5000 && !is_zombie(g_leader); ++i) {
+            usleep(1000);
+        }
+        if (!is_zombie(g_leader)) {
             _exit(2);
         }
-        bool parked = false;
-        auto fn     = [&]() -> std::expected<void, error> {
-            const auto before = g_child_spins.load();
-            const auto until  = std::chrono::steady_clock::now() + 20ms;
-            while (std::chrono::steady_clock::now() < until) {
+    }
+
+    /// Forks. The child starts a spinner and `body` on new threads, then its main thread exits,
+    /// leaving the leader a zombie; `body` ends the child with _exit. Returns the child's wait
+    /// status, or -1 if it did not finish.
+    auto run_after_leader_exit(void *(*body)(void *)) -> int {
+        const pid_t child = fork();
+        if (child < 0) {
+            return -1;
+        }
+        if (child == 0) {
+            g_leader = getpid();
+            pthread_t spinner {};
+            pthread_t worker {};
+            if (pthread_create(&spinner, nullptr, &spin_forever, nullptr) != 0 ||
+                pthread_create(&worker, nullptr, body, nullptr) != 0) {
+                _exit(4);
             }
-            parked = g_child_spins.load() == before;
-            return {};
-        };
-        const auto r =
-            threads::linux_signal_stop<>::run_frozen<default_policies::memory>({}, fn, options {});
-        _exit(r.has_value() && parked ? 0 : 1);
+            // pthread_exit would force-unwind through Catch2's catch (...) and abort; the raw
+            // exit ends only this thread, leaving the leader a zombie the same way.
+            syscall(SYS_exit, 0);
+        }
+        return wait_child(child);
+    }
+
+    /// Exits 0 only if a default-policy hook installs, runs and comes off.
+    void *hook_after_leader_exit(void * /*arg*/) {
+        await_zombie_leader();
+        auto code = test::make_code(k_ret43);
+        if (code.address() == 0) {
+            _exit(3);
+        }
+        auto h = inline_hook<int()>::create(code.as<int()>(), &seven);
+        if (!h || code.as<int()>()() != 7) {
+            _exit(1);
+        }
+        if (!h->disable() || code.as<int()>()() != 43) {
+            _exit(1);
+        }
+        _exit(0);
+    }
+
+    /// Writes `bytes` over `code` with linux_proc_self_mem and reads them back.
+    auto proc_mem_roundtrip(const test::code_buffer &code, std::span<const std::uint8_t> bytes)
+        -> bool {
+        if (!memory::linux_proc_self_mem::write(code.address(), bytes)) {
+            return false;
+        }
+        return std::memcmp(reinterpret_cast<const void *>(code.address()),
+                           bytes.data(),
+                           bytes.size()) == 0;
+    }
+
+    constexpr std::array<std::uint8_t, 4> k_marker {0xDE, 0xAD, 0xBE, 0xEF};
+
+    /// Exits 0 only if a linux_proc_self_mem write lands.
+    void *proc_mem_after_leader_exit(void * /*arg*/) {
+        await_zombie_leader();
+        auto code = test::make_code(k_ret43);
+        if (code.address() == 0) {
+            _exit(3);
+        }
+        _exit(proc_mem_roundtrip(code, k_marker) ? 0 : 1);
     }
 } // namespace
 
 TEST_CASE("signal_stop ignores a zombie thread-group leader", "[threads]") {
+    const int status = run_after_leader_exit(&hook_after_leader_exit);
+    INFO("child status " << status);
+    REQUIRE(status != -1);
+    REQUIRE(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("proc_self_mem writes after the leader exits", "[threads]") {
+    const int status = run_after_leader_exit(&proc_mem_after_leader_exit);
+    INFO("child status " << status);
+    REQUIRE(status != -1);
+    REQUIRE(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("proc_self_mem descriptor outlives the thread that opened it", "[threads]") {
     const pid_t child = fork();
     REQUIRE(child >= 0);
     if (child == 0) {
-        static pid_t leader = getpid();
-        pthread_t    spinner {};
-        pthread_t    worker {};
-        if (pthread_create(&spinner, nullptr, &spin_forever, nullptr) != 0 ||
-            pthread_create(&worker, nullptr, &freeze_after_leader_exit, &leader) != 0) {
-            _exit(4);
-        }
-        // pthread_exit would force-unwind through Catch2's catch (...) and abort; the raw exit
-        // ends only this thread, leaving the leader a zombie the same way.
-        syscall(SYS_exit, 0);
-    }
-
-    int  status = 0;
-    bool exited = false;
-    for (int i = 0; i < 10000 && !exited; ++i) {
-        exited = waitpid(child, &status, WNOHANG) == child;
-        if (!exited) {
+        // The forked child owns no descriptor yet, so prepare() on the helper opens it.
+        pid_t opener = 0;
+        std::thread([&] {
+            opener = static_cast<pid_t>(syscall(SYS_gettid));
+            memory::linux_proc_self_mem::prepare();
+        }).join();
+        std::array<char, 64> path {};
+        std::snprintf(path.data(), path.size(), "/proc/self/task/%d", static_cast<int>(opener));
+        for (int i = 0; i < 5000 && ::access(path.data(), F_OK) == 0; ++i) {
             usleep(1000);
         }
+        if (::access(path.data(), F_OK) == 0) {
+            _exit(2);
+        }
+        auto code = test::make_code(k_ret43);
+        if (code.address() == 0) {
+            _exit(3);
+        }
+        _exit(proc_mem_roundtrip(code, k_marker) ? 0 : 1);
     }
-    if (!exited) {
-        kill(child, SIGKILL);
-        waitpid(child, &status, 0);
-    }
-    REQUIRE(exited);
+    const int status = wait_child(child);
     INFO("child status " << status);
+    REQUIRE(status != -1);
     REQUIRE(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);
 }

@@ -82,13 +82,21 @@ namespace {
         return out;
     }
 
-    /// Open descriptors of this process that refer to /proc/<pid>/mem.
+    /// Open descriptors of this process that refer to /proc/<pid>/mem or, as opened through
+    /// /proc/thread-self, /proc/<pid>/task/<tid>/mem.
     auto mem_fds_of(pid_t pid) -> int {
-        const std::filesystem::path want = "/proc/" + std::to_string(pid) + "/mem";
-        int                         n    = 0;
+        const std::string prefix = "/proc/" + std::to_string(pid) + "/";
+        int               n      = 0;
         for (const auto &e : std::filesystem::directory_iterator("/proc/self/fd")) {
-            std::error_code ec;
-            if (std::filesystem::read_symlink(e.path(), ec) == want) {
+            std::error_code   ec;
+            const std::string link = std::filesystem::read_symlink(e.path(), ec).string();
+            if (ec || !link.starts_with(prefix) || !link.ends_with("/mem")) {
+                continue;
+            }
+            const std::string middle = link.substr(prefix.size(), link.size() - prefix.size() - 4);
+            const bool        task = middle.starts_with("task/") && middle.size() > 5 &&
+                                     middle.find_first_not_of("0123456789", 5) == std::string::npos;
+            if (middle.empty() || task) {
                 ++n;
             }
         }
