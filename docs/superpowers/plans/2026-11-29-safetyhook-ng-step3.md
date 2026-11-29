@@ -142,7 +142,7 @@ Behaviour:
 - `src/policy/windows/suspend_all.cpp`: `CONTEXT.Pc`.
 - `src/policy/windows/trap.cpp`: on ARM64, delegate to `win_suspend_all` and document it.
 - `src/policy/linux/memory.cpp`: aarch64 raw `svc #0`, x8 = 226, plus `#else #error`.
-- `src/os/linux/os.cpp`: `max_address` = `(1 << 48) - page` on aarch64.
+- `src/os/linux/os.cpp`: `max_address` = `min(1 << 48, bit_ceil(highest mapping end)) - page` on aarch64, `(1 << 48) - page` if the maps cannot be read.
 - Elf relocation types for aarch64 in `src/os/linux/elf.cpp`.
 
 - [ ] Tests:

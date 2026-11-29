@@ -66,7 +66,8 @@ Build-order step 3 from `2026-11-28-safetyhook-ng-design.md`. It adds AArch64 to
 - **Memory policies.**
   - `linux_raw_syscall` gains an AArch64 path: `svc #0` with `x8 = 226` (`mprotect`). A `#else #error` for unknown arches closes the deferred step-1 finding.
   - Page sizes may be 16 or 64 KiB on Linux ARM64. `os::info()` already uses `sysconf`, and allocation granularity follows the page size.
-  - `max_address` on AArch64 Linux is `(1 << 48) - page`; on Windows ARM64 it comes from `GetSystemInfo` as before.
+  - `max_address` on AArch64 Linux is `min(1 << 48, bit_ceil(end of the highest mapping in /proc/self/maps)) - page`, or `(1 << 48) - page` if the maps cannot be read. A kernel with `VA_BITS=39` (some 4 KiB-page configurations, such as the Raspberry Pi ones) has a `TASK_SIZE` of `2^39`, and the stack sits just under it.
+  - On Windows ARM64 `max_address` comes from `GetSystemInfo` as before.
 - **Call-site hooks** on ARM64 rewrite `B` / `BL imm26` sites. A destination out of reach goes through a near thunk, as on x64. The thunk is `LDR x16, #8; BR x16; .quad dest`; once published it is never freed, and resetting the hook retargets its literal to the old target with one aligned 8-byte store, so a later hook chained to it reaches the original. The x64 thunk keeps jumping to the destination.
 - **The EAT thunk** on ARM64 is `LDR x16, #8; BR x16; .quad` at a 16-aligned address, retargeted atomically on reset as on x64.
 - **Build.**
