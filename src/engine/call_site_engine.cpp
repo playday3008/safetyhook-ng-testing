@@ -14,6 +14,7 @@
 
 #include "arch/x86/jumps.hpp"
 #include "decode/decoder.hpp"
+#include "engine/readable.hpp"
 
 namespace shng::detail {
     namespace {
@@ -22,23 +23,6 @@ namespace shng::detail {
         /// Longest x86 instruction.
         constexpr std::size_t k_max_insn  = 15;
         constexpr std::size_t k_disp_size = 4;
-
-        /// Number of bytes from `address` (at most `max`) that lie in readable pages.
-        auto readable(std::uintptr_t address, std::size_t max) -> std::size_t {
-            std::size_t n = 0;
-            while (n < max) {
-                const auto r = os::query(address + n);
-                if (!r || r->free || !os::has(r->prot, os::access::read)) {
-                    break;
-                }
-                const std::uintptr_t end = r->base + r->size;
-                if (end <= address + n) {
-                    break;
-                }
-                n = end - address;
-            }
-            return std::min(n, max);
-        }
 
         auto is_rel32_branch(const decode::insn &i) -> bool {
             return (i.kind == kind::rel_call || i.kind == kind::rel_jump) &&
