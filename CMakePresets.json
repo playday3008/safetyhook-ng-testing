@@ -57,6 +57,25 @@
             }
         },
         {
+            "name": "linux-x64-clang-module",
+            "displayName": "Linux x64 Clang module",
+            "generator": "Ninja Multi-Config",
+            "binaryDir": "${sourceDir}/build/linux-x64-clang-module",
+            "cacheVariables": {
+                "CMAKE_CONFIGURATION_TYPES": "Release;Debug",
+                "SHNG_BUILD_TESTS": "ON",
+                "SHNG_WERROR": "ON",
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_COMPILER": "clang++",
+                "SHNG_BUILD_MODULE": "ON"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            }
+        },
+        {
             "name": "linux-x86-gcc",
             "displayName": "Linux x86 GCC",
             "generator": "Ninja Multi-Config",
@@ -210,6 +229,16 @@
             "configuration": "Debug"
         },
         {
+            "name": "linux-x64-clang-module-release",
+            "configurePreset": "linux-x64-clang-module",
+            "configuration": "Release"
+        },
+        {
+            "name": "linux-x64-clang-module-debug",
+            "configurePreset": "linux-x64-clang-module",
+            "configuration": "Debug"
+        },
+        {
             "name": "linux-x86-gcc-release",
             "configurePreset": "linux-x86-gcc",
             "configuration": "Release"
@@ -339,6 +368,28 @@
         {
             "name": "linux-x64-clang-shared-debug",
             "configurePreset": "linux-x64-clang-shared",
+            "configuration": "Debug",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "linux-x64-clang-module-release",
+            "configurePreset": "linux-x64-clang-module",
+            "configuration": "Release",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "linux-x64-clang-module-debug",
+            "configurePreset": "linux-x64-clang-module",
             "configuration": "Debug",
             "output": {
                 "outputOnFailure": true

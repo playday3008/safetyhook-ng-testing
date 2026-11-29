@@ -119,6 +119,25 @@ if(SHNG_SHARED AND SHNG_BUILD_TESTS)
     shng_configure_library(safetyhook-ng.static OFF)
 endif()
 
+if(SHNG_BUILD_MODULE)
+    add_library(safetyhook-ng.module STATIC)
+    add_library(safetyhook-ng::module ALIAS safetyhook-ng.module)
+    target_sources(safetyhook-ng.module
+        PUBLIC
+            FILE_SET CXX_MODULES
+            BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/module"
+            FILES "${CMAKE_CURRENT_SOURCE_DIR}/module/safetyhook-ng.cppm"
+    )
+    target_link_libraries(safetyhook-ng.module PUBLIC safetyhook-ng)
+    # CMake passes both --precompile and -c when it builds a consumer's BMI, and clang reports
+    # the -c as unused, which SHNG_WERROR would turn into an error.
+    target_compile_options(safetyhook-ng.module PRIVATE
+        ${SHNG_WARNING_OPTIONS}
+        $<$<AND:$<CXX_COMPILER_ID:Clang>,$<NOT:${SHNG_MSVC_FRONTEND}>>:-Wno-unused-command-line-argument>
+    )
+    set_target_properties(safetyhook-ng.module PROPERTIES CXX_SCAN_FOR_MODULES ON)
+endif()
+
 if(SHNG_BUILD_TESTS)
     enable_testing()
     include(cmake/deps/catch2.cmake)

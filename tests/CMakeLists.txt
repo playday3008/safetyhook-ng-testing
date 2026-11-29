@@ -103,3 +103,17 @@ endif()
 if(SHNG_SHARED)
     include("${CMAKE_CURRENT_LIST_DIR}/shared.cmake")
 endif()
+
+if(SHNG_BUILD_MODULE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")
+    add_executable(safetyhook-ng.module-consumer consumer/module_consumer.cpp)
+    target_link_libraries(safetyhook-ng.module-consumer PRIVATE safetyhook-ng::module)
+    target_compile_options(safetyhook-ng.module-consumer PRIVATE ${SHNG_WARNING_OPTIONS})
+    set_target_properties(safetyhook-ng.module-consumer PROPERTIES
+        CXX_STANDARD 23
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        CXX_SCAN_FOR_MODULES ON
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
+    )
+    add_test(NAME module_consumer COMMAND safetyhook-ng.module-consumer)
+endif()

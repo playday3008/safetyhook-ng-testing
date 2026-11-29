@@ -1,0 +1,119 @@
+// C++ module interface for safetyhook-ng. The headers stay the single source of truth: they are
+// included in the global module fragment and every public name is re-exported below. Macros
+// (SHNG_API, SHNG_ARCH_*, SHNG_OS_*) do not cross a module boundary; include
+// <safetyhook-ng/config.hpp> alongside `import shng;` where they are needed.
+module;
+
+#include <safetyhook-ng.hpp>
+
+export module shng;
+
+export namespace shng {
+    using shng::arena;
+    using shng::attempt;
+    using shng::batch;
+    using shng::context;
+    using shng::current_heap;
+    using shng::default_policies;
+    using shng::errc;
+    using shng::error;
+    using shng::heap;
+    using shng::hook;
+    using shng::hook_mid;
+    using shng::inline_hook;
+    using shng::jump_form;
+    using shng::mid_fn;
+    using shng::mid_hook;
+    using shng::mid_user_fn;
+    using shng::options;
+    using shng::patch_kind;
+    using shng::policy_pack;
+    using shng::set_heap;
+    using shng::to_string;
+    using shng::vm_hook;
+    using shng::vmt_hook;
+    using shng::with_alloc;
+    using shng::with_memory;
+    using shng::with_observer;
+    using shng::with_patch;
+    using shng::with_threads;
+} // namespace shng
+
+export namespace shng::x86 {
+#ifdef SHNG_ARCH_X64
+    using shng::x86::context64;
+#else
+    using shng::x86::context32;
+#endif
+} // namespace shng::x86
+
+export namespace shng::os {
+    using shng::os::access;
+    using shng::os::allocate;
+    using shng::os::allocate_at;
+    using shng::os::flush_icache;
+    using shng::os::free;
+    using shng::os::has;
+    using shng::os::info;
+    using shng::os::query;
+    using shng::os::region;
+    using shng::os::system_info;
+    using shng::os::operator|;
+    using shng::os::operator&;
+    using shng::os::operator~;
+} // namespace shng::os
+
+export namespace shng::alloc {
+    using shng::alloc::alloc_policy;
+    using shng::alloc::allocation;
+    using shng::alloc::anywhere;
+    using shng::alloc::near_range;
+    using shng::alloc::nearby;
+    using shng::alloc::pool;
+    using shng::alloc::range_around;
+    using shng::alloc::reserve_pool;
+    using shng::alloc::user;
+} // namespace shng::alloc
+
+export namespace shng::memory {
+    using shng::memory::memory_policy;
+    using shng::memory::restore_token;
+#ifdef SHNG_OS_WINDOWS
+    using shng::memory::win_nt;
+    using shng::memory::win_nt_fallback;
+    using shng::memory::win_nt_write;
+    using shng::memory::win_virtual;
+    using shng::memory::win_write_process_memory;
+#else
+    using shng::memory::linux_proc_self_mem;
+    using shng::memory::linux_raw_syscall;
+    using shng::memory::posix_mprotect;
+#endif
+} // namespace shng::memory
+
+export namespace shng::threads {
+    using shng::threads::ip_map;
+    using shng::threads::none;
+    using shng::threads::platform_default;
+    using shng::threads::thread_policy;
+#ifdef SHNG_OS_WINDOWS
+    using shng::threads::enumerator;
+    using shng::threads::win_suspend_all;
+    using shng::threads::win_trap;
+#else
+    using shng::threads::linux_signal_stop;
+#endif
+} // namespace shng::threads
+
+export namespace shng::patch {
+    using shng::patch::abs_only;
+    using shng::patch::hot_patch_first;
+    using shng::patch::patch_policy;
+    using shng::patch::prefer_rel32;
+    using shng::patch::rel32_only;
+} // namespace shng::patch
+
+export namespace shng::observer {
+    using shng::observer::none;
+    using shng::observer::observer_policy;
+} // namespace shng::observer

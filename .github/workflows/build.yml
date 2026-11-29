@@ -147,6 +147,36 @@ jobs:
           done
           exit $status
 
+  module:
+    name: Linux (linux-x64-clang-module)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-llvm
+        with:
+          llvm-version: ${{ env.LLVM_VERSION }}
+          extra-tools: clang clang++ clang-scan-deps
+
+      - name: Configure
+        run: cmake --preset linux-x64-clang-module
+
+      - name: Build Release
+        run: cmake --build --preset linux-x64-clang-module-release
+
+      - name: Test Release
+        run: ctest --preset linux-x64-clang-module-release
+
+      - name: Build Debug
+        run: cmake --build --preset linux-x64-clang-module-debug
+
+      - name: Test Debug
+        run: ctest --preset linux-x64-clang-module-debug
+
   windows:
     name: Windows (${{ matrix.preset }})
     runs-on: windows-2025-vs2026
