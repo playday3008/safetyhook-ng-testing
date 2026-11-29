@@ -7,6 +7,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <safetyhook-ng/error.hpp>
+#include <safetyhook-ng/policy/patch.hpp>
 
 TEST_CASE("every errc has a distinct non-empty string") {
     std::set<std::string_view> seen;
@@ -24,4 +25,10 @@ TEST_CASE("make_error carries code, address and os code") {
     CHECK(e.error().address == 0x1000);
     CHECK(e.error().os_code == 5);
     CHECK(e.error().attempt_count == 0);
+}
+
+TEST_CASE("every jump_form has its enumerator's name") {
+    CHECK(shng::to_string(shng::jump_form::rel32) == "rel32");
+    CHECK(shng::to_string(shng::jump_form::abs_indirect) == "abs_indirect");
+    CHECK(shng::to_string(shng::jump_form::hot_patch) == "hot_patch");
 }

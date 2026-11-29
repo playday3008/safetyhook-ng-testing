@@ -411,6 +411,7 @@ TEST_CASE("mid hook enable and disable", "[mid]") {
     CHECK_FALSE(h->enabled());
     CHECK(h->target() == code.address() + k_add_at);
     CHECK(h->original_bytes().size() == 5);
+    CHECK(h->form() == jump_form::rel32);
     CHECK(code.as<int(int)>()(5) == 6);
     REQUIRE(h->enable().has_value());
     CHECK(code.as<int(int)>()(5) == 42);

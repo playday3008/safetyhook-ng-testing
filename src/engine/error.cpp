@@ -3,6 +3,7 @@
 #include <utility>
 
 #include <safetyhook-ng/error.hpp>
+#include <safetyhook-ng/policy/patch.hpp>
 
 namespace shng {
     auto to_string(errc code) -> std::string_view {
@@ -33,6 +34,18 @@ namespace shng {
                 return "not_enabled";
             case errc::already_enabled:
                 return "already_enabled";
+        }
+        return "unknown";
+    }
+
+    auto to_string(jump_form form) -> std::string_view {
+        switch (form) {
+            case jump_form::rel32:
+                return "rel32";
+            case jump_form::abs_indirect:
+                return "abs_indirect";
+            case jump_form::hot_patch:
+                return "hot_patch";
         }
         return "unknown";
     }

@@ -54,6 +54,9 @@ namespace shng {
     /// Stable, human-readable name of an error code.
     SHNG_API auto to_string(errc code) -> std::string_view;
 
+    /// Name of a jump form, spelled as its enumerator.
+    SHNG_API auto to_string(jump_form form) -> std::string_view;
+
     [[nodiscard]] inline auto
         make_error(errc code, std::uintptr_t address = 0, std::uint32_t os_code = 0)
             -> std::unexpected<error> {

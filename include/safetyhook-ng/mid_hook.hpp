@@ -139,6 +139,8 @@ namespace shng {
         }
 
         [[nodiscard]] auto target() const -> std::uintptr_t { return inner_.target(); }
+        /// The jump form the patch uses.
+        [[nodiscard]] auto form() const -> jump_form { return inner_.form(); }
         /// The bytes the patch replaces, from the target onward.
         [[nodiscard]] auto original_bytes() const -> std::span<const std::uint8_t> {
             return inner_.original_bytes();
