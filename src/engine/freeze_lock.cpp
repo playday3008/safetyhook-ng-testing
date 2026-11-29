@@ -7,6 +7,8 @@
 #ifdef _WIN32
 #    include <windows.h>
 #else
+#    include <ctime>
+
 #    include <sched.h>
 #    include <sys/syscall.h>
 #    include <unistd.h>
@@ -42,31 +44,57 @@ namespace shng::detail {
             sched_yield();
 #endif
         }
+
+        /// Monotonic milliseconds.
+        auto now_ms() -> std::uint64_t {
+#ifdef _WIN32
+            return GetTickCount64();
+#else
+            timespec ts {};
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            return (static_cast<std::uint64_t>(ts.tv_sec) * 1000U) +
+                   (static_cast<std::uint64_t>(ts.tv_nsec) / 1'000'000U);
+#endif
+        }
+
+        /// Takes the lock, or with `bounded` gives up once now_ms() passes `deadline`.
+        auto acquire(bool bounded, std::uint64_t deadline) -> bool {
+            const std::uint32_t self = current_thread();
+            // Only this thread ever stores its own id, so seeing it means this thread owns the
+            // lock.
+            if (g_owner.load(std::memory_order_relaxed) == self) {
+                g_depth.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            for (unsigned spins = 1;; ++spins) {
+                std::uint32_t expected = 0;
+                if (g_owner.load(std::memory_order_relaxed) == 0 &&
+                    g_owner.compare_exchange_weak(expected,
+                                                  self,
+                                                  std::memory_order_acquire,
+                                                  std::memory_order_relaxed)) {
+                    break;
+                }
+                if (spins % k_spins_per_yield == 0) {
+                    if (bounded && now_ms() >= deadline) {
+                        return false;
+                    }
+                    yield_thread();
+                } else {
+                    _mm_pause();
+                }
+            }
+            g_depth.store(1, std::memory_order_relaxed);
+            return true;
+        }
     } // namespace
 
     void freeze_lock_acquire() {
-        const std::uint32_t self = current_thread();
-        // Only this thread ever stores its own id, so seeing it means this thread owns the lock.
-        if (g_owner.load(std::memory_order_relaxed) == self) {
-            g_depth.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-        for (unsigned spins = 1;; ++spins) {
-            std::uint32_t expected = 0;
-            if (g_owner.load(std::memory_order_relaxed) == 0 &&
-                g_owner.compare_exchange_weak(expected,
-                                              self,
-                                              std::memory_order_acquire,
-                                              std::memory_order_relaxed)) {
-                break;
-            }
-            if (spins % k_spins_per_yield == 0) {
-                yield_thread();
-            } else {
-                _mm_pause();
-            }
-        }
-        g_depth.store(1, std::memory_order_relaxed);
+        acquire(false, 0);
+    }
+
+    auto freeze_lock_try_acquire(std::uint32_t timeout_ms) -> bool {
+        return acquire(true, now_ms() + timeout_ms);
     }
 
     void freeze_lock_release() {

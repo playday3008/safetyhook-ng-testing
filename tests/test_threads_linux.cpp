@@ -23,6 +23,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <safetyhook-ng/config.hpp>
+#include <safetyhook-ng/detail/freeze_lock.hpp>
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/inline_hook.hpp>
 #include <safetyhook-ng/options.hpp>
@@ -559,4 +560,43 @@ TEST_CASE("concurrent installs from two threads", "[threads]") {
     CHECK(installed[1].load() == 100);
     CHECK(wrong[0].load() == 0);
     CHECK(wrong[1].load() == 0);
+}
+
+TEST_CASE("install times out on a freeze lock held by another thread - threads", "[threads]") {
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    auto *target = code.as<int()>();
+
+    // Holds the freeze lock on another thread; gives it up after 3 s at the latest, so an
+    // install that ignores the timeout fails the checks below instead of hanging.
+    std::atomic<bool> held {false};
+    std::atomic<bool> release {false};
+    std::thread       holder([&] {
+        detail::freeze_lock_acquire();
+        held.store(true);
+        const auto give_up = std::chrono::steady_clock::now() + 3s;
+        while (!release.load() && std::chrono::steady_clock::now() < give_up) {
+            std::this_thread::sleep_for(1ms);
+        }
+        detail::freeze_lock_release();
+    });
+    while (!held.load()) {
+        std::this_thread::yield();
+    }
+
+    options o;
+    o.freeze_timeout_ms = 100;
+    const auto start    = std::chrono::steady_clock::now();
+    auto       hook     = ret43_hook::create(target, &seven, o);
+    const auto elapsed  = std::chrono::steady_clock::now() - start;
+    release.store(true);
+    holder.join();
+
+    REQUIRE_FALSE(hook.has_value());
+    CHECK(hook.error().code == errc::thread_freeze_failed);
+    CHECK(elapsed < 1s);
+    CHECK(std::memcmp(reinterpret_cast<const void *>(code.address()),
+                      k_ret43.data(),
+                      k_ret43.size()) == 0);
+    CHECK(target() == 43);
 }

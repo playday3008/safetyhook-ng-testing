@@ -40,14 +40,25 @@ namespace shng::detail {
             return reinterpret_cast<nt_get_next_thread_fn>(p);
         }
 
+        /// Holds the freeze lock if it could be taken within the freeze timeout.
         class freeze_guard {
           public:
-            freeze_guard() { freeze_lock_acquire(); }
+            explicit freeze_guard(std::uint32_t timeout_ms)
+                : owned_(freeze_lock_try_acquire(timeout_ms)) {}
             freeze_guard(const freeze_guard &)                     = delete;
             auto operator=(const freeze_guard &) -> freeze_guard & = delete;
             freeze_guard(freeze_guard &&)                          = delete;
             auto operator=(freeze_guard &&) -> freeze_guard &      = delete;
-            ~freeze_guard() { freeze_lock_release(); }
+            ~freeze_guard() {
+                if (owned_) {
+                    freeze_lock_release();
+                }
+            }
+
+            [[nodiscard]] auto owned() const -> bool { return owned_; }
+
+          private:
+            bool owned_;
         };
 
         auto ip_of(const CONTEXT &ctx) -> std::uintptr_t {
@@ -312,11 +323,14 @@ namespace shng::detail {
             }
         }
 
-        const freeze_guard guard;
-        const DWORD        self     = GetCurrentThreadId();
-        const ULONGLONG    deadline = GetTickCount64() + o.freeze_timeout_ms;
-        thread_set         set {next_thread == nullptr};
-        std::size_t        capacity = k_initial_capacity;
+        const freeze_guard guard {o.freeze_timeout_ms};
+        if (!guard.owned()) {
+            return make_error(errc::thread_freeze_failed);
+        }
+        const DWORD     self     = GetCurrentThreadId();
+        const ULONGLONG deadline = GetTickCount64() + o.freeze_timeout_ms;
+        thread_set      set {next_thread == nullptr};
+        std::size_t     capacity = k_initial_capacity;
 
         // Enumerate until a pass suspends nothing new: a thread created by a thread that was
         // still running during the previous pass is caught by the next one. If the storage

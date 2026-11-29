@@ -119,13 +119,25 @@ namespace shng::detail {
             g_state.fetch_sub(1, std::memory_order_release);
         }
 
-        struct freeze_guard {
-            freeze_guard() { freeze_lock_acquire(); }
-            ~freeze_guard() { freeze_lock_release(); }
+        /// Holds the freeze lock if it could be taken within the freeze timeout.
+        class freeze_guard {
+          public:
+            explicit freeze_guard(std::uint32_t timeout_ms)
+                : owned_(freeze_lock_try_acquire(timeout_ms)) {}
+            ~freeze_guard() {
+                if (owned_) {
+                    freeze_lock_release();
+                }
+            }
             freeze_guard(const freeze_guard &)                     = delete;
             auto operator=(const freeze_guard &) -> freeze_guard & = delete;
             freeze_guard(freeze_guard &&)                          = delete;
             auto operator=(freeze_guard &&) -> freeze_guard &      = delete;
+
+            [[nodiscard]] auto owned() const -> bool { return owned_; }
+
+          private:
+            bool owned_;
         };
 
         auto is_default(const struct sigaction &sa) -> bool {
@@ -346,11 +358,17 @@ namespace shng::detail {
         }
     } // namespace
 
+    // The bounded lock take, signal claim, freeze passes, write and thaw share one freeze state,
+    // so the steps stay in one body.
+    // NOLINTNEXTLINE(readability-function-cognitive-complexity)
     auto signal_stop_run(int                                                offset,
                          std::span<const threads::ip_map>                   maps,
                          detail::function_ref<std::expected<void, error>()> fn,
                          const options &o) -> std::expected<void, error> {
-        const freeze_guard guard;
+        const freeze_guard guard {o.freeze_timeout_ms};
+        if (!guard.owned()) {
+            return make_error(errc::thread_freeze_failed);
+        }
 
         // While frozen, the installer takes no signal: a host handler could run the target, and
         // another freezer's signal would park the installer itself.
