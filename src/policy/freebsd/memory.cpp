@@ -75,7 +75,21 @@ namespace shng::memory {
                                  : [addr] "r"(address), [size] "r"(size), [prot] "r"(prot)
                                  : "edx", "memory");
 #elifdef SHNG_ARCH_ARM64
-#    error "safetyhook-ng: freebsd_raw_syscall is not implemented for ARM64 yet"
+            // The number travels in x8 and the arguments in x0-x2. The kernel restores every
+            // register from the trap frame but writes a second result into x1, so x1 is an
+            // output as well. Explicit register variables pin the operands; they stay plain,
+            // non-const locals.
+            // NOLINTBEGIN(misc-const-correctness)
+            register std::uintptr_t nr __asm__("x8") = ret;
+            register std::uintptr_t x0 __asm__("x0") = address;
+            register std::size_t    x1 __asm__("x1") = size;
+            register std::intptr_t  x2 __asm__("x2") = prot;
+            // NOLINTEND(misc-const-correctness)
+            __asm__ __volatile__("svc #0"
+                                 : "+r"(x0), "+r"(x1), "=@cccs"(failed)
+                                 : "r"(nr), "r"(x2)
+                                 : "memory");
+            ret = x0;
 #else
 #    error "safetyhook-ng: no raw mprotect system call for this architecture"
 #endif
