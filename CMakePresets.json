@@ -103,6 +103,7 @@
                 "CMAKE_CONFIGURATION_TYPES": "Release;Debug",
                 "SHNG_BUILD_TESTS": "ON",
                 "SHNG_WERROR": "ON",
+                "SHNG_REQUIRE_PROCESSOR": "^(aarch64|arm64)$",
                 "CMAKE_C_COMPILER": "gcc",
                 "CMAKE_CXX_COMPILER": "g++"
             },
@@ -121,6 +122,7 @@
                 "CMAKE_CONFIGURATION_TYPES": "Release;Debug",
                 "SHNG_BUILD_TESTS": "ON",
                 "SHNG_WERROR": "ON",
+                "SHNG_REQUIRE_PROCESSOR": "^(aarch64|arm64)$",
                 "CMAKE_C_COMPILER": "clang",
                 "CMAKE_CXX_COMPILER": "clang++"
             },
@@ -139,6 +141,7 @@
                 "CMAKE_CONFIGURATION_TYPES": "Release;Debug",
                 "SHNG_BUILD_TESTS": "ON",
                 "SHNG_WERROR": "ON",
+                "SHNG_REQUIRE_PROCESSOR": "^(aarch64|arm64)$",
                 "CMAKE_C_COMPILER": "clang",
                 "CMAKE_CXX_COMPILER": "clang++",
                 "SHNG_BUILD_MODULE": "ON"

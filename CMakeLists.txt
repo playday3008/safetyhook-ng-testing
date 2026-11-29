@@ -24,6 +24,14 @@ option(SHNG_WERROR "Treat warnings as errors" OFF)
 option(SHNG_SHARED "Build a shared library" OFF)
 option(SHNG_BUILD_MODULE "Build the C++ module interface" OFF)
 option(SHNG_SYSTEM_CAPSTONE "Use a system-provided Capstone" OFF)
+# The linux-arm64-* presets build natively in the aarch64 container or on an ARM64 host; on any
+# other host they would build native code under an ARM64 name.
+set(SHNG_REQUIRE_PROCESSOR "" CACHE STRING "Regex CMAKE_SYSTEM_PROCESSOR must match, or empty")
+if(SHNG_REQUIRE_PROCESSOR AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "${SHNG_REQUIRE_PROCESSOR}")
+    message(FATAL_ERROR "CMAKE_SYSTEM_PROCESSOR is ${CMAKE_SYSTEM_PROCESSOR}, but this "
+        "configuration needs one matching ${SHNG_REQUIRE_PROCESSOR}; on an x86 host, run the "
+        "linux-arm64-* presets through tools/arm64-container.sh")
+endif()
 
 include(cmake/deps/capstone.cmake)
 
