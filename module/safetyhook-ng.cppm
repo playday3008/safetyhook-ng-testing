@@ -37,7 +37,7 @@ export namespace shng {
     using shng::with_threads;
 } // namespace shng
 
-#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
 export namespace shng {
     using shng::context;
     using shng::hook_mid;
@@ -46,6 +46,9 @@ export namespace shng {
     using shng::mid_user_fn;
 } // namespace shng
 
+#endif
+
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
 export namespace shng::x86 {
     using shng::x86::xmm;
 #    ifdef SHNG_ARCH_X64
@@ -54,6 +57,13 @@ export namespace shng::x86 {
     using shng::x86::context32;
 #    endif
 } // namespace shng::x86
+#endif
+
+#ifdef SHNG_ARCH_ARM64
+export namespace shng::arm64 {
+    using shng::arm64::context;
+    using shng::arm64::qreg;
+} // namespace shng::arm64
 #endif
 
 #ifdef SHNG_OS_LINUX

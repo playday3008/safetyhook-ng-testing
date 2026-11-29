@@ -43,7 +43,7 @@ namespace {
         return g_hook.original()(a, b) * 10;
     }
 
-#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
     auto mid_noop(shng::context & /*ctx*/) -> void {}
 #endif
 
@@ -64,7 +64,7 @@ namespace {
         if (cs && (cs->original() == nullptr || !cs->disable() || !cs->enable())) {
             return false;
         }
-#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
         auto mh = shng::mid_hook<custom_policies>::create(target, &mid_noop);
         auto mc =
             shng::mid_hook<>::create(target, [object](shng::context &) -> void { (void)object; });
@@ -86,7 +86,7 @@ template class shng::pointer_hook<int(int, int)>;
 template class shng::pointer_hook<int(int, int), custom_policies>;
 template class shng::call_site_hook<int(int, int)>;
 template class shng::call_site_hook<int(int, int), custom_policies>;
-#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
 template class shng::mid_hook<>;
 template class shng::mid_hook<custom_policies>;
 #endif

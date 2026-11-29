@@ -131,6 +131,25 @@
             }
         },
         {
+            "name": "linux-arm64-clang-module",
+            "displayName": "Linux ARM64 Clang module",
+            "generator": "Ninja Multi-Config",
+            "binaryDir": "${sourceDir}/build/linux-arm64-clang-module",
+            "cacheVariables": {
+                "CMAKE_CONFIGURATION_TYPES": "Release;Debug",
+                "SHNG_BUILD_TESTS": "ON",
+                "SHNG_WERROR": "ON",
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_COMPILER": "clang++",
+                "SHNG_BUILD_MODULE": "ON"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            }
+        },
+        {
             "name": "wine-x64",
             "displayName": "Wine x64",
             "generator": "Ninja Multi-Config",
@@ -354,8 +373,18 @@
             "configuration": "Release"
         },
         {
+            "name": "linux-arm64-clang-module-release",
+            "configurePreset": "linux-arm64-clang-module",
+            "configuration": "Release"
+        },
+        {
             "name": "linux-arm64-clang-debug",
             "configurePreset": "linux-arm64-clang",
+            "configuration": "Debug"
+        },
+        {
+            "name": "linux-arm64-clang-module-debug",
+            "configurePreset": "linux-arm64-clang-module",
             "configuration": "Debug"
         },
         {
@@ -594,8 +623,30 @@
             }
         },
         {
+            "name": "linux-arm64-clang-module-release",
+            "configurePreset": "linux-arm64-clang-module",
+            "configuration": "Release",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
             "name": "linux-arm64-clang-debug",
             "configurePreset": "linux-arm64-clang",
+            "configuration": "Debug",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "linux-arm64-clang-module-debug",
+            "configurePreset": "linux-arm64-clang-module",
             "configuration": "Debug",
             "output": {
                 "outputOnFailure": true

@@ -44,12 +44,16 @@ namespace {
     static_assert(std::is_nothrow_move_constructible_v<shng::call_site_hook<int(int, int)>>);
 #if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
     static_assert(sizeof(shng::x86::xmm) == 16);
+#elifdef SHNG_ARCH_ARM64
+    static_assert(sizeof(shng::arm64::qreg) == 16);
+    static_assert(std::is_same_v<shng::context, shng::arm64::context>);
+    static_assert(requires(shng::options o) { o.allow_scratch_clobber; });
 #endif
 #if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
     static_assert(shng::patch::patch_policy<shng::patch::abs_only>);
 #endif
 
-#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
     void SHNG_MID_CC on_mid(shng::context & /*ctx*/, void * /*user*/) {}
 
     [[maybe_unused]] constexpr shng::mid_user_fn k_mid = &on_mid;
