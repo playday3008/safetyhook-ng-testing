@@ -148,6 +148,16 @@ TEST_CASE("decode x64 high addresses keep full width") {
           0,
           1,
           4,
+          0},
+         {{0x67, 0x8B, 0x05, 0x10, 0x00, 0x00, 0x00},
+          0x7FFF'0000'1000,
+          7,
+          kind::unsupported,
+          0x1017,
+          3,
+          4,
+          0,
+          0,
           0}});
 }
 

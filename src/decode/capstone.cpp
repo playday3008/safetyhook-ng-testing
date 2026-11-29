@@ -34,9 +34,13 @@ namespace shng::detail::decode {
                 if (op.type == X86_OP_MEM &&
                     (op.mem.base == X86_REG_RIP || op.mem.base == X86_REG_EIP)) {
                     // A 67-prefixed EIP base wraps at 32 bits, which the relocator cannot rewrite.
-                    out.kind   = op.mem.base == X86_REG_RIP ? kind::pc_rel_mem : kind::unsupported;
-                    out.target = static_cast<std::uintptr_t>(
+                    const bool eip = op.mem.base == X86_REG_EIP;
+                    out.kind       = eip ? kind::unsupported : kind::pc_rel_mem;
+                    out.target     = static_cast<std::uintptr_t>(
                         static_cast<std::int64_t>(ci.address + ci.size) + op.mem.disp);
+                    if (eip) {
+                        out.target &= 0xFFFF'FFFFu;
+                    }
                     return;
                 }
             }
