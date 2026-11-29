@@ -15,7 +15,7 @@
 
 namespace shng::detail {
     namespace {
-        using nt_status = long;
+        using nt_status = LONG;
         using nt_get_next_thread_fn =
             nt_status(NTAPI *)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
 
@@ -45,6 +45,8 @@ namespace shng::detail {
             freeze_guard() { freeze_lock_acquire(); }
             freeze_guard(const freeze_guard &)                     = delete;
             auto operator=(const freeze_guard &) -> freeze_guard & = delete;
+            freeze_guard(freeze_guard &&)                          = delete;
+            auto operator=(freeze_guard &&) -> freeze_guard &      = delete;
             ~freeze_guard() { freeze_lock_release(); }
         };
 
@@ -91,6 +93,8 @@ namespace shng::detail {
             explicit thread_set(bool lock_heap) : heap_(lock_heap ? GetProcessHeap() : nullptr) {}
             thread_set(const thread_set &)                     = delete;
             auto operator=(const thread_set &) -> thread_set & = delete;
+            thread_set(thread_set &&)                          = delete;
+            auto operator=(thread_set &&) -> thread_set &      = delete;
             ~thread_set() {
                 resume_all();
                 release();
@@ -239,8 +243,8 @@ namespace shng::detail {
         }
 
         auto pass_toolhelp(thread_set &set, DWORD self) -> pass_result {
-            pass_result  r;
-            const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            pass_result r;
+            auto *const snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
             if (snap == INVALID_HANDLE_VALUE) {
                 fail(r, GetLastError());
                 return r;
@@ -292,6 +296,9 @@ namespace shng::detail {
         }
     } // namespace
 
+    // Validation, enumeration passes, the frozen write and the thaw share one thread_set, so the
+    // steps stay in one body.
+    // NOLINTNEXTLINE(readability-function-cognitive-complexity)
     auto win_suspend_all_run(std::span<const threads::ip_map>           maps,
                              function_ref<std::expected<void, error>()> fn,
                              const options                             &o,
@@ -305,11 +312,11 @@ namespace shng::detail {
             }
         }
 
-        freeze_guard    guard;
-        const DWORD     self     = GetCurrentThreadId();
-        const ULONGLONG deadline = GetTickCount64() + o.freeze_timeout_ms;
-        thread_set      set {next_thread == nullptr};
-        std::size_t     capacity = k_initial_capacity;
+        const freeze_guard guard;
+        const DWORD        self     = GetCurrentThreadId();
+        const ULONGLONG    deadline = GetTickCount64() + o.freeze_timeout_ms;
+        thread_set         set {next_thread == nullptr};
+        std::size_t        capacity = k_initial_capacity;
 
         // Enumerate until a pass suspends nothing new: a thread created by a thread that was
         // still running during the previous pass is caught by the next one. If the storage

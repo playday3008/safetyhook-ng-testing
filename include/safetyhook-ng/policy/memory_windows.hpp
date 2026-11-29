@@ -9,6 +9,8 @@
 #include <safetyhook-ng/config.hpp>
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/os.hpp>
+// Only reached from memory.hpp, whose include guard makes this a no-op.
+// NOLINTNEXTLINE(misc-header-include-cycle)
 #include <safetyhook-ng/policy/memory.hpp>
 
 /// Windows memory policies.

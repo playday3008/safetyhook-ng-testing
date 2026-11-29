@@ -32,9 +32,9 @@ namespace shng::detail {
     // designated initializers.
     struct granule_map {
         std::span<std::uint64_t> bits;
-        std::uintptr_t           exec_base;
-        std::size_t              first;
-        std::size_t              count;
+        std::uintptr_t           exec_base {};
+        std::size_t              first {};
+        std::size_t              count {};
 
         // Index of the first free run of granules that holds `size` bytes inside `range`, or
         // no_run.

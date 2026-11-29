@@ -8,7 +8,7 @@
 
 namespace shng::memory {
     namespace {
-        using nt_status = long;
+        using nt_status = LONG;
 
         using nt_protect_fn = nt_status(NTAPI *)(HANDLE, PVOID *, PSIZE_T, ULONG, PULONG);
         using nt_write_fn   = nt_status(NTAPI *)(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
@@ -98,24 +98,24 @@ namespace shng::memory {
             -> change_result {
             DWORD old = 0;
             if (VirtualProtect(reinterpret_cast<void *>(address), size, native, &old) == 0) {
-                return {false, GetLastError(), 0};
+                return {.ok = false, .os_code = GetLastError(), .old = 0};
             }
-            return {true, 0, old};
+            return {.ok = true, .os_code = 0, .old = old};
         }
 
         auto change_nt(std::uintptr_t address, std::size_t size, DWORD native) -> change_result {
             const auto fn = nt_protect_ptr();
             if (fn == nullptr) {
-                return {false, 0, 0};
+                return {.ok = false, .os_code = 0, .old = 0};
             }
-            PVOID      base   = reinterpret_cast<void *>(address);
+            auto      *base   = reinterpret_cast<void *>(address);
             SIZE_T     len    = size;
             ULONG      old    = 0;
             const auto status = fn(GetCurrentProcess(), &base, &len, native, &old);
             if (status < 0) {
-                return {false, static_cast<std::uint32_t>(status), 0};
+                return {.ok = false, .os_code = static_cast<std::uint32_t>(status), .old = 0};
             }
-            return {true, 0, old};
+            return {.ok = true, .os_code = 0, .old = old};
         }
 
         auto change(backend be, std::uintptr_t address, std::size_t size, DWORD native)
@@ -134,6 +134,8 @@ namespace shng::memory {
 
         void restore_impl(backend be, const restore_token &token) {
             for (std::size_t i = token.count; i-- > 0;) {
+                // Index bounded by the loop or capacity guard.
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                 const auto &e = token.entries[i];
                 change(be, e.base, e.size, e.native);
             }
@@ -176,6 +178,8 @@ namespace shng::memory {
                     restore_impl(be, token);
                     return make_error(errc::failed_to_protect, cur, r.os_code);
                 }
+                // Index bounded by the loop or capacity guard.
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                 token.entries[token.count++] = {.base = cur, .size = chunk, .native = r.old};
                 cur                          = chunk_end;
             }
@@ -227,6 +231,9 @@ namespace shng::memory {
                     }
                     const auto status = fn(GetCurrentProcess(),
                                            dst,
+                                           // NtWriteVirtualMemory takes a non-const buffer but only
+                                           // reads it.
+                                           // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
                                            const_cast<std::uint8_t *>(bytes.data()),
                                            bytes.size(),
                                            &done);
