@@ -11,6 +11,7 @@
 #    include <array>
 #    include <expected>
 #    include <span>
+#    include <type_traits>
 #    include <utility>
 
 #    include <safetyhook-ng/detail/insn.hpp>
@@ -271,85 +272,21 @@ namespace shng {
 
             state s_ {};
         };
-
-        /// Typed interface shared by every call_site_hook specialization. `Derived` is the
-        /// specialization, `Sig` its function type with any calling convention.
-        template<class Derived, class Sig, policy_pack P>
-        class typed_call_site_hook {
-          public:
-            using fn_type = Sig *;
-
-            /// Redirects the `call rel32` or `jmp rel32` at `site` to `destination`, recording
-            /// its old target as original(). On x64, a destination out of rel32 reach of the
-            /// site gets a 14-byte absolute-jump thunk from P::alloc within reach, which the
-            /// displacement then targets; nothing is allocated otherwise. Unless
-            /// `o.start_disabled`, the hook is then enabled. Fails with errc::invalid_argument
-            /// for a null site or destination, a site that is not mapped and readable, or one
-            /// that is not a `call`/`jmp` with a 4-byte displacement (`jmp rel8`, `jcc`, indirect
-            /// branches and other instructions are rejected); with the allocator's error if no
-            /// thunk fits within reach; and with the memory or thread policy's error from enable.
-            /// A failed create leaves the site unchanged and nothing allocated.
-            [[nodiscard]] static auto create(void *site, fn_type destination, const options &o = {})
-                -> std::expected<Derived, error> {
-                auto hook =
-                    basic_call_site_hook<P>::create(reinterpret_cast<std::uintptr_t>(site),
-                                                    reinterpret_cast<std::uintptr_t>(destination),
-                                                    o);
-                if (!hook) {
-                    return std::unexpected {hook.error()};
-                }
-                Derived out;
-                static_cast<typed_call_site_hook &>(out).hook_ = std::move(*hook);
-                return out;
-            }
-
-            /// The branch target before the hook, called directly (not through the site); null
-            /// for an empty hook.
-            [[nodiscard]] auto original() const -> fn_type {
-                return reinterpret_cast<fn_type>(hook_.original());
-            }
-            /// Address of the hooked branch instruction; 0 for an empty hook.
-            [[nodiscard]] auto site() const -> std::uintptr_t { return hook_.site(); }
-            [[nodiscard]] auto destination() const -> fn_type {
-                return reinterpret_cast<fn_type>(hook_.destination());
-            }
-            /// Writes the new displacement. errc::already_enabled if the hook is enabled,
-            /// errc::invalid_argument if the site no longer holds the displacement found at
-            /// create.
-            [[nodiscard]] auto enable() -> std::expected<void, error> { return hook_.enable(); }
-            /// Writes the old displacement back if the site still holds this hook's; if
-            /// something else replaced it since, leaves it alone and still succeeds. The thunk,
-            /// if any, is kept and still jumps to the destination. errc::not_enabled if the hook
-            /// is not enabled.
-            [[nodiscard]] auto disable() -> std::expected<void, error> { return hook_.disable(); }
-            [[nodiscard]] auto enabled() const -> bool { return hook_.enabled(); }
-            /// Disables, leaving an empty hook. A thunk the site has ever branched to stays
-            /// allocated; one that never was (start_disabled without an enable) is freed.
-            void reset() { hook_.reset(); }
-            /// True unless the hook is empty (default-constructed, moved from or reset).
-            explicit operator bool() const { return static_cast<bool>(hook_); }
-
-          private:
-            friend Derived;
-            typed_call_site_hook() = default;
-
-            basic_call_site_hook<P> hook_;
-        };
     } // namespace detail
 
     /// Redirects one `call rel32` or `jmp rel32` instruction to a function with the same
     /// signature by rewriting its 4-byte displacement; the rest of the code is untouched.
-    /// `Sig` is a function type `R(A...)`; on x86 it may carry a calling convention, as for
-    /// inline_hook. original() is the old branch target, so the destination can call it.
-    /// x86 and x64 only.
+    /// `Sig` is any function type, variadic and noexcept ones included, with a calling
+    /// convention where the function has one. original() is the old branch target, so the
+    /// destination can call it. x86 and x64 only.
     ///
     /// Lifetime: move-only; destroying or resetting the hook disables it. The code at the site
     /// must stay mapped while the hook is enabled. A thread already running the destination
     /// when the hook is disabled keeps running it, so keep the destination callable until such
-    /// calls are done. A thunk (x64, far destination) is 16 bytes; once the site has branched
-    /// to it, a later hook may have recorded it as its original, so it is never freed and keeps
-    /// jumping to the destination. A thunk that was never published (a failed create, or
-    /// start_disabled without an enable) is freed on reset.
+    /// calls are done. Once the site has branched to a thunk (x64, far destination), a later
+    /// hook may have recorded the thunk as its original, so its 16-byte allocation is never
+    /// freed and it keeps jumping to the destination. A thunk that was never published (a failed
+    /// create, or start_disabled without an enable) is freed on reset.
     ///
     /// Stacking: a later hook on the same site records the earlier hook's destination (or
     /// thunk) as its original. Hooks on one site must be reset or destroyed in reverse order of
@@ -367,38 +304,65 @@ namespace shng {
     /// inside run_frozen, right before the write. Disabling also remaps a thread stopped on the
     /// thunk to the old target. The observer sees on_unpatch only when disable actually writes the
     /// old displacement back. A hook object itself is not thread-safe.
-    template<class Sig, policy_pack Policies = default_policies>
-    class call_site_hook;
+    template<class Sig, policy_pack P = default_policies>
+        requires std::is_function_v<Sig>
+    class call_site_hook {
+      public:
+        using fn_type = Sig *;
 
-// One specialization per calling convention keyword, as for inline_hook.
-// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
-#    define SHNG_DETAIL_CALL_SITE_HOOK(CC)                                                        \
-        template<class R, class... A, policy_pack P>                                              \
-        class call_site_hook<R CC(A...), P>                                                       \
-            : public detail::typed_call_site_hook<call_site_hook<R CC(A...), P>, R CC(A...), P> { \
-        };
+        /// Redirects the `call rel32` or `jmp rel32` at `site` to `destination`, recording
+        /// its old target as original(). On x64, a destination out of rel32 reach of the
+        /// site gets a 14-byte absolute-jump thunk from P::alloc within reach, which the
+        /// displacement then targets; nothing is allocated otherwise. Unless
+        /// `o.start_disabled`, the hook is then enabled. Fails with errc::invalid_argument
+        /// for a null site or destination, a site that is not mapped and readable, or one
+        /// that is not a `call`/`jmp` with a 4-byte displacement (`jmp rel8`, `jcc`, indirect
+        /// branches and other instructions are rejected); with the allocator's error if no
+        /// thunk fits within reach; and with the memory or thread policy's error from enable.
+        /// A failed create leaves the site unchanged and nothing allocated.
+        [[nodiscard]] static auto create(void *site, fn_type destination, const options &o = {})
+            -> std::expected<call_site_hook, error> {
+            auto hook = detail::basic_call_site_hook<P>::create(
+                reinterpret_cast<std::uintptr_t>(site),
+                reinterpret_cast<std::uintptr_t>(destination),
+                o);
+            if (!hook) {
+                return std::unexpected {hook.error()};
+            }
+            call_site_hook out;
+            out.hook_ = std::move(*hook);
+            return out;
+        }
 
-    SHNG_DETAIL_CALL_SITE_HOOK()
-#    ifdef SHNG_ARCH_X86
-#        ifdef _MSC_VER
-    SHNG_DETAIL_CALL_SITE_HOOK(__stdcall)
-    SHNG_DETAIL_CALL_SITE_HOOK(__fastcall)
-    SHNG_DETAIL_CALL_SITE_HOOK(__vectorcall)
-// MSVC and GCC accept thiscall only on member functions.
-#            ifdef __clang__
-    SHNG_DETAIL_CALL_SITE_HOOK(__thiscall)
-#            endif
-#        else
-    SHNG_DETAIL_CALL_SITE_HOOK(__attribute__((stdcall)))
-    SHNG_DETAIL_CALL_SITE_HOOK(__attribute__((fastcall)))
-#            ifdef __clang__
-    SHNG_DETAIL_CALL_SITE_HOOK(__attribute__((thiscall)))
-    SHNG_DETAIL_CALL_SITE_HOOK(__attribute__((vectorcall)))
-#            endif
-#        endif
-#    endif
+        /// The branch target before the hook, called directly (not through the site); null
+        /// for an empty hook.
+        [[nodiscard]] auto original() const -> fn_type {
+            return reinterpret_cast<fn_type>(hook_.original());
+        }
+        /// Address of the hooked branch instruction; 0 for an empty hook.
+        [[nodiscard]] auto site() const -> std::uintptr_t { return hook_.site(); }
+        [[nodiscard]] auto destination() const -> fn_type {
+            return reinterpret_cast<fn_type>(hook_.destination());
+        }
+        /// Writes the new displacement. errc::already_enabled if the hook is enabled,
+        /// errc::invalid_argument if the site no longer holds the displacement found at
+        /// create.
+        [[nodiscard]] auto enable() -> std::expected<void, error> { return hook_.enable(); }
+        /// Writes the old displacement back if the site still holds this hook's; if
+        /// something else replaced it since, leaves it alone and still succeeds. The thunk,
+        /// if any, is kept and still jumps to the destination. errc::not_enabled if the hook
+        /// is not enabled.
+        [[nodiscard]] auto disable() -> std::expected<void, error> { return hook_.disable(); }
+        [[nodiscard]] auto enabled() const -> bool { return hook_.enabled(); }
+        /// Disables, leaving an empty hook. A thunk the site has ever branched to stays
+        /// allocated; one that never was (start_disabled without an enable) is freed.
+        void reset() { hook_.reset(); }
+        /// True unless the hook is empty (default-constructed, moved from or reset).
+        explicit operator bool() const { return static_cast<bool>(hook_); }
 
-#    undef SHNG_DETAIL_CALL_SITE_HOOK
+      private:
+        detail::basic_call_site_hook<P> hook_;
+    };
 } // namespace shng
 
 #endif

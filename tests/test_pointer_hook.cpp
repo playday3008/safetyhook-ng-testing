@@ -1,3 +1,4 @@
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -7,6 +8,7 @@
 #include <initializer_list>
 #include <span>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -46,6 +48,54 @@ namespace {
     }
 
     fn_t g_callback = &add_one;
+
+    using noexcept_fn_t = int (*)(int) noexcept;
+
+    SHNG_TEST_NOINLINE auto add_one_noexcept(int x) noexcept -> int {
+        return x + 1;
+    }
+
+    SHNG_TEST_NOINLINE auto times_ten_noexcept(int x) noexcept -> int {
+        return x * 10;
+    }
+
+    noexcept_fn_t g_noexcept_callback = &add_one_noexcept;
+
+    using variadic_fn_t = int (*)(int, ...);
+
+    /// Sum of the `n` int arguments after `n`, plus `bias`.
+    auto sum_ints(int bias, int n, va_list args) -> int {
+        int sum = bias;
+        for (int i = 0; i < n; ++i) {
+            sum += va_arg(args, int);
+        }
+        return sum;
+    }
+
+    SHNG_TEST_NOINLINE auto sum(int n, ...) -> int {
+        va_list args;
+        va_start(args, n);
+        const int out = sum_ints(0, n, args);
+        va_end(args);
+        return out;
+    }
+
+    SHNG_TEST_NOINLINE auto sum_plus_100(int n, ...) -> int {
+        va_list args;
+        va_start(args, n);
+        const int out = sum_ints(100, n, args);
+        va_end(args);
+        return out;
+    }
+
+    variadic_fn_t g_variadic_callback = &sum;
+
+    /// Reads `*slot` at call time, so the caller sees what the hook wrote.
+    template<class Fn>
+    SHNG_TEST_NOINLINE auto load_slot(Fn *slot) -> Fn {
+        Fn *volatile p = slot;
+        return *p;
+    }
 
     /// Loads the slot at call time, so the call sees what the hook wrote.
     SHNG_TEST_NOINLINE auto call_through(fn_t *slot, int x) -> int {
@@ -224,6 +274,26 @@ TEST_CASE("reset leaves a slot another hook replaced", "[pointer]") {
     CHECK(g_callback == &times_ten);
     c->reset();
     CHECK(g_callback == &add_one);
+}
+
+TEST_CASE("pointer hook takes noexcept and variadic signatures", "[pointer]") {
+    g_noexcept_callback = &add_one_noexcept;
+    auto nx = pointer_hook<int(int) noexcept>::create(&g_noexcept_callback, &times_ten_noexcept);
+    REQUIRE(nx.has_value());
+    static_assert(std::is_same_v<decltype(nx->original()), noexcept_fn_t>);
+    CHECK(load_slot(&g_noexcept_callback)(4) == 40);
+    CHECK(nx->original()(4) == 5);
+    nx->reset();
+    CHECK(g_noexcept_callback == &add_one_noexcept);
+
+    g_variadic_callback = &sum;
+    auto va             = pointer_hook<int(int, ...)>::create(&g_variadic_callback, &sum_plus_100);
+    REQUIRE(va.has_value());
+    static_assert(std::is_same_v<decltype(va->original()), variadic_fn_t>);
+    CHECK(load_slot(&g_variadic_callback)(3, 1, 2, 3) == 106);
+    CHECK(va->original()(2, 5, 6) == 11);
+    va->reset();
+    CHECK(g_variadic_callback == &sum);
 }
 
 TEST_CASE("misaligned slot is rejected", "[pointer]") {

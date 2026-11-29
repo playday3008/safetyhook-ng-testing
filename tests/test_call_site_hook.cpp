@@ -6,6 +6,7 @@
 #include <array>
 #include <expected>
 #include <span>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -188,6 +189,15 @@ namespace {
 
     auto at(const test::code_buffer &b, std::size_t off) -> fn_t {
         return reinterpret_cast<fn_t>(b.address() + off);
+    }
+
+    auto return_seven_noexcept() noexcept -> int {
+        return 7;
+    }
+
+    /// Never reads its variadic arguments, so the branch at the site needs to pass none.
+    auto return_eight_variadic(...) -> int {
+        return 8;
     }
 
 #ifdef SHNG_ARCH_X64
@@ -476,6 +486,29 @@ TEST_CASE("stacked call-site hooks leave a site another hook replaced") {
         b->reset();
         CHECK(entry() == 2);
     }
+}
+
+TEST_CASE("call site hook takes noexcept and variadic signatures") {
+    auto buf = make_call();
+    REQUIRE(buf.address() != 0);
+    const auto entry = buf.as<int()>();
+    auto      *site  = reinterpret_cast<void *>(buf.address() + k_prologue.size());
+
+    auto nx = call_site_hook<int() noexcept, test_policies>::create(site, &return_seven_noexcept);
+    REQUIRE(nx.has_value());
+    static_assert(std::is_same_v<decltype(nx->original()), int (*)() noexcept>);
+    CHECK(entry() == 7);
+    CHECK(nx->original()() == 1);
+    nx->reset();
+    CHECK(entry() == 1);
+
+    auto va = call_site_hook<int(...), test_policies>::create(site, &return_eight_variadic);
+    REQUIRE(va.has_value());
+    static_assert(std::is_same_v<decltype(va->original()), int (*)(...)>);
+    CHECK(entry() == 8);
+    CHECK(va->original()() == 1);
+    va->reset();
+    CHECK(entry() == 1);
 }
 
 TEST_CASE("non-branch site rejected") {
