@@ -1,0 +1,660 @@
+#include <cerrno>
+#include <csignal>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <fcntl.h>
+#include <optional>
+#include <pthread.h>
+#include <signal.h>
+#include <string_view>
+#include <sys/types.h>
+// sys/types.h first: the headers below need its types.
+#include <sys/syscall.h>
+#include <sys/sysctl.h>
+#include <sys/thr.h>
+#include <sys/user.h>
+#include <sys/wait.h>
+#include <thread>
+#include <type_traits>
+#include <unistd.h>
+#include <vector>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <safetyhook-ng/config.hpp>
+#include <safetyhook-ng/detail/freeze_lock.hpp>
+#include <safetyhook-ng/error.hpp>
+#include <safetyhook-ng/inline_hook.hpp>
+#include <safetyhook-ng/options.hpp>
+#include <safetyhook-ng/policy/default_policies.hpp>
+#include <safetyhook-ng/policy/threads.hpp>
+
+#include "support/code_buffer.hpp"
+#include "support/signal_stop_support.hpp"
+
+namespace {
+    using namespace shng;
+    using namespace std::chrono_literals;
+    using namespace shng::test;
+
+    using stop_policies = with_threads<default_policies, threads::freebsd_signal_stop<>>;
+
+    using ret43_hook = inline_hook<int(), stop_policies>;
+    using retry_hook = inline_hook<int(), test::retry_policies<stop_policies>>;
+
+    auto current_tid() -> pid_t {
+        long id = 0; // NOLINT(google-runtime-int): thr_self takes a long.
+        thr_self(&id);
+        return static_cast<pid_t>(id);
+    }
+
+    /// The kern.proc.pid record of thread `tid` of this process, if it is listed.
+    auto thread_record(pid_t tid) -> std::optional<kinfo_proc> {
+        const std::array<int, 4> mib {CTL_KERN,
+                                      KERN_PROC,
+                                      KERN_PROC_PID | KERN_PROC_INC_THREAD,
+                                      getpid()};
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            std::size_t len = 0;
+            if (sysctl(mib.data(), mib.size(), nullptr, &len, nullptr, 0) != 0) {
+                return std::nullopt;
+            }
+            std::vector<kinfo_proc> records((len / sizeof(kinfo_proc)) + 8);
+            len = records.size() * sizeof(kinfo_proc);
+            if (sysctl(mib.data(), mib.size(), records.data(), &len, nullptr, 0) != 0) {
+                if (errno == ENOMEM) {
+                    continue;
+                }
+                return std::nullopt;
+            }
+            for (std::size_t i = 0; i < len / sizeof(kinfo_proc); ++i) {
+                if (records[i].ki_tid == tid) {
+                    return records[i];
+                }
+            }
+            return std::nullopt;
+        }
+        return std::nullopt;
+    }
+
+    /// True if thread `tid` of this process sleeps on the wait channel `wmesg`.
+    auto sleeps_on(pid_t tid, std::string_view wmesg) -> bool {
+        const auto r = thread_record(tid);
+        return r && r->ki_stat == SSLEEP && std::string_view {r->ki_wmesg} == wmesg;
+    }
+
+    /// A thread that cannot take the stop signal although signal_stop does not see it block
+    /// the signal: the parent side of a vfork, which sleeps uninterruptibly on "ppwait" until
+    /// the child, waiting on a pipe, exits on release(). The kernel's vfork wait runs before
+    /// signal delivery on its way back to user mode (TDA_VFORK precedes TDA_SIG).
+    class stalled_thread {
+      public:
+        stalled_thread() {
+            REQUIRE(::pipe2(pipe_.data(), O_CLOEXEC) == 0);
+            thread_ = std::thread([this] { run(); });
+            wait_for([&] { return tid_.load() != 0; });
+            for (int i = 0; i < 5000 && !sleeps_on(tid_.load(), "ppwait"); ++i) {
+                std::this_thread::sleep_for(1ms);
+            }
+            REQUIRE(sleeps_on(tid_.load(), "ppwait"));
+        }
+        stalled_thread(const stalled_thread &)                     = delete;
+        auto operator=(const stalled_thread &) -> stalled_thread & = delete;
+        ~stalled_thread() { release(); }
+
+        /// Lets the thread go and joins it; true if its child exited normally.
+        auto release() -> bool {
+            if (thread_.joinable()) {
+                const char go = 1;
+                static_cast<void>(::write(pipe_[1], &go, 1));
+                thread_.join();
+                ::close(pipe_[0]);
+                ::close(pipe_[1]);
+            }
+            return ok_.load();
+        }
+
+      private:
+        void run() {
+            tid_.store(current_tid());
+            // The child only blocks in read and exits, both raw system calls.
+            // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.vfork)
+            const pid_t child = vfork();
+            if (child == 0) {
+                char go = 0;
+                syscall(SYS_read, pipe_[0], &go, 1);
+                syscall(SYS_exit, 0);
+            }
+            int status = 0;
+            ok_.store(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status));
+        }
+
+        std::array<int, 2> pipe_ {-1, -1};
+        std::atomic<pid_t> tid_ {0};
+        std::atomic<bool>  ok_ {false};
+        std::thread        thread_;
+    };
+
+    /// Every real-time signal.
+    auto rt_set() -> sigset_t {
+        sigset_t set;
+        sigemptyset(&set);
+        for (int sig = SIGRTMIN; sig <= SIGRTMAX; ++sig) {
+            sigaddset(&set, sig);
+        }
+        return set;
+    }
+} // namespace
+
+TEST_CASE("signal_stop is the freebsd default", "[threads]") {
+    STATIC_REQUIRE(std::is_same_v<default_policies::threads, threads::freebsd_signal_stop<>>);
+    STATIC_REQUIRE(std::is_same_v<threads::platform_default, threads::freebsd_signal_stop<>>);
+    STATIC_REQUIRE(threads::thread_policy<threads::freebsd_signal_stop<3>>);
+}
+
+TEST_CASE("hooking a function other threads are spinning in", "[threads]") {
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    auto *fn = code.as<int()>();
+
+    std::atomic<int>           wrong {0};
+    std::atomic<int>           hooked {0};
+    std::atomic<std::uint64_t> calls {0};
+    spin_workers               workers;
+    workers.spawn(4, [&](const std::atomic<bool> &stop) {
+        while (!stop.load(std::memory_order_relaxed)) {
+            const int r = fn();
+            if (r == 7) {
+                hooked.fetch_add(1, std::memory_order_relaxed);
+            } else if (r != 43) {
+                wrong.fetch_add(1, std::memory_order_relaxed);
+            }
+            calls.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    wait_for([&] { return calls.load() >= 4000; });
+
+    int failures = 0;
+    for (int i = 0; i < 100; ++i) {
+        auto h = ret43_hook::create(fn, &seven);
+        if (!h) {
+            ++failures;
+            continue;
+        }
+        std::this_thread::sleep_for(100us);
+        h->reset();
+    }
+    workers.stop();
+
+    CHECK(failures == 0);
+    CHECK(wrong.load() == 0);
+    CHECK(hooked.load() > 0);
+    CHECK(fn() == 43);
+}
+
+TEST_CASE("ip inside stolen bytes is moved to trampoline", "[threads]") {
+    using hook_t = inline_hook<spin_fn, with_patch<stop_policies, spin_patch>>;
+    auto code    = test::make_code(k_spin);
+    REQUIRE(code.address() != 0);
+
+    volatile std::uint8_t flag {0};
+    std::atomic<bool>     entered {false};
+    std::atomic<int>      result {0};
+    std::thread           worker([&] {
+        entered.store(true);
+        result.store(call_spin(code.as<spin_fn>(), &flag));
+    });
+    wait_for([&] { return entered.load(); });
+    // Long enough that the worker sits in the loop when it is frozen.
+    std::this_thread::sleep_for(50ms);
+
+    options o;
+    // The absolute form on ARM64 clobbers x16, which k_spin leaves dead.
+    o.allow_scratch_clobber = true;
+    auto h                  = hook_t::create(code.as<spin_fn>(), &spin_seven, o);
+    flag                    = 1;
+    worker.join();
+
+    REQUIRE(h.has_value());
+    CHECK(h->original_bytes().size() == k_spin_stolen);
+    // 42 only if the worker left the loop through the trampoline copy; 7 would mean it was not
+    // yet inside the target, and a missed remap would have crashed in the patch bytes.
+    CHECK(result.load() == 42);
+}
+
+TEST_CASE("signal_stop stops threads that are being created", "[threads]") {
+    using marking_hook = inline_hook<int(), with_memory<stop_policies, marking_memory>>;
+    auto code          = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    auto *fn = code.as<int()>();
+
+    // Each new thread runs the target and records whether it ever ran while a write was in
+    // progress.
+    std::atomic<int>           ran_during_write {0};
+    std::atomic<int>           wrong {0};
+    std::atomic<std::uint64_t> created {0};
+    spin_workers               creators;
+    creators.spawn(4, [&](const std::atomic<bool> &stop) {
+        while (!stop.load(std::memory_order_relaxed)) {
+            std::thread t([&] {
+                for (int i = 0; i < 4; ++i) {
+                    if (g_writing.load()) {
+                        ran_during_write.fetch_add(1);
+                    }
+                    const int r = fn();
+                    if (r != 43 && r != 7) {
+                        wrong.fetch_add(1);
+                    }
+                }
+            });
+            t.join();
+            created.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    wait_for([&] { return created.load() >= 100; });
+
+    int failures = 0;
+    for (int i = 0; i < 200; ++i) {
+        auto h = marking_hook::create(fn, &seven);
+        if (!h) {
+            ++failures;
+            continue;
+        }
+        h->reset();
+    }
+    creators.stop();
+
+    CHECK(failures == 0);
+    CHECK(ran_during_write.load() == 0);
+    CHECK(wrong.load() == 0);
+    CHECK(fn() == 43);
+}
+
+TEST_CASE("signal_stop no deadlock with malloc-hammering threads", "[threads]") {
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+
+    std::atomic<std::uint64_t> rounds {0};
+    spin_workers               workers;
+    workers.spawn(4, [&](const std::atomic<bool> &stop) {
+        std::size_t size = 16;
+        while (!stop.load(std::memory_order_relaxed)) {
+            void *volatile p = std::malloc(size);
+            if (p != nullptr) {
+                static_cast<volatile char *>(p)[0] = 1;
+            }
+            std::free(p);
+            size = size >= 65536 ? 16 : size * 2;
+            rounds.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    wait_for([&] { return rounds.load() >= 4000; });
+
+    const auto start    = std::chrono::steady_clock::now();
+    int        failures = 0;
+    for (int i = 0; i < 100; ++i) {
+        auto h = ret43_hook::create(code.as<int()>(), &seven);
+        if (!h) {
+            ++failures;
+            continue;
+        }
+        if (code.as<int()>()() != 7) {
+            ++failures;
+        }
+        h->reset();
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    workers.stop();
+
+    CHECK(failures == 0);
+    CHECK(elapsed < 30s);
+}
+
+TEST_CASE("signal_stop goes on without a thread that keeps the signal blocked", "[threads]") {
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+
+    std::atomic<bool>          blocked {false};
+    std::atomic<std::uint64_t> spins {0};
+    spin_workers               workers;
+    workers.spawn(1, [&](const std::atomic<bool> &stop) {
+        const sigset_t set = rt_set();
+        pthread_sigmask(SIG_BLOCK, &set, nullptr);
+        blocked.store(true);
+        while (!stop.load(std::memory_order_relaxed)) {
+            spins.fetch_add(1, std::memory_order_relaxed);
+        }
+        // An instance of the stop signal left pending here would take its default action,
+        // which ends the process, once unblocked.
+        pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
+    });
+    wait_for([&] { return blocked.load(); });
+
+    options o;
+    o.freeze_timeout_ms = 1000;
+    const auto start    = std::chrono::steady_clock::now();
+    auto       h        = ret43_hook::create(code.as<int()>(), &seven, o);
+    const auto elapsed  = std::chrono::steady_clock::now() - start;
+    const bool hooked   = h.has_value() && code.as<int()>()() == 7;
+    if (h) {
+        h->reset();
+    }
+    const auto spins_after = spins.load();
+    std::this_thread::sleep_for(20ms);
+    const bool still_spinning = spins.load() > spins_after;
+    workers.stop();
+
+    INFO("error " << (h ? 0 : static_cast<int>(h.error().code)));
+    CHECK(hooked);
+    // The freeze waited only the settle grace for it, not the freeze timeout.
+    CHECK(elapsed < 500ms);
+    CHECK(still_spinning);
+    CHECK(code.as<int()>()() == 43);
+}
+
+TEST_CASE("signal_stop freezes more threads than the kernel queues signals for", "[threads]") {
+    // A thread-directed sigqueue fails with EAGAIN once this many queued signals of the process
+    // are pending.
+    int         limit = 0;
+    std::size_t size  = sizeof(limit);
+    REQUIRE(sysctlbyname("kern.sigqueue.max_pending_per_proc", &limit, &size, nullptr, 0) == 0);
+    if (limit > 1024) {
+        SKIP("kern.sigqueue.max_pending_per_proc is " << limit);
+    }
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+
+    // Every worker has the signal blocked when it is sent it, so it stays queued until the
+    // worker unblocks it at unblock_at, 50 ms after the install starts.
+    const auto                 count = static_cast<std::size_t>(limit) + 64;
+    std::atomic<std::size_t>   blocked {0};
+    std::atomic<std::int64_t>  unblock_at {0};
+    std::atomic<std::uint64_t> spins {0};
+    spin_workers               workers;
+    workers.spawn(count, [&](const std::atomic<bool> &stop) {
+        const sigset_t set = rt_set();
+        pthread_sigmask(SIG_BLOCK, &set, nullptr);
+        blocked.fetch_add(1);
+        for (;;) {
+            const auto at = unblock_at.load();
+            if (stop.load(std::memory_order_relaxed) ||
+                (at != 0 && std::chrono::steady_clock::now().time_since_epoch().count() >= at)) {
+                break;
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+        pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
+        while (!stop.load(std::memory_order_relaxed)) {
+            spins.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::sleep_for(1ms);
+        }
+    });
+    wait_for([&] { return blocked.load() == count; });
+
+    options o;
+    o.freeze_timeout_ms = 5000;
+    const auto start    = std::chrono::steady_clock::now();
+    unblock_at.store((start + 50ms).time_since_epoch().count());
+    auto       h       = ret43_hook::create(code.as<int()>(), &seven, o);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    const bool hooked  = h.has_value() && code.as<int()>()() == 7;
+    if (h) {
+        h->reset();
+    }
+    workers.stop();
+
+    INFO("error " << (h ? 0 : static_cast<int>(h.error().code)) << " os "
+                  << (h ? 0U : h.error().os_code));
+    CHECK(hooked);
+    // The sends waited for the workers to unblock and take their signals, not for the timeout.
+    CHECK(elapsed >= 50ms);
+    CHECK(elapsed < 2s);
+    CHECK(code.as<int()>()() == 43);
+}
+
+TEST_CASE("signal_stop fails cleanly when a thread cannot take the signal", "[threads]") {
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    const auto before = bytes_at(code.address(), k_ret43.size());
+
+    stalled_thread stalled;
+
+    options o;
+    o.freeze_timeout_ms = 100;
+    const auto start    = std::chrono::steady_clock::now();
+    auto       h        = ret43_hook::create(code.as<int()>(), &seven, o);
+    const auto elapsed  = std::chrono::steady_clock::now() - start;
+
+    // The stop signal still queued for the thread would kill the process once it wakes, unless
+    // the freeze discarded it.
+    CHECK(stalled.release());
+    REQUIRE_FALSE(h.has_value());
+    CHECK(h.error().code == errc::thread_freeze_failed);
+    CHECK(elapsed < 2s);
+    CHECK(bytes_at(code.address(), k_ret43.size()) == before);
+    CHECK(code.as<int()>()() == 43);
+}
+
+TEST_CASE("signal_stop freeze failure is not retried with the next form", "[threads]") {
+    auto short_code = test::make_code(k_short43);
+    auto long_code  = test::make_code(k_ret43);
+    REQUIRE(short_code.address() != 0);
+    REQUIRE(long_code.address() != 0);
+
+    stalled_thread stalled;
+
+    constexpr int timeout_ms = 300;
+    options       o;
+    o.freeze_timeout_ms     = timeout_ms;
+    o.allow_scratch_clobber = true;
+    const auto short_hook   = retry_hook::create(short_code.as<int()>(), &seven, o);
+    // Every form analyses on the long target, so a retry would freeze once per form.
+    const auto start     = std::chrono::steady_clock::now();
+    const auto long_hook = retry_hook::create(long_code.as<int()>(), &seven, o);
+    const auto elapsed   = std::chrono::steady_clock::now() - start;
+    CHECK(stalled.release());
+
+    REQUIRE_FALSE(short_hook.has_value());
+    CHECK(short_hook.error().code == errc::thread_freeze_failed);
+    CHECK(short_hook.error().attempt_count == 0);
+    REQUIRE_FALSE(long_hook.has_value());
+    CHECK(long_hook.error().code == errc::thread_freeze_failed);
+    CHECK(long_hook.error().attempt_count == 0);
+    // One freeze takes just under the timeout; two take just under twice it.
+    CHECK(elapsed < std::chrono::milliseconds {timeout_ms * 3 / 2});
+    CHECK(short_code.as<int()>()() == 43);
+    CHECK(long_code.as<int()>()() == 43);
+}
+
+TEST_CASE("signal_stop leaves host handlers alone", "[threads]") {
+    struct sigaction host {};
+    host.sa_sigaction = &host_handler;
+    host.sa_flags     = SA_SIGINFO;
+    sigemptyset(&host.sa_mask);
+    struct sigaction saved {};
+    REQUIRE(sigaction(SIGRTMIN, &host, &saved) == 0);
+    g_host_calls.store(0);
+    const auto before = rt_dispositions();
+
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    std::atomic<std::uint64_t> calls {0};
+    spin_workers               workers;
+    workers.spawn(2, [&](const std::atomic<bool> &stop) {
+        while (!stop.load(std::memory_order_relaxed)) {
+            calls.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    wait_for([&] { return calls.load() >= 1000; });
+
+    auto       h       = ret43_hook::create(code.as<int()>(), &seven);
+    const bool created = h.has_value();
+    if (h) {
+        h->reset();
+    }
+    workers.stop();
+    const auto after = rt_dispositions();
+
+    struct sigaction now {};
+    sigaction(SIGRTMIN, nullptr, &now);
+    sigaction(SIGRTMIN, &saved, nullptr);
+
+    CHECK(created);
+    CHECK(now.sa_sigaction == &host_handler);
+    CHECK((now.sa_flags & SA_SIGINFO) != 0);
+    CHECK(g_host_calls.load() == 0);
+    REQUIRE(after.size() == before.size());
+    for (std::size_t i = 0; i < before.size(); ++i) {
+        CHECK(after[i].handler == before[i].handler);
+        CHECK(after[i].flags == before[i].flags);
+    }
+}
+
+TEST_CASE("signal_stop fails when no signal is free", "[threads]") {
+    using far_hook =
+        inline_hook<int(), with_threads<default_policies, threads::freebsd_signal_stop<1000>>>;
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    const auto before = bytes_at(code.address(), k_ret43.size());
+
+    auto h = far_hook::create(code.as<int()>(), &seven);
+
+    REQUIRE_FALSE(h.has_value());
+    CHECK(h.error().code == errc::thread_freeze_failed);
+    CHECK(bytes_at(code.address(), k_ret43.size()) == before);
+}
+
+namespace {
+    std::atomic<std::uint64_t> g_child_spins {0};
+
+    void *spin_forever(void * /*arg*/) {
+        for (;;) {
+            g_child_spins.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+} // namespace
+
+TEST_CASE("signal_stop in a forked child", "[threads]") {
+    // The parent has other threads running when it forks; the child has only the forking one
+    // until it starts its own.
+    std::atomic<std::uint64_t> calls {0};
+    spin_workers               workers;
+    workers.spawn(2, [&](const std::atomic<bool> &stop) {
+        while (!stop.load(std::memory_order_relaxed)) {
+            calls.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    wait_for([&] { return calls.load() >= 1000; });
+
+    const pid_t child = fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        pthread_t spinner {};
+        if (pthread_create(&spinner, nullptr, &spin_forever, nullptr) != 0) {
+            _exit(4);
+        }
+        while (g_child_spins.load() < 1000) {
+        }
+        auto code = test::make_code(k_ret43);
+        if (code.address() == 0) {
+            _exit(3);
+        }
+        auto h = inline_hook<int()>::create(code.as<int()>(), &seven);
+        if (!h || code.as<int()>()() != 7) {
+            _exit(1);
+        }
+        if (!h->disable() || code.as<int()>()() != 43) {
+            _exit(2);
+        }
+        _exit(0);
+    }
+    const int status = wait_child(child);
+    workers.stop();
+    INFO("child status " << status);
+    REQUIRE(status != -1);
+    REQUIRE(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("concurrent installs from two threads", "[threads]") {
+    std::array codes {test::make_code(k_ret43), test::make_code(k_ret43)};
+    REQUIRE(codes[0].address() != 0);
+    REQUIRE(codes[1].address() != 0);
+
+    std::array<std::atomic<int>, 2> installed {};
+    std::array<std::atomic<int>, 2> wrong {};
+    std::atomic<int>                ready {0};
+    auto                            installer = [&](std::size_t k) {
+        auto *fn = codes[k].as<int()>();
+        ready.fetch_add(1);
+        wait_for([&] { return ready.load() == 2; });
+        for (int i = 0; i < 100; ++i) {
+            auto h = ret43_hook::create(fn, &seven);
+            if (!h) {
+                continue;
+            }
+            installed[k].fetch_add(1);
+            if (fn() != 7) {
+                wrong[k].fetch_add(1);
+            }
+            h->reset();
+            if (fn() != 43) {
+                wrong[k].fetch_add(1);
+            }
+        }
+    };
+    std::thread a(installer, 0);
+    std::thread b(installer, 1);
+    a.join();
+    b.join();
+
+    CHECK(installed[0].load() == 100);
+    CHECK(installed[1].load() == 100);
+    CHECK(wrong[0].load() == 0);
+    CHECK(wrong[1].load() == 0);
+}
+
+TEST_CASE("install times out on a freeze lock held by another thread - threads", "[threads]") {
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    auto *target = code.as<int()>();
+
+    // Holds the freeze lock on another thread; gives it up after 3 s at the latest, so an
+    // install that ignores the timeout fails the checks below instead of hanging.
+    std::atomic<bool> held {false};
+    std::atomic<bool> release {false};
+    std::thread       holder([&] {
+        detail::freeze_lock_acquire();
+        held.store(true);
+        const auto give_up = std::chrono::steady_clock::now() + 3s;
+        while (!release.load() && std::chrono::steady_clock::now() < give_up) {
+            std::this_thread::sleep_for(1ms);
+        }
+        detail::freeze_lock_release();
+    });
+    while (!held.load()) {
+        std::this_thread::yield();
+    }
+
+    options o;
+    o.lock_timeout_ms  = 100;
+    const auto start   = std::chrono::steady_clock::now();
+    auto       hook    = ret43_hook::create(target, &seven, o);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    release.store(true);
+    holder.join();
+
+    REQUIRE_FALSE(hook.has_value());
+    CHECK(hook.error().code == errc::thread_freeze_failed);
+    CHECK(elapsed < 1s);
+    CHECK(std::memcmp(reinterpret_cast<const void *>(code.address()),
+                      k_ret43.data(),
+                      k_ret43.size()) == 0);
+    CHECK(target() == 43);
+}

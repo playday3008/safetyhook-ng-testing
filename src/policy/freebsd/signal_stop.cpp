@@ -1,0 +1,287 @@
+#include <cerrno>
+#include <climits>
+#include <csignal>
+#include <cstddef>
+#include <cstdint>
+#include <ctime>
+
+#include <algorithm>
+#include <array>
+#include <expected>
+#include <sched.h>
+#include <span>
+#include <sys/types.h>
+// sys/types.h first: the headers below need its types.
+#include <sys/mman.h>
+#include <sys/sysctl.h>
+#include <sys/thr.h>
+#include <sys/ucontext.h>
+#include <sys/umtx.h>
+#include <sys/user.h>
+#include <unistd.h>
+
+#include <safetyhook-ng/detail/freeze_lock.hpp>
+#include <safetyhook-ng/detail/function_ref.hpp>
+#include <safetyhook-ng/error.hpp>
+#include <safetyhook-ng/options.hpp>
+#include <safetyhook-ng/os.hpp>
+#include <safetyhook-ng/policy/threads.hpp>
+
+#include "policy/posix/signal_freeze.hpp"
+
+namespace shng::detail::freeze {
+    namespace {
+        /// One record of the thread listing: KERN_PROC_INC_THREAD gives a kinfo_proc per thread.
+        constexpr std::size_t k_record = sizeof(kinfo_proc);
+
+        /// Most records the listing buffer is grown to hold. A process with more threads fails
+        /// the freeze anyway.
+        constexpr std::size_t k_max_records = k_max_threads + 1;
+
+        /// Records of room past the probed listing, for threads created before it is read.
+        constexpr std::size_t k_headroom_records = 64;
+
+        // Everything below is touched only by the freeze lock owner.
+
+        /// The listing buffer, mapped for one freeze by open_listing().
+        constinit std::byte  *g_buf      = nullptr;
+        constinit std::size_t g_buf_size = 0;
+        /// Bytes of g_buf the last snapshot() filled.
+        constinit std::size_t g_len = 0;
+        constinit pid_t       g_pid = 0;
+        /// When send() stops waiting for room in the kernel's signal queue.
+        constinit std::uint64_t g_send_deadline = 0;
+        /// Whether blocked() has read the listing for the current pass, and whether that read
+        /// succeeded. begin_pass() clears the first.
+        constinit bool g_pass_listed = false;
+        constinit bool g_pass_ok     = false;
+        /// Record after the one blocked() found last. Slots are polled in the order the listing
+        /// gave them, so the next lookup usually starts at its own record.
+        constinit std::size_t g_pass_next = 0;
+
+        auto now_ms() -> std::uint64_t {
+            timespec ts {};
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            return (static_cast<std::uint64_t>(ts.tv_sec) * 1000U) +
+                   (static_cast<std::uint64_t>(ts.tv_nsec) / 1000000U);
+        }
+
+        auto page_round(std::size_t size) -> std::size_t {
+            const std::size_t page = os::info().page_size;
+            return (size + page - 1) & ~(page - 1);
+        }
+
+        auto listing_mib() -> std::array<int, 4> {
+            return {CTL_KERN, KERN_PROC, KERN_PROC_PID | KERN_PROC_INC_THREAD, g_pid};
+        }
+
+        /// Maps a `size`-byte listing buffer. Returns 0 or an errno value.
+        auto map_buffer(std::size_t size) -> int {
+            void *p = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (p == MAP_FAILED) {
+                return errno;
+            }
+            g_buf      = static_cast<std::byte *>(p);
+            g_buf_size = size;
+            return 0;
+        }
+
+        void unmap_buffer() {
+            if (g_buf != nullptr) {
+                ::munmap(g_buf, g_buf_size);
+            }
+            g_buf      = nullptr;
+            g_buf_size = 0;
+            g_len      = 0;
+        }
+
+        /// Reads the thread listing into g_buf, mapping a larger buffer while it does not fit.
+        /// Returns 0 or an errno value: ENOMEM once the listing outgrows k_max_records, or once
+        /// mapping a larger buffer has failed.
+        auto snapshot() -> int {
+            const auto        mib = listing_mib();
+            const std::size_t cap = page_round(k_max_records * k_record);
+            for (;;) {
+                // With no buffer, sysctl would only probe the size and report success.
+                if (g_buf == nullptr) {
+                    return ENOMEM;
+                }
+                std::size_t len = g_buf_size;
+                if (::sysctl(mib.data(), mib.size(), g_buf, &len, nullptr, 0) == 0) {
+                    g_len = len - (len % k_record);
+                    return 0;
+                }
+                const int e = errno;
+                if (e != ENOMEM || g_buf_size >= cap) {
+                    return e;
+                }
+                const std::size_t next = std::min(g_buf_size * 2, cap);
+                unmap_buffer();
+                if (const int m = map_buffer(next); m != 0) {
+                    return m;
+                }
+            }
+        }
+
+        auto record_count() -> std::size_t {
+            return g_len / k_record;
+        }
+
+        auto record(std::size_t i) -> const kinfo_proc & {
+            // The buffer is page-aligned and holds whole records.
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast,cppcoreguidelines-pro-bounds-pointer-arithmetic)
+            return *reinterpret_cast<const kinfo_proc *>(g_buf + (i * k_record));
+        }
+
+        auto has_signal(const kinfo_proc &kp, int sig) -> bool {
+            return sigismember(&kp.ki_sigmask, sig) == 1;
+        }
+
+        /// Maps the listing buffer, sized from a probe of the listing plus headroom, and starts
+        /// the send deadline. Returns 0 or an errno value.
+        auto open_listing(std::uint32_t freeze_timeout_ms) -> int {
+            g_pid           = ::getpid();
+            const auto  mib = listing_mib();
+            std::size_t len = 0;
+            if (::sysctl(mib.data(), mib.size(), nullptr, &len, nullptr, 0) != 0) {
+                return errno;
+            }
+            const std::size_t size = page_round(
+                std::min(len + (k_headroom_records * k_record), k_max_records * k_record));
+            g_send_deadline = now_ms() + freeze_timeout_ms;
+            return map_buffer(size);
+        }
+    } // namespace
+
+    /// Reads one kern.proc.pid snapshot with KERN_PROC_INC_THREAD. The kernel fills it under
+    /// the process lock (kern_proc.c kern_proc_out), so it lists every live thread and is
+    /// always complete. `fn` sends signals only, so the snapshot stays in g_buf while it runs.
+    auto enumerate(int sig, thread_fn fn) -> std::expected<bool, error> {
+        if (const int e = snapshot(); e != 0) {
+            return make_error(errc::thread_freeze_failed, 0, static_cast<std::uint32_t>(e));
+        }
+        for (std::size_t i = 0, n = record_count(); i < n; ++i) {
+            const kinfo_proc &kp = record(i);
+            if (auto r = fn(static_cast<pid_t>(kp.ki_tid),
+                            [&kp, sig]() -> bool { return has_signal(kp, sig); });
+                !r) {
+                return std::unexpected {r.error()};
+            }
+        }
+        return true;
+    }
+
+    auto self() -> pid_t {
+        long id = 0; // NOLINT(google-runtime-int): thr_self takes a long.
+        ::thr_self(&id);
+        return static_cast<pid_t>(id);
+    }
+
+    /// A sigqueue with __SIGQUEUE_TID queues an SI_QUEUE signal to one thread of this process
+    /// (kern_sig.c kern_sigqueue). The kernel refuses it with EAGAIN while
+    /// kern.sigqueue.max_pending_per_proc queued signals of the process are pending; parked
+    /// threads take theirs, so it is retried until the freeze deadline.
+    auto send(pid_t tid, const siginfo_t &info) -> int {
+        const auto signo = static_cast<int>(static_cast<unsigned>(info.si_signo) | __SIGQUEUE_TID);
+        for (;;) {
+            if (::sigqueue(tid, signo, info.si_value) == 0) {
+                return 0;
+            }
+            const int e = errno;
+            if (e != EAGAIN || now_ms() >= g_send_deadline) {
+                return e;
+            }
+            sched_yield();
+        }
+    }
+
+    /// Reads ki_sigmask, the thread's td_sigmask.
+    /// Answers from one snapshot per pass of the arrival wait. A mask that changes after that
+    /// snapshot is seen on the next pass.
+    auto blocked(pid_t tid, int sig) -> bool {
+        if (!g_pass_listed) {
+            g_pass_ok     = snapshot() == 0;
+            g_pass_listed = true;
+            g_pass_next   = 0;
+        }
+        if (!g_pass_ok) {
+            return false;
+        }
+        const std::size_t n = record_count();
+        for (std::size_t k = 0; k < n; ++k) {
+            const std::size_t i  = (g_pass_next + k) % n;
+            const kinfo_proc &kp = record(i);
+            if (kp.ki_tid == tid) {
+                g_pass_next = i + 1;
+                return has_signal(kp, sig);
+            }
+        }
+        return false;
+    }
+
+    void begin_pass() {
+        g_pass_listed = false;
+    }
+
+    /// An exiting thread leaves the tid lookup and drops its pending signals under one hold of
+    /// the process lock (kern_thr.c kern_thr_exit), and no thread lingers after its exit the way
+    /// a Linux thread-group leader does, so a thread runs until thr_kill no longer finds it.
+    auto liveness_of(pid_t /*pid*/, pid_t tid) -> liveness {
+        if (::thr_kill(tid, 0) != 0 && errno == ESRCH) {
+            return liveness::gone;
+        }
+        return liveness::running;
+    }
+
+    void wait(std::uint32_t *word, std::uint32_t value) {
+        ::_umtx_op(word, UMTX_OP_WAIT_UINT_PRIVATE, value, nullptr, nullptr);
+    }
+
+    void wake_all(std::uint32_t *word) {
+        ::_umtx_op(word, UMTX_OP_WAKE_PRIVATE, INT_MAX, nullptr, nullptr);
+    }
+
+#ifdef SHNG_ARCH_X64
+    auto ip(const ucontext_t &uc) -> std::uintptr_t {
+        return static_cast<std::uintptr_t>(uc.uc_mcontext.mc_rip);
+    }
+
+    void set_ip(ucontext_t &uc, std::uintptr_t ip) {
+        uc.uc_mcontext.mc_rip = static_cast<__register_t>(ip);
+    }
+#elifdef SHNG_ARCH_X86
+    auto ip(const ucontext_t &uc) -> std::uintptr_t {
+        return static_cast<std::uintptr_t>(uc.uc_mcontext.mc_eip);
+    }
+
+    void set_ip(ucontext_t &uc, std::uintptr_t ip) {
+        uc.uc_mcontext.mc_eip = static_cast<__register_t>(ip);
+    }
+#elifdef SHNG_ARCH_ARM64
+#    error "safetyhook-ng: freebsd_signal_stop is not implemented for ARM64 yet"
+#else
+#    error "safetyhook-ng: no instruction pointer in ucontext_t for this architecture"
+#endif
+} // namespace shng::detail::freeze
+
+namespace shng::detail {
+    /// Holds the freeze lock around the whole freeze, so the listing buffer is mapped before
+    /// the first signal is sent and unmapped after the thaw by the one thread that uses it.
+    auto freebsd_signal_stop_run(int                                                offset,
+                                 std::span<const threads::ip_map>                   maps,
+                                 detail::function_ref<std::expected<void, error>()> fn,
+                                 const options &o) -> std::expected<void, error> {
+        if (!freeze_lock_try_acquire(o.lock_timeout_ms)) {
+            return make_error(errc::thread_freeze_failed);
+        }
+        std::expected<void, error> result {};
+        if (const int e = freeze::open_listing(o.freeze_timeout_ms); e != 0) {
+            result = make_error(errc::thread_freeze_failed, 0, static_cast<std::uint32_t>(e));
+        } else {
+            result = freeze::run(offset, maps, fn, o);
+        }
+        freeze::unmap_buffer();
+        freeze_lock_release();
+        return result;
+    }
+} // namespace shng::detail

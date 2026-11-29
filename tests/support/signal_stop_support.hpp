@@ -1,0 +1,257 @@
+#pragma once
+
+#include <csignal>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <expected>
+#include <span>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+#include <safetyhook-ng/config.hpp>
+#include <safetyhook-ng/error.hpp>
+#include <safetyhook-ng/os.hpp>
+#include <safetyhook-ng/policy/default_policies.hpp>
+#include <safetyhook-ng/policy/memory.hpp>
+#include <safetyhook-ng/policy/patch.hpp>
+
+/// Targets and helpers shared by the signal_stop thread policy tests of each POSIX OS.
+namespace shng::test {
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_X86)
+    /// mov eax, 42; mov ecx, 1; add eax, ecx; nop; nop; ret.
+    inline constexpr std::array<std::uint8_t, 15> k_ret43 {
+        0xB8, 0x2A, 0x00, 0x00, 0x00, 0xB9, 0x01, 0x00, 0x00, 0x00, 0x01, 0xC8, 0x90, 0x90, 0xC3};
+
+    /// mov eax, 43; ret, then padding: rel32 fits, the 14-byte absolute form does not.
+    inline constexpr std::array<std::uint8_t, 16> k_short43 {0xB8,
+                                                             0x2B,
+                                                             0x00,
+                                                             0x00,
+                                                             0x00,
+                                                             0xC3,
+                                                             0xCC,
+                                                             0xCC,
+                                                             0xCC,
+                                                             0xCC,
+                                                             0xCC,
+                                                             0xCC,
+                                                             0xCC,
+                                                             0xCC,
+                                                             0xCC,
+                                                             0xCC};
+
+    /// xor eax, eax; cmp al, [rdx]; jz -4; mov eax, 42; ret. The loop at offset 2 spins while
+    /// the byte rdx (edx on x86) points at is 0, and lies entirely inside the 6 bytes a rel32
+    /// patch steals, so its relocated copy in the trampoline reads the same flag.
+    inline constexpr std::array<std::uint8_t, 12> k_spin {
+        0x31, 0xC0, 0x3A, 0x02, 0x74, 0xFC, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3};
+
+    /// The patch that steals exactly the loop of k_spin.
+    using spin_patch                           = patch::rel32_only;
+    inline constexpr std::size_t k_spin_stolen = 6;
+#elifdef SHNG_ARCH_ARM64
+    /// mov w0, #42; mov w1, #1; add w0, w0, w1; nop; ret.
+    inline constexpr std::array<std::uint8_t, 20> k_ret43 {0x40, 0x05, 0x80, 0x52, 0x21, 0x00, 0x80,
+                                                           0x52, 0x00, 0x00, 0x01, 0x0B, 0x1F, 0x20,
+                                                           0x03, 0xD5, 0xC0, 0x03, 0x5F, 0xD6};
+
+    /// mov w0, #43; ret, then brk #0 padding: B fits, the 16-byte absolute form does not,
+    /// because stealing stops at the ret (src/arch/arm64/inline_plan.cpp).
+    inline constexpr std::array<std::uint8_t, 16> k_short43 {0x60,
+                                                             0x05,
+                                                             0x80,
+                                                             0x52,
+                                                             0xC0,
+                                                             0x03,
+                                                             0x5F,
+                                                             0xD6,
+                                                             0x00,
+                                                             0x00,
+                                                             0x20,
+                                                             0xD4,
+                                                             0x00,
+                                                             0x00,
+                                                             0x20,
+                                                             0xD4};
+
+    /// mov w0, #0; ldrb w9, [x2]; cbz w9, -4; mov w0, #42; ret. The loop at offset 4 spins
+    /// while the byte x2 points at is 0, and lies entirely inside the 16 bytes the absolute
+    /// patch steals, so its relocated copy in the trampoline reads the same flag. x16 is dead
+    /// at the target and at the ret the trampoline jumps back to.
+    inline constexpr std::array<std::uint8_t, 20> k_spin {0x00, 0x00, 0x80, 0x52, 0x49, 0x00, 0x40,
+                                                          0x39, 0xE9, 0xFF, 0xFF, 0x34, 0x40, 0x05,
+                                                          0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6};
+
+    /// The patch that steals exactly the loop of k_spin; B would steal only the first word.
+    using spin_patch                           = patch::abs_only;
+    inline constexpr std::size_t k_spin_stolen = 16;
+#endif
+
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
+    /// The third integer argument travels in rdx (x2 on ARM64).
+    using spin_fn = int(int, int, const volatile std::uint8_t *);
+
+    inline auto spin_seven(int /*a*/, int /*b*/, const volatile std::uint8_t * /*flag*/) -> int {
+        return 7;
+    }
+
+    inline auto call_spin(spin_fn *fn, const volatile std::uint8_t *flag) -> int {
+        return fn(0, 0, flag);
+    }
+#else
+    /// The second fastcall argument travels in edx, and nothing is left on the stack.
+    using spin_fn = int __attribute__((fastcall)) (int, const volatile std::uint8_t *);
+
+    inline auto __attribute__((fastcall))
+    spin_seven(int /*a*/, const volatile std::uint8_t * /*flag*/) -> int {
+        return 7;
+    }
+
+    inline auto call_spin(spin_fn *fn, const volatile std::uint8_t *flag) -> int {
+        return fn(0, flag);
+    }
+#endif
+
+    inline auto seven() -> int {
+        return 7;
+    }
+
+#ifdef SHNG_ARCH_ARM64
+    /// prefer_rel32 has a single form on ARM64; with the absolute form after it, a retry
+    /// after a failed freeze would show.
+    struct rel32_then_abs {
+        static constexpr std::array forms {jump_form::rel32, jump_form::abs_indirect};
+    };
+
+    /// `P` with a patch policy that has more than one form, so a retry after a failed freeze
+    /// would show.
+    template<class P>
+    using retry_policies = with_patch<P, rel32_then_abs>;
+#else
+    template<class P>
+    using retry_policies = P;
+#endif
+
+    inline auto bytes_at(std::uintptr_t address, std::size_t size) -> std::vector<std::uint8_t> {
+        std::vector<std::uint8_t> out(size);
+        std::memcpy(out.data(), reinterpret_cast<const void *>(address), size);
+        return out;
+    }
+
+    /// Threads that run `body(stop)` until stop() or destruction, so a failed REQUIRE still
+    /// joins them.
+    class spin_workers {
+      public:
+        spin_workers()                                         = default;
+        spin_workers(const spin_workers &)                     = delete;
+        auto operator=(const spin_workers &) -> spin_workers & = delete;
+        ~spin_workers() { stop(); }
+
+        template<class Fn>
+        void spawn(std::size_t count, Fn body) {
+            for (std::size_t i = 0; i < count; ++i) {
+                threads_.emplace_back([this, body] { body(stop_); });
+            }
+        }
+
+        void stop() {
+            stop_.store(true, std::memory_order_relaxed);
+            for (auto &t : threads_) {
+                if (t.joinable()) {
+                    t.join();
+                }
+            }
+        }
+
+      private:
+        std::atomic<bool>        stop_ {false};
+        std::vector<std::thread> threads_;
+    };
+
+    template<class Pred>
+    void wait_for(Pred pred) {
+        while (!pred()) {
+            std::this_thread::yield();
+        }
+    }
+
+    /// Raised by marking_memory while a write is in progress.
+    inline constinit std::atomic<bool> g_writing {false};
+
+    /// posix_mprotect whose write() raises g_writing and holds it for 2 ms before writing, so
+    /// a thread the freeze missed has time to see it.
+    struct marking_memory {
+        static void prepare() { memory::posix_mprotect::prepare(); }
+        static auto protect(std::uintptr_t address, std::size_t size, os::access prot)
+            -> std::expected<memory::restore_token, error> {
+            return memory::posix_mprotect::protect(address, size, prot);
+        }
+        static void restore(const memory::restore_token &token) {
+            memory::posix_mprotect::restore(token);
+        }
+        static auto write(std::uintptr_t address, std::span<const std::uint8_t> bytes)
+            -> std::expected<void, error> {
+            using namespace std::chrono_literals;
+            g_writing.store(true);
+            const auto until = std::chrono::steady_clock::now() + 2ms;
+            while (std::chrono::steady_clock::now() < until) {
+            }
+            auto r = memory::posix_mprotect::write(address, bytes);
+            g_writing.store(false);
+            return r;
+        }
+    };
+
+#ifdef __GLIBC__
+    /// SA_RESTORER, which glibc's sigaction adds to every action it installs, SIG_DFL included,
+    /// so a restored default reads back with it set.
+    inline constexpr int k_sa_restorer = 0x04000000;
+#else
+    inline constexpr int k_sa_restorer = 0;
+#endif
+
+    struct disposition {
+        void (*handler)(int, siginfo_t *, void *);
+        int flags;
+    };
+
+    /// The handler and flags of every real-time signal.
+    inline auto rt_dispositions() -> std::vector<disposition> {
+        std::vector<disposition> out;
+        for (int sig = SIGRTMIN; sig <= SIGRTMAX; ++sig) {
+            struct sigaction sa {};
+            sigaction(sig, nullptr, &sa);
+            out.push_back({sa.sa_sigaction, sa.sa_flags & ~k_sa_restorer});
+        }
+        return out;
+    }
+
+    inline constinit std::atomic<int> g_host_calls {0};
+
+    inline void host_handler(int /*sig*/, siginfo_t * /*info*/, void * /*ctx*/) {
+        g_host_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    /// Waits for `child` for up to 10 s, killing it after that. Returns its wait status, or -1
+    /// if it had to be killed.
+    inline auto wait_child(pid_t child) -> int {
+        int status = 0;
+        for (int i = 0; i < 10000; ++i) {
+            if (waitpid(child, &status, WNOHANG) == child) {
+                return status;
+            }
+            usleep(1000);
+        }
+        kill(child, SIGKILL);
+        waitpid(child, &status, 0);
+        return -1;
+    }
+} // namespace shng::test

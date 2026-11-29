@@ -1,6 +1,7 @@
 #pragma once
 
 #include <csignal>
+#include <cstddef>
 #include <cstdint>
 
 #include <expected>
@@ -18,6 +19,9 @@
 /// handler calls (wait, ip, set_ip) are async-signal-safe, and none of them takes a userspace
 /// lock or touches the heap.
 namespace shng::detail::freeze {
+    /// Most threads one freeze tracks, the freezing thread aside.
+    inline constexpr std::size_t k_max_threads = 4096;
+
     /// Whether the thread just listed has the stop signal blocked now.
     using blocked_fn = function_ref<bool()>;
 

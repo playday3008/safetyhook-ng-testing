@@ -16,7 +16,7 @@ namespace shng {
         using memory = shng::memory::posix_mprotect;
 #endif
         /// threads::win_suspend_all<> on Windows (threads::win_trap is opt-in),
-        /// threads::linux_signal_stop<> on Linux.
+        /// threads::linux_signal_stop<> on Linux, threads::freebsd_signal_stop<> on FreeBSD.
         using threads  = shng::threads::platform_default;
         using alloc    = shng::alloc::nearby;
         using patch    = shng::patch::prefer_rel32;

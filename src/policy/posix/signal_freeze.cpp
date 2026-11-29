@@ -25,9 +25,7 @@
 
 namespace shng::detail::freeze {
     namespace {
-        /// Most threads one freeze tracks. A slot index must fit the low 16 bits of the signal
-        /// value.
-        constexpr std::size_t k_max_threads = 4096;
+        // A slot index must fit the low 16 bits of the signal value.
         static_assert(k_max_threads <= 0xFFFF);
 
         /// `gone` means reaped, so its tid may be reused; `zombie` still holds its tid (a
