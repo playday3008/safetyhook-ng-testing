@@ -10,6 +10,7 @@
 #endif
 
 #include <safetyhook-ng/config.hpp>
+#include <safetyhook-ng/detail/freeze_lock.hpp>
 #include <safetyhook-ng/detail/slot.hpp>
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/os.hpp>
@@ -23,6 +24,27 @@ namespace shng::detail {
 #endif
 
         constexpr std::uintptr_t k_cache_line = 64;
+
+        /// Holds the freeze lock if it could be taken within the timeout.
+        class lock_guard {
+          public:
+            explicit lock_guard(std::uint32_t timeout_ms)
+                : owned_(freeze_lock_try_acquire(timeout_ms)) {}
+            ~lock_guard() {
+                if (owned_) {
+                    freeze_lock_release();
+                }
+            }
+            lock_guard(const lock_guard &)                     = delete;
+            auto operator=(const lock_guard &) -> lock_guard & = delete;
+            lock_guard(lock_guard &&)                          = delete;
+            auto operator=(lock_guard &&) -> lock_guard &      = delete;
+
+            [[nodiscard]] auto owned() const -> bool { return owned_; }
+
+          private:
+            bool owned_;
+        };
 
         /// Protection shared by every page of [slot, slot + size), and the union of them.
         struct word_access {
@@ -129,6 +151,13 @@ namespace shng::detail {
             const bool misaligned_ok = AnyAlignment && k_misaligned_word32 && !aligned;
             if (slot == 0 || (!aligned && !misaligned_ok)) {
                 return make_error(errc::invalid_argument, slot);
+            }
+            // Protection is per page and the memory policies keep no count, so without the lock
+            // a second writer on the page could record the first one's temporary protection as
+            // the page's own and restore that, or have its exchange run after the first restored.
+            const lock_guard lock {io.lock_timeout_ms};
+            if (!lock.owned()) {
+                return make_error(errc::thread_freeze_failed, slot);
             }
             const auto prot = query_word(slot, sizeof(T));
             if (!prot) {

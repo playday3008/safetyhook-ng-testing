@@ -101,8 +101,10 @@ namespace shng {
     /// longer holds the value recorded at create, so a later enable fails.
     ///
     /// Threading: no thread is frozen. Each slot is written with a pointer-sized, aligned
-    /// compare-exchange between P::memory::protect and P::memory::restore, so a concurrent
-    /// caller sees either the old or the new pointer; with several slots, callers can see some
+    /// compare-exchange between P::memory::protect and P::memory::restore, under the
+    /// process-wide freeze lock bounded by options::lock_timeout_ms, so a concurrent caller sees
+    /// either the old or the new pointer and hooks on other slots of the page cannot undo each
+    /// other's protection; with several slots, callers can see some
     /// patched and others not while enable or disable runs. A read-only GOT (full RELRO) is
     /// made writable for the write and has the same protection afterwards. A thread already
     /// inside the dynamic linker's lazy resolver for a slot can write the resolved address
@@ -141,8 +143,9 @@ namespace shng {
         /// nothing: if one cannot be written, the ones already swapped are put back. Fails
         /// with errc::invalid_argument for a null destination, with elf::find_got's error,
         /// with errc::invalid_argument if original() cannot be resolved or is `destination`
-        /// itself (calling original() from the destination would recurse forever), and with the
-        /// memory policy's error if a slot's page cannot be made writable.
+        /// itself (calling original() from the destination would recurse forever), with
+        /// errc::thread_freeze_failed if the freeze lock is not free within `o.lock_timeout_ms`,
+        /// and with the memory policy's error if a slot's page cannot be made writable.
         [[nodiscard]] static auto create(std::uintptr_t   module,
                                          std::string_view symbol,
                                          fn_type          destination,

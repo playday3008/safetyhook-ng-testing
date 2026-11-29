@@ -68,10 +68,11 @@ namespace shng {
     /// destination, so a slot something else replaced since is left alone.
     ///
     /// Threading: no thread is frozen. The slot is written with a pointer-sized, aligned
-    /// compare-exchange between P::memory::protect and P::memory::restore, so a concurrent
-    /// caller sees either the old or the new pointer, and the IAT page's protection is the same
-    /// afterwards as before. The observer sees patch_kind::import_slot. A hook object itself is
-    /// not thread-safe.
+    /// compare-exchange between P::memory::protect and P::memory::restore, under the
+    /// process-wide freeze lock bounded by options::lock_timeout_ms, so a concurrent caller sees
+    /// either the old or the new pointer, and the IAT page's protection is the same afterwards
+    /// as before even while other hooks write to the same page. The observer sees
+    /// patch_kind::import_slot. A hook object itself is not thread-safe.
     template<class Sig, policy_pack P = default_policies>
         requires std::is_function_v<Sig>
     class iat_hook {
@@ -83,8 +84,9 @@ namespace shng {
         /// Hooks `module`'s import of `dll!symbol` by name; see pe::find_import for how the
         /// import is matched. Unless `o.start_disabled`, the hook is then enabled. Fails with
         /// errc::invalid_argument for a null destination, an invalid image or a missing import,
-        /// and with the memory policy's error if the IAT page cannot be made writable. A failed
-        /// create leaves the slot unchanged.
+        /// with errc::thread_freeze_failed if the freeze lock is not free within
+        /// `o.lock_timeout_ms`, and with the memory policy's error if the IAT page cannot be made
+        /// writable. A failed create leaves the slot unchanged.
         [[nodiscard]] static auto create(std::uintptr_t   module,
                                          std::string_view dll,
                                          std::string_view symbol,

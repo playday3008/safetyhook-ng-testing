@@ -131,7 +131,8 @@ namespace shng {
                                  .destination = destination,
                                  .thunk       = *mem,
                                  .enabled     = false,
-                                 .published   = false};
+                                 .published   = false,
+                                 .opts        = o};
                 // On failure the hook is destroyed never published, which frees the thunk.
                 if (!o.start_disabled) {
                     if (auto r = hook.enable(); !r) {
@@ -222,7 +223,8 @@ namespace shng {
                 alloc::allocation thunk {};
                 bool              enabled {};
                 /// The entry has held the thunk's RVA at least once.
-                bool published {};
+                bool    published {};
+                options opts {};
             };
 
             static auto bytes(const std::uint32_t &rva) -> std::span<const std::uint8_t> {
@@ -252,7 +254,9 @@ namespace shng {
                 return slot_cas32(s_.slot,
                                   from,
                                   to,
-                                  slot_io {.protect = protect, .restore = restore});
+                                  slot_io {.protect         = protect,
+                                           .restore         = restore,
+                                           .lock_timeout_ms = s_.opts.lock_timeout_ms});
             }
 
             state s_ {};
@@ -281,8 +285,10 @@ namespace shng {
     /// RVA, so an entry something else replaced since is left alone.
     ///
     /// Threading: no thread is frozen. The entry is written with slot_cas32 between
-    /// P::memory::protect and P::memory::restore, so a concurrent lookup sees either the old or
-    /// the new RVA, and the page's protection is the same afterwards as before; lld-link can
+    /// P::memory::protect and P::memory::restore, under the process-wide freeze lock bounded by
+    /// options::lock_timeout_ms, so a concurrent lookup sees either the old or the new RVA, and
+    /// the page's protection is the same afterwards as before even while other hooks write to
+    /// the same page; lld-link can
     /// leave the table unaligned, which slot_cas32 handles. The thunk's target is swapped with
     /// one aligned atomic store, so a thread running the thunk jumps to either the old or the
     /// new target. The observer sees patch_kind::export_slot with the old and new
@@ -298,9 +304,10 @@ namespace shng {
         /// Hooks `module`'s export named `symbol`. Unless `o.start_disabled`, the hook is then
         /// enabled. Fails with errc::invalid_argument for a null module or destination, an
         /// invalid image, a missing or forwarded export; with the allocator's error if no thunk
-        /// fits within 4 GiB above the module; and with the memory policy's error if the export
-        /// table's page cannot be made writable. A failed create leaves the entry unchanged and
-        /// nothing allocated.
+        /// fits within 4 GiB above the module; with errc::thread_freeze_failed if the freeze lock
+        /// is not free within `o.lock_timeout_ms`; and with the memory policy's error if the
+        /// export table's page cannot be made writable. A failed create leaves the entry
+        /// unchanged and nothing allocated.
         [[nodiscard]] static auto create(std::uintptr_t   module,
                                          std::string_view symbol,
                                          fn_type          destination,

@@ -55,7 +55,8 @@ namespace shng {
                 hook.s_ = state {.slot        = slot,
                                  .original    = *original,
                                  .destination = destination,
-                                 .enabled     = false};
+                                 .enabled     = false,
+                                 .opts        = o};
                 if (!o.start_disabled) {
                     if (auto r = hook.enable(); !r) {
                         return std::unexpected {r.error()};
@@ -124,6 +125,7 @@ namespace shng {
                 std::uintptr_t original {};
                 std::uintptr_t destination {};
                 bool           enabled {};
+                options        opts {};
             };
 
             static auto bytes(const std::uintptr_t &word) -> std::span<const std::uint8_t> {
@@ -143,7 +145,12 @@ namespace shng {
                 auto restore = [](const memory::restore_token &token) -> void {
                     P::memory::restore(token);
                 };
-                return slot_cas(s_.slot, from, to, slot_io {.protect = protect, .restore = restore});
+                return slot_cas(s_.slot,
+                                from,
+                                to,
+                                slot_io {.protect         = protect,
+                                         .restore         = restore,
+                                         .lock_timeout_ms = s_.opts.lock_timeout_ms});
             }
 
             state s_ {};
@@ -161,8 +168,10 @@ namespace shng {
             /// Hooks the function pointer at `slot` so it holds `destination`, recording the
             /// value it held as original(). Unless `o.start_disabled`, the hook is then enabled.
             /// Fails with errc::invalid_argument for a null slot or destination, a slot not
-            /// aligned to a pointer or one that is not mapped and readable, and with the memory
-            /// policy's error if the slot's page cannot be made writable.
+            /// aligned to a pointer or one that is not mapped and readable, with
+            /// errc::thread_freeze_failed if the freeze lock is not free within
+            /// `o.lock_timeout_ms`, and with the memory policy's error if the slot's page cannot
+            /// be made writable. enable, disable and reset wait for the lock the same way.
             [[nodiscard]] static auto
                 create(fn_type *slot, fn_type destination, const options &o = {})
                     -> std::expected<Derived, error> {
@@ -238,8 +247,11 @@ namespace shng {
     ///
     /// Threading: no thread is frozen. The slot is written with a pointer-sized, aligned
     /// compare-exchange between P::memory::protect and P::memory::restore, so a concurrent
-    /// reader sees either the old or the new pointer. The page's protection is the same
-    /// afterwards as before. A hook object itself is not thread-safe.
+    /// reader sees either the old or the new pointer. The protect, exchange and restore run
+    /// under the process-wide freeze lock, bounded by options::lock_timeout_ms, so hooks on
+    /// other slots of the same page, and frozen code writes to it, cannot interleave with them;
+    /// the page's protection is the same afterwards as before. A hook object itself is not
+    /// thread-safe.
     template<class Sig, policy_pack Policies = default_policies>
     class pointer_hook;
 

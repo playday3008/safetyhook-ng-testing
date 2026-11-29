@@ -2,9 +2,11 @@
 #include <cstdint>
 #include <cstring>
 
+#include <atomic>
 #include <expected>
 #include <initializer_list>
 #include <span>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -153,6 +155,49 @@ TEST_CASE("read-only slot installs and keeps protection", "[pointer]") {
     os::free(*base, page);
 }
 
+TEST_CASE("two threads hooking slots on one read-only page keep it read-only", "[pointer]") {
+    const std::size_t page = os::info().page_size;
+    auto              base = os::allocate(page, os::access::read | os::access::write);
+    REQUIRE(base.has_value());
+    // Different cache lines of one page, so only the page protection is shared.
+    auto *first  = reinterpret_cast<fn_t *>(*base);
+    auto *second = reinterpret_cast<fn_t *>(*base + 128);
+    *first       = &add_one;
+    *second      = &add_one;
+    REQUIRE(default_policies::memory::protect(*base, page, os::access::read).has_value());
+
+    constexpr int    k_rounds = 2000;
+    std::atomic<int> ready {0};
+    std::atomic<int> failures {0};
+    auto             hammer = [&](fn_t *slot, fn_t destination) -> void {
+        ready.fetch_add(1);
+        while (ready.load() < 2) {
+            std::this_thread::yield();
+        }
+        for (int i = 0; i < k_rounds; ++i) {
+            auto h = pointer_hook<int(int)>::create(slot, destination);
+            if (!h || *slot != destination) {
+                failures.fetch_add(1);
+                continue;
+            }
+            h->reset();
+            if (*slot != &add_one) {
+                failures.fetch_add(1);
+            }
+        }
+    };
+    std::thread a {hammer, first, &times_ten};
+    std::thread b {hammer, second, &minus_five};
+    a.join();
+    b.join();
+
+    CHECK(failures.load() == 0);
+    CHECK(prot_at(*base) == os::access::read);
+    CHECK(*first == &add_one);
+    CHECK(*second == &add_one);
+    os::free(*base, page);
+}
+
 TEST_CASE("reset leaves a slot another hook replaced", "[pointer]") {
     g_callback = &add_one;
     auto a     = pointer_hook<int(int)>::create(&g_callback, &times_ten);
@@ -223,7 +268,7 @@ TEST_CASE("slot_cas32 swaps one 4-byte word", "[pointer]") {
     auto restore = [](const memory::restore_token &token) -> void {
         default_policies::memory::restore(token);
     };
-    const detail::slot_io io {.protect = protect, .restore = restore};
+    const detail::slot_io io {.protect = protect, .restore = restore, .lock_timeout_ms = 1000};
 
     // Word 1 is 4-byte aligned but, on x64, not pointer aligned.
     alignas(8) std::uint32_t words[3] {0x11111111U, 0x22222222U, 0x33333333U};
@@ -266,7 +311,7 @@ TEST_CASE("slot_load and slot_cas32 take a misaligned word on a read-only page",
     auto restore = [](const memory::restore_token &token) -> void {
         default_policies::memory::restore(token);
     };
-    const detail::slot_io io {.protect = protect, .restore = restore};
+    const detail::slot_io io {.protect = protect, .restore = restore, .lock_timeout_ms = 1000};
 
     const std::size_t page = os::info().page_size;
     auto              base = os::allocate(page, os::access::read | os::access::write);
