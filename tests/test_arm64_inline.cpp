@@ -209,7 +209,15 @@ TEST_CASE("arm64 inline plan, abs_indirect", "[arm64]") {
         REQUIRE(p->trampoline_size == 24);
         CHECK(word(tramp(*p), 20) == *arm64::encode_b(k_near + 20, k_target + 16));
         CHECK(p->map_count == 4);
-        CHECK(p->back_count == 6);
+        check_back(*p,
+                   {{.from = k_near, .to = k_target},
+                    {.from = k_near + 4, .to = k_target},
+                    {.from = k_near + 8, .to = k_target + 4},
+                    {.from = k_near + 12, .to = k_target + 8},
+                    {.from = k_near + 16, .to = k_target + 12},
+                    {.from = k_near + 20, .to = k_target + 16},
+                    // The BR x16 of the patch restarts the function.
+                    {.from = k_target + 4, .to = k_target}});
     }
     SECTION("far trampoline returns through x16") {
         const auto p = arm64::plan(a, k_near, at(k_far));
@@ -226,7 +234,9 @@ TEST_CASE("arm64 inline plan, abs_indirect", "[arm64]") {
                     {.from = k_far + 12, .to = k_target + 8},
                     {.from = k_far + 16, .to = k_target + 12},
                     {.from = k_far + 20, .to = k_target + 16},
-                    {.from = k_far + 24, .to = k_target + 16}});
+                    {.from = k_far + 24, .to = k_target + 16},
+                    // The BR x16 of the patch restarts the function.
+                    {.from = k_target + 4, .to = k_target}});
     }
 }
 

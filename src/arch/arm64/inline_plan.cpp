@@ -30,9 +30,9 @@ namespace shng::detail::arm64 {
         static_assert(k_abs_branch_size + k_insn_size + (k_max_insns * k_max_insn_reloc) +
                           k_abs_branch_size <=
                       std::tuple_size_v<decltype(inline_plan::trampoline)>);
-        // Two thunk words, the BTI, three per relocated instruction (relocate.hpp) and two for
-        // an x16 jump back.
-        static_assert(2 + 1 + (k_max_insns * 3) + 2 <=
+        // Two thunk words, the BTI, the BR x16 inside the abs_indirect patch, three per relocated
+        // instruction (relocate.hpp) and two for an x16 jump back.
+        static_assert(2 + 1 + 1 + (k_max_insns * 3) + 2 <=
                       std::tuple_size_v<decltype(inline_plan::back_maps)>);
         static_assert(k_max_insns <= std::tuple_size_v<decltype(inline_plan::maps)>);
         static_assert(k_max_insns <= k_max_reloc_insns);
@@ -236,6 +236,12 @@ namespace shng::detail::arm64 {
         back(jump_back, resume);
         if (back_abs) {
             back(jump_back + k_insn_size, resume);
+        }
+        // A thread between the LDR x16 and the BR x16 of the patch has run none of the original
+        // instructions; once they are restored it must restart at the target, not run the
+        // second one alone. x16 is dead there.
+        if (a.form == jump_form::abs_indirect) {
+            back(a.target + k_insn_size, a.target);
         }
         return p;
     }

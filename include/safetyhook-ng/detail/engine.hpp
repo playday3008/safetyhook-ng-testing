@@ -53,7 +53,8 @@ namespace shng::detail {
         /// Every instruction boundary in the trampoline -> the original address a thread stopped
         /// there resumes at, used on disable: each emitted instruction of a relocated copy, the
         /// jump back (-> end of the stolen bytes), the x64/ARM64 destination thunk (-> target)
-        /// and the ARM64 `BTI jc` at original_entry (-> target).
+        /// and the ARM64 `BTI jc` at original_entry (-> target). On ARM64 abs_indirect it also
+        /// maps the `BR x16` at target + 4, inside the patch itself, back to the target.
         std::array<threads::ip_map, 34> back_maps {};
         std::uint8_t                    back_count {};
     };

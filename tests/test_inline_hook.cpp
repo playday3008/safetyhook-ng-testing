@@ -593,6 +593,21 @@ TEST_CASE("ARM64 abs form installs with allow_scratch_clobber", "[inline]") {
     CHECK(bytes_at(code.address(), k_ret43.size()) == to_vector(k_ret43));
 }
 
+TEST_CASE("ARM64 abs form disable restarts a thread stopped inside the patch", "[inline]") {
+    using hook_t =
+        inline_hook<int(), with_threads<patched<patch::abs_only>, test::counting_threads>>;
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    auto h = hook_t::create(code.as<int()>(),
+                            &slot<hook_t>::plus_100,
+                            options {.allow_scratch_clobber = true});
+    REQUIRE(h.has_value());
+    REQUIRE(h->disable().has_value());
+    // A thread between the patch's LDR x16 and BR x16 has run no original instruction.
+    CHECK(test::counting_threads::has_map(code.address() + 4, code.address()));
+    h->reset();
+}
+
 TEST_CASE("ARM64 abs form with a far trampoline returns through x16", "[inline]") {
     using hook_t = inline_hook<int(), user_patched<patch::abs_only>>;
     auto code    = test::make_code(k_ret43);
