@@ -15,6 +15,16 @@
 namespace {
     namespace stubs = shng::detail::x86::stubs;
 
+    // Lanes are C arrays, as in cursey/safetyhook, so callbacks written against it (such as
+    // `ctx.xmm0.f32[0] = x`) stay clean under cppcoreguidelines checks that flag
+    // std::array::operator[].
+    static_assert(std::is_same_v<decltype(shng::x86::xmm::u8), std::uint8_t[16]>);
+    static_assert(std::is_same_v<decltype(shng::x86::xmm::u16), std::uint16_t[8]>);
+    static_assert(std::is_same_v<decltype(shng::x86::xmm::u32), std::uint32_t[4]>);
+    static_assert(std::is_same_v<decltype(shng::x86::xmm::u64), std::uint64_t[2]>);
+    static_assert(std::is_same_v<decltype(shng::x86::xmm::f32), float[4]>);
+    static_assert(std::is_same_v<decltype(shng::x86::xmm::f64), double[2]>);
+
 #if defined(SHNG_ARCH_X64)
     using shng::x86::context64;
     static_assert(std::is_same_v<shng::context, context64>);
