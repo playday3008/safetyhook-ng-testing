@@ -44,6 +44,12 @@ set(SHNG_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/error.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/heap.cpp"
 )
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")
+    list(APPEND SHNG_SOURCES
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/x86/jumps.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/x86/relocate.cpp"
+    )
+endif()
 if(WIN32)
     include(cmake/sources-windows.cmake)
 else()

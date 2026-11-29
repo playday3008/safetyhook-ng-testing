@@ -7,6 +7,10 @@ add_executable(safetyhook-ng.tests
     test_policy_concepts.cpp
 )
 
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")
+    target_sources(safetyhook-ng.tests PRIVATE test_x86_relocate.cpp)
+endif()
+
 if(WIN32)
     include("${CMAKE_CURRENT_LIST_DIR}/windows.cmake")
 else()

@@ -1,0 +1,258 @@
+#include "arch/x86/relocate.hpp"
+
+#include <cstring>
+
+#include <tuple>
+
+#include "arch/x86/jumps.hpp"
+
+namespace shng::detail::x86 {
+    namespace {
+        using decode::insn;
+        using decode::kind;
+
+        constexpr std::size_t k_max_insns = std::tuple_size_v<decltype(relocated::maps)>;
+
+        enum class form : std::uint8_t {
+            copy,
+            pc_rel_mem,
+            jmp,
+            call,
+            jcc,
+#if defined(SHNG_ARCH_X64)
+            jmp_abs,
+            call_abs,
+            jcc_abs,
+#endif
+        };
+
+        struct slot {
+            form         shape {};
+            std::uint8_t offset {};
+            /// Index of the stolen instruction an internal branch lands on, or k_max_insns.
+            std::size_t internal {k_max_insns};
+        };
+
+        constexpr std::size_t k_jmp_size  = 5;
+        constexpr std::size_t k_call_size = 5;
+        constexpr std::size_t k_jcc_size  = 6;
+#if defined(SHNG_ARCH_X64)
+        // FF 15 02 00 00 00; EB 08; u64
+        constexpr std::size_t k_call_abs_size = 16;
+        // 7x^1 0E; FF 25 00 00 00 00; u64
+        constexpr std::size_t k_jcc_abs_size = 16;
+#endif
+
+        auto size_of(form shape, const insn &i) -> std::size_t {
+            switch (shape) {
+                case form::copy:
+                case form::pc_rel_mem:
+                    return i.length;
+                case form::jmp:
+                    return k_jmp_size;
+                case form::call:
+                    return k_call_size;
+                case form::jcc:
+                    return k_jcc_size;
+#if defined(SHNG_ARCH_X64)
+                case form::jmp_abs:
+                    return k_abs_size;
+                case form::call_abs:
+                    return k_call_abs_size;
+                case form::jcc_abs:
+                    return k_jcc_abs_size;
+#endif
+            }
+            return 0;
+        }
+
+        class writer {
+          public:
+            explicit writer(std::uint8_t *at) : at_(at) {}
+
+            auto u8(std::uint8_t v) -> void { *at_++ = v; }
+
+            auto u32(std::uint32_t v) -> void {
+                for (int i = 0; i < 4; ++i) {
+                    u8(static_cast<std::uint8_t>(v >> (8 * i)));
+                }
+            }
+
+            auto u64(std::uint64_t v) -> void {
+                for (int i = 0; i < 8; ++i) {
+                    u8(static_cast<std::uint8_t>(v >> (8 * i)));
+                }
+            }
+
+            /// rel32 from the end of a field ending `tail` bytes after the current position.
+            auto rel32(std::uintptr_t here, std::size_t tail, std::uintptr_t to) -> void {
+                u32(static_cast<std::uint32_t>(to - (here + tail)));
+            }
+
+            auto bytes(const std::uint8_t *src, std::size_t n) -> void {
+                std::memcpy(at_, src, n);
+                at_ += n;
+            }
+
+          private:
+            std::uint8_t *at_;
+        };
+
+        auto is_branch(kind k) -> bool {
+            return k == kind::rel_jump || k == kind::rel_call || k == kind::cond_jump;
+        }
+    } // namespace
+
+    auto relocate(std::span<const decode::insn> insns, std::uintptr_t dest)
+        -> std::expected<relocated, error> {
+        if (insns.empty()) {
+            return make_error(errc::invalid_argument, dest);
+        }
+        if (insns.size() > k_max_insns) {
+            return make_error(errc::not_enough_space, insns.front().address);
+        }
+
+        const std::uintptr_t begin = insns.front().address;
+        const std::uintptr_t end   = insns.back().address + insns.back().length;
+
+        // Pass 1: choose a form for every instruction. Forms only depend on the instruction's
+        // own relocated address (internal branches always use rel32), so one forward sweep fixes
+        // every offset before anything is encoded.
+        std::array<slot, k_max_insns> slots {};
+        std::size_t                   size = 0;
+        for (std::size_t n = 0; n < insns.size(); ++n) {
+            const insn          &i    = insns[n];
+            slot                &s    = slots[n];
+            const std::uintptr_t here = dest + size;
+
+            if (i.kind == kind::loop_like || i.kind == kind::unsupported) {
+                return make_error(errc::unsupported_instruction, i.address);
+            }
+
+            bool internal = false;
+            if (is_branch(i.kind) && i.target >= begin && i.target < end) {
+                for (std::size_t t = 0; t < insns.size(); ++t) {
+                    if (insns[t].address == i.target) {
+                        s.internal = t;
+                        break;
+                    }
+                }
+                if (s.internal == k_max_insns) {
+                    return make_error(errc::unsupported_instruction, i.address);
+                }
+                internal = true;
+            }
+            const auto reaches = [&](std::size_t near_size) -> bool {
+                return internal || fits_rel32(here + near_size, i.target);
+            };
+
+            switch (i.kind) {
+                case kind::pc_rel_mem:
+                    if (!fits_rel32(here + i.length, i.target)) {
+                        return make_error(errc::ip_relative_out_of_range, i.address);
+                    }
+                    s.shape = form::pc_rel_mem;
+                    break;
+                case kind::rel_jump:
+                    s.shape = form::jmp;
+#if defined(SHNG_ARCH_X64)
+                    if (!reaches(k_jmp_size)) {
+                        s.shape = form::jmp_abs;
+                    }
+#endif
+                    break;
+                case kind::rel_call:
+                    s.shape = form::call;
+#if defined(SHNG_ARCH_X64)
+                    if (!reaches(k_call_size)) {
+                        s.shape = form::call_abs;
+                    }
+#endif
+                    break;
+                case kind::cond_jump:
+                    s.shape = form::jcc;
+#if defined(SHNG_ARCH_X64)
+                    if (!reaches(k_jcc_size)) {
+                        s.shape = form::jcc_abs;
+                    }
+#endif
+                    break;
+                default:
+                    s.shape = form::copy;
+                    break;
+            }
+            static_cast<void>(reaches);
+
+            s.offset = static_cast<std::uint8_t>(size);
+            size += size_of(s.shape, i);
+            if (size > k_max_reloc) {
+                return make_error(errc::not_enough_space, i.address);
+            }
+        }
+
+        // Pass 2: encode.
+        relocated out {};
+        out.size = size;
+        for (std::size_t n = 0; n < insns.size(); ++n) {
+            const insn          &i    = insns[n];
+            const slot          &s    = slots[n];
+            const std::uintptr_t here = dest + s.offset;
+            const std::uintptr_t to   = s.internal != k_max_insns ? dest + slots[s.internal].offset
+                                                                  : i.target;
+            writer               w {out.code.data() + s.offset};
+
+            out.maps[n] = threads::ip_map {.from = i.address, .to = here};
+
+            switch (s.shape) {
+                case form::copy:
+                    w.bytes(i.bytes.data(), i.length);
+                    break;
+                case form::pc_rel_mem: {
+                    std::uint8_t copy[sizeof(i.bytes)];
+                    std::memcpy(copy, i.bytes.data(), i.length);
+                    writer {copy + i.disp_offset}.rel32(here, i.length, i.target);
+                    w.bytes(copy, i.length);
+                    break;
+                }
+                case form::jmp:
+                    w.u8(0xE9);
+                    w.rel32(here, k_jmp_size, to);
+                    break;
+                case form::call:
+                    w.u8(0xE8);
+                    w.rel32(here, k_call_size, to);
+                    break;
+                case form::jcc:
+                    w.u8(0x0F);
+                    w.u8(static_cast<std::uint8_t>(0x80 | i.cond));
+                    w.rel32(here, k_jcc_size, to);
+                    break;
+#if defined(SHNG_ARCH_X64)
+                case form::jmp_abs: {
+                    const auto abs = encode_jmp_abs(to);
+                    w.bytes(abs.data(), abs.size());
+                    break;
+                }
+                case form::call_abs:
+                    // call [rip+2]; jmp +8; dq target
+                    for (const std::uint8_t b : {0xFF, 0x15, 0x02, 0x00, 0x00, 0x00, 0xEB, 0x08}) {
+                        w.u8(b);
+                    }
+                    w.u64(to);
+                    break;
+                case form::jcc_abs: {
+                    // Inverted short jcc skips the 14-byte absolute jmp when the branch is not
+                    // taken.
+                    w.u8(static_cast<std::uint8_t>(0x70 | (i.cond ^ 1)));
+                    w.u8(static_cast<std::uint8_t>(k_abs_size));
+                    const auto abs = encode_jmp_abs(to);
+                    w.bytes(abs.data(), abs.size());
+                    break;
+                }
+#endif
+            }
+        }
+        out.map_count = static_cast<std::uint8_t>(insns.size());
+        return out;
+    }
+} // namespace shng::detail::x86
