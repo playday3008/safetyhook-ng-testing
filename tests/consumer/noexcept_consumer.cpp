@@ -45,6 +45,8 @@ namespace {
 
     auto mid_noop(shng::context & /*ctx*/) -> void {}
 
+    void SHNG_MID_CC mid_user_noop(shng::context & /*ctx*/, void * /*user*/) {}
+
     // Never called: forces the typed vm_hook, pointer_hook and call_site_hook members and the
     // callable overloads to compile.
     [[maybe_unused]] auto instantiate_only(void *target, widget *object, int (**slot)(int, int))
@@ -65,8 +67,18 @@ namespace {
         auto mh = shng::mid_hook<custom_policies>::create(target, &mid_noop);
         auto mc =
             shng::mid_hook<>::create(target, [object](shng::context &) -> void { (void)object; });
-        return vm.has_value() && mh.has_value() && mc.has_value() && ph.has_value() &&
-               cs.has_value();
+        auto mu = shng::mid_hook<custom_policies>::create(target, &mid_user_noop, object);
+#ifdef SHNG_ARCH_ARM64
+        // The ARM64-only absolute form, which needs the scratch-register opt-in.
+        auto ab = shng::inline_hook<int(int, int),
+                                    shng::with_patch<custom_policies, shng::patch::abs_only>>::
+            create(target, &add_hooked, shng::options {.allow_scratch_clobber = true});
+        if (!ab) {
+            return false;
+        }
+#endif
+        return vm.has_value() && mh.has_value() && mc.has_value() && mu.has_value() &&
+               ph.has_value() && cs.has_value();
     }
 } // namespace
 
