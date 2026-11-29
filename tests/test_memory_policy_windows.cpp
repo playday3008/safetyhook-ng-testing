@@ -5,10 +5,14 @@
 #include <atomic>
 #include <thread>
 
+#include <windows.h>
+
 #include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <safetyhook-ng/inline_hook.hpp>
 #include <safetyhook-ng/os.hpp>
+#include <safetyhook-ng/policy/default_policies.hpp>
 #include <safetyhook-ng/policy/memory.hpp>
 
 #include "support/code_buffer.hpp"
@@ -24,6 +28,25 @@ namespace {
         auto r = shng::os::query(address);
         REQUIRE(r.has_value());
         return r->prot;
+    }
+
+    using nt_protect_sig = LONG NTAPI(HANDLE, PVOID *, PSIZE_T, ULONG, PULONG);
+
+    constinit nt_protect_sig             *g_nt_protect_original = nullptr;
+    constinit std::atomic<std::uintptr_t> g_guarded_page {0};
+
+    // Denies a protection change of the guarded page made through the current-process
+    // pseudo-handle, as VMProtect's NtProtectVirtualMemory hook does for its own pages.
+    auto NTAPI deny_pseudo_handle(HANDLE process, PVOID *base, PSIZE_T size, ULONG prot, PULONG old)
+        -> LONG {
+        const auto page  = shng::os::info().page_size;
+        const auto guard = g_guarded_page.load();
+        const auto lo    = reinterpret_cast<std::uintptr_t>(*base) / page * page;
+        const auto hi    = reinterpret_cast<std::uintptr_t>(*base) + *size;
+        if (process == GetCurrentProcess() && guard >= lo && guard < hi) {
+            return static_cast<LONG>(0xC0000022); // STATUS_ACCESS_DENIED
+        }
+        return g_nt_protect_original(process, base, size, prot, old);
     }
 } // namespace
 
@@ -159,4 +182,33 @@ TEMPLATE_TEST_CASE("write to a non-executable page never makes it executable",
     CHECK(*reinterpret_cast<const std::uint8_t *>(*base) == 0x90);
 
     shng::os::free(*base, page);
+}
+
+TEMPLATE_TEST_CASE("nt protect survives a hook that denies the pseudo-handle",
+                   "[memory]",
+                   mem::win_nt,
+                   mem::win_nt_fallback) {
+    const std::array<std::uint8_t, 1> original {0xC3};
+    auto                              code = shng::test::make_code(original);
+    REQUIRE(code.address() != 0);
+
+    using policies = shng::with_threads<shng::default_policies, shng::threads::none>;
+    auto *target   = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtProtectVirtualMemory");
+    REQUIRE(target != nullptr);
+    auto hook =
+        shng::inline_hook<nt_protect_sig, policies>::create(reinterpret_cast<void *>(target),
+                                                            &deny_pseudo_handle,
+                                                            {.start_disabled = true});
+    REQUIRE(hook.has_value());
+    g_nt_protect_original = hook->original();
+    g_guarded_page.store(code.address());
+    REQUIRE(hook->enable().has_value());
+
+    const std::array<std::uint8_t, 1> patch {0x90};
+    const auto                        res = TestType::write(code.address(), patch);
+
+    g_guarded_page.store(0);
+    REQUIRE(hook->disable().has_value());
+    REQUIRE(res.has_value());
+    REQUIRE(*reinterpret_cast<const std::uint8_t *>(code.address()) == 0x90);
 }

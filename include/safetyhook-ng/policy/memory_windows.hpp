@@ -25,7 +25,10 @@ namespace shng::memory {
             -> std::expected<void, error>;
     };
 
-    /// NtProtectVirtualMemory (resolved from ntdll once) plus memcpy.
+    /// NtProtectVirtualMemory (resolved from ntdll once) plus memcpy. Protects through a real
+    /// handle to the current process, opened once and never closed, rather than the
+    /// pseudo-handle, so a hook on NtProtectVirtualMemory that denies pseudo-handle calls
+    /// (VMProtect's does for its own pages) does not stop it.
     struct win_nt {
         /// Resolves ntdll entry points outside any thread freeze. Call before freezing threads.
         SHNG_API static void prepare();

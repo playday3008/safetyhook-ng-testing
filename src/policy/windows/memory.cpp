@@ -15,6 +15,7 @@ namespace shng::memory {
 
         constinit std::atomic<void *> g_nt_protect {nullptr};
         constinit std::atomic<void *> g_nt_write {nullptr};
+        constinit std::atomic<HANDLE> g_self {nullptr};
 
         auto resolve(std::atomic<void *> &slot, const char *name) -> void * {
             void *p = slot.load(std::memory_order_acquire);
@@ -40,10 +41,32 @@ namespace shng::memory {
             return reinterpret_cast<nt_write_fn>(resolve(g_nt_write, "NtWriteVirtualMemory"));
         }
 
+        // A real handle to this process, opened once and kept until exit. A hook on
+        // NtProtectVirtualMemory (VMProtect's, for one) may deny calls made through the
+        // pseudo-handle while forwarding those made through a real one. Falls back to the
+        // pseudo-handle if the process cannot be opened.
+        auto self_handle() -> HANDLE {
+            HANDLE h = g_self.load(std::memory_order_acquire);
+            if (h != nullptr) {
+                return h;
+            }
+            h = OpenProcess(PROCESS_VM_OPERATION, FALSE, GetCurrentProcessId());
+            if (h == nullptr) {
+                return GetCurrentProcess();
+            }
+            HANDLE expected = nullptr;
+            if (!g_self.compare_exchange_strong(expected, h, std::memory_order_acq_rel)) {
+                CloseHandle(h);
+                return expected;
+            }
+            return h;
+        }
+
         void prepare_impl() {
             os::info();
             nt_protect_ptr();
             nt_write_ptr();
+            self_handle();
         }
 
         enum class backend : std::uint8_t { virt, nt, nt_then_virt };
@@ -111,7 +134,7 @@ namespace shng::memory {
             auto      *base   = reinterpret_cast<void *>(address);
             SIZE_T     len    = size;
             ULONG      old    = 0;
-            const auto status = fn(GetCurrentProcess(), &base, &len, native, &old);
+            const auto status = fn(self_handle(), &base, &len, native, &old);
             if (status < 0) {
                 return {.ok = false, .os_code = static_cast<std::uint32_t>(status), .old = 0};
             }
