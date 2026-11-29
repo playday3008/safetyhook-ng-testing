@@ -32,7 +32,12 @@ Build-order step 3 from `2026-11-28-safetyhook-ng-design.md`. It adds AArch64 to
   - **`jump_form::hot_patch`** stays x86-only.
 - **Relocator rules**, all re-encoded from the instruction bits. The decoder classifies; the relocator re-encodes:
   - `B` / `BL imm26`: keep direct if reachable. Otherwise `B` becomes `LDR x16, #8; BR x16; .quad` and `BL` becomes `LDR x16, #12; BLR x16; B #12; .quad`. The x16 clobber is acceptable here because control is leaving the function, as with a veneer.
-  - `B.cond`, `CBZ/CBNZ` (imm19) and `TBZ/TBNZ` (imm14): keep if reachable. Otherwise use the inverted condition to skip over an absolute branch. The x16 clobber happens only on the taken path, which leaves the function's stolen bytes, so it is the same reasoning as `B`.
+  - `B.cond`/`BC.cond`, `CBZ/CBNZ` (imm19) and `TBZ/TBNZ` (imm14) use three tiers:
+    1. Keep the direct form if the field still reaches.
+    2. Otherwise, while a `B imm26` placed after it reaches, use the inverted condition to skip 8 bytes over `B target`. Nothing is clobbered.
+    3. Only beyond +/-128 MiB, use the inverted condition to skip 20 bytes over `LDR x16, #8; BR x16; .quad target`. Conditional targets are usually inside the same function, where x16 may be live, so this clobber is confined to targets no `B` can reach.
+
+    `B.AL`/`B.NV` become `B target` when it reaches, else the literal branch.
   - `ADR` / `ADRP Xd`: `LDR Xd, #8; B #12; .quad value`. Uses only Xd, so nothing extra is clobbered.
   - `LDR Wt/Xt/LDRSW (literal)`: `LDR Xt, #12; LDR{W,X,SW} t, [Xt]; B #12; .quad address`. Uses only Xt.
   - `LDR St/Dt/Qt (literal)`: needs a GPR scratch. It is relocated through x17 only when `allow_scratch_clobber` is set. Otherwise it returns `errc::unsupported_instruction`.
