@@ -3,8 +3,11 @@
 #include <cstring>
 
 #include <array>
+#include <expected>
+#include <initializer_list>
 #include <span>
 #include <utility>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -13,19 +16,27 @@
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/heap.hpp>
 #include <safetyhook-ng/mid_hook.hpp>
+#include <safetyhook-ng/options.hpp>
+#include <safetyhook-ng/os.hpp>
+#include <safetyhook-ng/policy/alloc.hpp>
 #include <safetyhook-ng/policy/default_policies.hpp>
 
 #include "support/code_buffer.hpp"
 #include "support/counting_heap.hpp"
+#include "support/sample_code.hpp"
 
 namespace {
     using namespace shng;
 
     using test_policies = with_threads<default_policies, threads::none>;
 
-    /// `x + 1` for an int argument, with the 5-byte `add eax, imm32` at k_add_at so a hook there
-    /// steals exactly that instruction.
-#if defined(SHNG_ARCH_X64) && defined(SHNG_OS_WINDOWS)
+    /// `x + 1` for an int argument, with the 5-byte `add eax, imm32` (ARM64: `add w0, w0, #1`)
+    /// at k_add_at so a hook there steals exactly that instruction.
+#if defined(SHNG_ARCH_ARM64)
+    // nop; add w0, w0, #1; ret
+    constexpr auto        k_plus1  = test::a64<3>({0xD503'201F, 0x1100'0400, 0xD65F'03C0});
+    constexpr std::size_t k_add_at = 4;
+#elif defined(SHNG_ARCH_X64) && defined(SHNG_OS_WINDOWS)
     // mov eax, ecx; add eax, 1; ret
     constexpr std::array<std::uint8_t, 8> k_plus1 {0x89, 0xC8, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3};
     constexpr std::size_t                 k_add_at = 2;
@@ -40,9 +51,14 @@ namespace {
     constexpr std::size_t k_add_at = 4;
 #endif
 
-    /// Returns its float argument (the second one on x64) through the native float return path,
-    /// with a 5-byte nop at k_float_hook_at while xmm0 holds the value.
-#if defined(SHNG_ARCH_X64)
+    /// Returns its float argument (the second one on x64 and ARM64) through the native float
+    /// return path, with a nop at k_float_hook_at while xmm0 (ARM64: q0) holds the value.
+#if defined(SHNG_ARCH_ARM64)
+    // fmov s0, s1; nop; ret
+    constexpr auto        k_float         = test::a64<3>({0x1E20'4020, 0xD503'201F, 0xD65F'03C0});
+    constexpr std::size_t k_float_hook_at = 4;
+    using float_fn                        = float(float, float);
+#elif defined(SHNG_ARCH_X64)
     // movss xmm0, xmm1; nop5; ret
     constexpr std::array<std::uint8_t, 10> k_float {
         0xF3, 0x0F, 0x10, 0xC1, 0x0F, 0x1F, 0x44, 0x00, 0x00, 0xC3};
@@ -57,17 +73,26 @@ namespace {
     using float_fn                                         = float(float);
 #endif
 
+#if defined(SHNG_ARCH_ARM64)
+    /// mov w0, #7; ret. Redirect target.
+    constexpr auto k_ret7 = test::a64<2>({0x5280'00E0, 0xD65F'03C0});
+    /// Bytes the patch at k_add_at replaces.
+    constexpr std::size_t k_patch_size = 4;
+#else
     /// mov eax, 1; ret. Hooked at its first instruction.
     constexpr std::array<std::uint8_t, 6> k_ret1 {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
     /// mov eax, 7; ret. Redirect target.
     constexpr std::array<std::uint8_t, 6> k_ret7 {0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3};
+    /// Bytes the patch at k_add_at replaces.
+    constexpr std::size_t k_patch_size = 5;
+#endif
 
     auto at(const test::code_buffer &code, std::size_t offset) -> void * {
         return reinterpret_cast<void *>(code.address() + offset);
     }
 
     auto call_float(const test::code_buffer &code, float value) -> float {
-#if defined(SHNG_ARCH_X64)
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
         return code.as<float_fn>()(-1.0F, value);
 #else
         return code.as<float_fn>()(value);
@@ -75,7 +100,9 @@ namespace {
     }
 
     void set_ax(context &ctx, std::uintptr_t v) {
-#if defined(SHNG_ARCH_X64)
+#if defined(SHNG_ARCH_ARM64)
+        ctx.x0 = v;
+#elif defined(SHNG_ARCH_X64)
         ctx.rax = v;
 #else
         ctx.eax = v;
@@ -84,7 +111,9 @@ namespace {
 
     /// The first integer argument as seen at the hook point, which has not moved the stack.
     auto first_arg(const context &ctx) -> std::uintptr_t {
-#if defined(SHNG_ARCH_X64) && defined(SHNG_OS_WINDOWS)
+#if defined(SHNG_ARCH_ARM64)
+        return ctx.x0;
+#elif defined(SHNG_ARCH_X64) && defined(SHNG_OS_WINDOWS)
         return ctx.rcx;
 #elif defined(SHNG_ARCH_X64)
         return ctx.rdi;
@@ -95,24 +124,28 @@ namespace {
 #endif
     }
 
+#if !defined(SHNG_ARCH_ARM64)
     auto stack_of(const context &ctx) -> std::uintptr_t {
-#if defined(SHNG_ARCH_X64)
+#    if defined(SHNG_ARCH_X64)
         return ctx.rsp;
-#else
+#    else
         return ctx.esp;
-#endif
+#    endif
     }
 
     auto trampoline_stack(context &ctx) -> std::uintptr_t & {
-#if defined(SHNG_ARCH_X64)
+#    if defined(SHNG_ARCH_X64)
         return ctx.trampoline_rsp;
-#else
+#    else
         return ctx.trampoline_esp;
-#endif
+#    endif
     }
+#endif
 
-    auto ip_of(context &ctx) -> std::uintptr_t & {
-#if defined(SHNG_ARCH_X64)
+    auto ip_of(context &ctx) -> auto & {
+#if defined(SHNG_ARCH_ARM64)
+        return ctx.pc;
+#elif defined(SHNG_ARCH_X64)
         return ctx.rip;
 #else
         return ctx.eip;
@@ -137,22 +170,29 @@ namespace {
     }
 
     void write_xmm0(context &ctx) {
+#if defined(SHNG_ARCH_ARM64)
+        calls::xmm0   = ctx.q0.f32[0];
+        ctx.q0.f32[0] = 2.5F;
+#else
         calls::xmm0     = ctx.xmm0.f32[0];
         ctx.xmm0.f32[0] = 2.5F;
-    }
-
-    void redirect_through_slot(context &ctx) {
-        *reinterpret_cast<std::uintptr_t *>(trampoline_stack(ctx)) = calls::redirect;
+#endif
     }
 
     void redirect_rip(context &ctx) {
         ip_of(ctx) = calls::redirect;
     }
 
+#if !defined(SHNG_ARCH_ARM64)
+    void redirect_through_slot(context &ctx) {
+        *reinterpret_cast<std::uintptr_t *>(trampoline_stack(ctx)) = calls::redirect;
+    }
+
     void return_to_caller(context &ctx) {
         set_ax(ctx, 99);
         trampoline_stack(ctx) = stack_of(ctx);
     }
+#endif
 
     void count_user(context & /*ctx*/, void *user) {
         ++*static_cast<int *>(user);
@@ -252,6 +292,18 @@ TEST_CASE("xmm0.f32[0] is writable", "[mid]") {
     CHECK(calls::xmm0 == 1.25F);
 }
 
+#if defined(SHNG_ARCH_ARM64)
+TEST_CASE("pc redirect", "[mid]") {
+    auto code = test::make_code(k_plus1);
+    auto alt  = test::make_code(k_ret7);
+    REQUIRE(code.address() != 0);
+    REQUIRE(alt.address() != 0);
+    calls::redirect = alt.address();
+    auto h          = mid_hook<test_policies>::create(at(code, k_add_at), &redirect_rip);
+    REQUIRE(h.has_value());
+    CHECK(code.as<int(int)>()(5) == 7);
+}
+#else
 TEST_CASE("rip redirect via trampoline_rsp", "[mid]") {
     auto code = test::make_code(k_plus1);
     auto alt  = test::make_code(k_ret7);
@@ -278,6 +330,7 @@ TEST_CASE("trampoline_rsp at entry rsp returns to the caller", "[mid]") {
     REQUIRE(h.has_value());
     CHECK(code.as<int()>()() == 99);
 }
+#endif
 
 #if defined(SHNG_ARCH_X64) && !defined(SHNG_OS_WINDOWS)
 TEST_CASE("sysv red zone survives", "[mid]") {
@@ -410,7 +463,7 @@ TEST_CASE("mid hook enable and disable", "[mid]") {
     REQUIRE(h.has_value());
     CHECK_FALSE(h->enabled());
     CHECK(h->target() == code.address() + k_add_at);
-    CHECK(h->original_bytes().size() == 5);
+    CHECK(h->original_bytes().size() == k_patch_size);
     CHECK(h->form() == jump_form::rel32);
     CHECK(code.as<int(int)>()(5) == 6);
     REQUIRE(h->enable().has_value());
@@ -452,3 +505,536 @@ TEST_CASE("mid hook rejects bad arguments and records attempts", "[mid]") {
     CHECK(e.attempts[0].code == errc::no_memory_in_range);
 #endif
 }
+
+#if defined(SHNG_ARCH_ARM64)
+namespace {
+    constexpr std::uint32_t k_bti_j  = 0xD503'249FU;
+    constexpr std::uint32_t k_bti_jc = 0xD503'24DFU;
+    constexpr std::uint32_t k_nop    = 0xD503'201FU;
+    constexpr std::uint32_t k_b_mask = 0xFC00'0000U;
+    constexpr std::uint32_t k_b      = 0x1400'0000U;
+    /// Beyond imm26 (+/-128 MiB, B).
+    constexpr std::uintptr_t k_far_distance = std::uintptr_t {512} << 20;
+
+    auto word_at(std::uintptr_t address) -> std::uint32_t {
+        std::uint32_t w {};
+        std::memcpy(&w, reinterpret_cast<const void *>(address), sizeof(w));
+        return w;
+    }
+
+    /// Where the `B` at `at` goes.
+    auto b_target(std::uintptr_t at) -> std::uintptr_t {
+        const std::uint32_t w   = word_at(at);
+        auto                imm = static_cast<std::int64_t>(w & 0x03FF'FFFFU);
+        if ((imm & 0x0200'0000) != 0) {
+            imm -= 0x0400'0000;
+        }
+        return at + static_cast<std::uintptr_t>(imm * 4);
+    }
+
+    auto bytes_of(const test::code_buffer &code, std::size_t n) -> std::vector<std::uint8_t> {
+        const auto *p = reinterpret_cast<const std::uint8_t *>(code.address());
+        return {p, p + n};
+    }
+
+    /// Register state the round-trip harness loads before the hooked instruction (`in`) or
+    /// stores after it (`out`).
+    struct reg_image {
+        std::array<std::uint64_t, 31> x;
+        std::uint64_t                 sp;
+        std::uint64_t                 nzcv;
+        std::uint64_t                 fpsr;
+        std::uint64_t                 fpcr;
+        /// x18 on entry to the harness, which never writes it.
+        std::uint64_t               x18_entry;
+        std::array<arm64::qreg, 32> q;
+    };
+    constexpr std::size_t k_img_sp   = 248;
+    constexpr std::size_t k_img_nzcv = 256;
+    constexpr std::size_t k_img_fpsr = 264;
+    constexpr std::size_t k_img_fpcr = 272;
+    constexpr std::size_t k_img_x18e = 280;
+    constexpr std::size_t k_img_q    = 288;
+    static_assert(offsetof(reg_image, sp) == k_img_sp);
+    static_assert(offsetof(reg_image, nzcv) == k_img_nzcv);
+    static_assert(offsetof(reg_image, fpsr) == k_img_fpsr);
+    static_assert(offsetof(reg_image, fpcr) == k_img_fpcr);
+    static_assert(offsetof(reg_image, x18_entry) == k_img_x18e);
+    static_assert(offsetof(reg_image, q) == k_img_q);
+
+    /// Encoders for the few A64 instructions the harness needs. Register 31 is sp here.
+    namespace enc {
+        constexpr std::uint32_t sp = 31;
+
+        constexpr auto pair(std::uint32_t op,
+                            std::uint32_t t1,
+                            std::uint32_t t2,
+                            std::uint32_t n,
+                            std::int32_t  imm,
+                            std::int32_t  scale) -> std::uint32_t {
+            return op | ((static_cast<std::uint32_t>(imm / scale) & 0x7FU) << 15) | (t2 << 10) |
+                   (n << 5) | t1;
+        }
+        constexpr auto stp_x(std::uint32_t a, std::uint32_t b, std::uint32_t n, std::int32_t imm)
+            -> std::uint32_t {
+            return pair(0xA900'0000U, a, b, n, imm, 8);
+        }
+        constexpr auto ldp_x(std::uint32_t a, std::uint32_t b, std::uint32_t n, std::int32_t imm)
+            -> std::uint32_t {
+            return pair(0xA940'0000U, a, b, n, imm, 8);
+        }
+        /// `stp xa, xb, [sp, #-16]!`
+        constexpr auto push_x(std::uint32_t a, std::uint32_t b) -> std::uint32_t {
+            return pair(0xA980'0000U, a, b, sp, -16, 8);
+        }
+        /// `ldp xa, xb, [sp], #16`
+        constexpr auto pop_x(std::uint32_t a, std::uint32_t b) -> std::uint32_t {
+            return pair(0xA8C0'0000U, a, b, sp, 16, 8);
+        }
+        constexpr auto stp_q(std::uint32_t a, std::uint32_t b, std::uint32_t n, std::int32_t imm)
+            -> std::uint32_t {
+            return pair(0xAD00'0000U, a, b, n, imm, 16);
+        }
+        constexpr auto ldp_q(std::uint32_t a, std::uint32_t b, std::uint32_t n, std::int32_t imm)
+            -> std::uint32_t {
+            return pair(0xAD40'0000U, a, b, n, imm, 16);
+        }
+        /// `stp qa, qb, [sp, #-32]!`
+        constexpr auto push_q(std::uint32_t a, std::uint32_t b) -> std::uint32_t {
+            return pair(0xAD80'0000U, a, b, sp, -32, 16);
+        }
+        /// `ldp qa, qb, [sp], #32`
+        constexpr auto pop_q(std::uint32_t a, std::uint32_t b) -> std::uint32_t {
+            return pair(0xACC0'0000U, a, b, sp, 32, 16);
+        }
+        constexpr auto str_x(std::uint32_t t, std::uint32_t n, std::uint32_t imm) -> std::uint32_t {
+            return 0xF900'0000U | ((imm / 8) << 10) | (n << 5) | t;
+        }
+        constexpr auto ldr_x(std::uint32_t t, std::uint32_t n, std::uint32_t imm) -> std::uint32_t {
+            return 0xF940'0000U | ((imm / 8) << 10) | (n << 5) | t;
+        }
+        constexpr auto mrs_nzcv(std::uint32_t t) -> std::uint32_t {
+            return 0xD53B'4200U | t;
+        }
+        constexpr auto msr_nzcv(std::uint32_t t) -> std::uint32_t {
+            return 0xD51B'4200U | t;
+        }
+        constexpr auto mrs_fpcr(std::uint32_t t) -> std::uint32_t {
+            return 0xD53B'4400U | t;
+        }
+        constexpr auto msr_fpcr(std::uint32_t t) -> std::uint32_t {
+            return 0xD51B'4400U | t;
+        }
+        constexpr auto mrs_fpsr(std::uint32_t t) -> std::uint32_t {
+            return 0xD53B'4420U | t;
+        }
+        constexpr auto msr_fpsr(std::uint32_t t) -> std::uint32_t {
+            return 0xD51B'4420U | t;
+        }
+        /// `mov xd, sp`
+        constexpr auto mov_from_sp(std::uint32_t d) -> std::uint32_t {
+            return 0x9100'03E0U | d;
+        }
+        constexpr std::uint32_t ret = 0xD65F'03C0U;
+
+        static_assert(stp_x(3, 5, 7, 40) == 0xA902'94E3U);
+        static_assert(push_x(29, 30) == 0xA9BF'7BFDU);
+        static_assert(pop_x(29, 30) == 0xA8C1'7BFDU);
+        static_assert(stp_q(3, 5, 7, 48) == 0xAD01'94E3U);
+        static_assert(push_q(8, 9) == 0xADBF'27E8U);
+        static_assert(pop_q(8, 9) == 0xACC1'27E8U);
+        static_assert(str_x(18, 0, 144) == 0xF900'4812U);
+    } // namespace enc
+
+    /// `void harness(const reg_image *in, reg_image *out)`: saves the callee-saved state, loads
+    /// every register except sp and x18 from `in`, runs a nop at `hook_at`, stores every
+    /// register to `out` and returns. x18 is left alone, as Windows needs it intact.
+    struct harness {
+        std::vector<std::uint8_t> bytes;
+        std::size_t               hook_at {};
+    };
+
+    auto make_harness() -> harness {
+        std::vector<std::uint32_t> w;
+        // Prologue: x19-x30, d8-d15 (pushed as q8-q15), FPSR and FPCR, then `out` and x18.
+        w.push_back(enc::push_x(29, 30));
+        for (std::uint32_t r = 19; r < 29; r += 2) {
+            w.push_back(enc::push_x(r, r + 1));
+        }
+        for (std::uint32_t r = 8; r < 16; r += 2) {
+            w.push_back(enc::push_q(r, r + 1));
+        }
+        w.push_back(enc::mrs_fpsr(2));
+        w.push_back(enc::mrs_fpcr(3));
+        w.push_back(enc::push_x(2, 3));
+        w.push_back(enc::push_x(1, 18));
+
+        w.push_back(enc::ldr_x(2, 0, k_img_nzcv));
+        w.push_back(enc::msr_nzcv(2));
+        w.push_back(enc::ldr_x(2, 0, k_img_fpsr));
+        w.push_back(enc::msr_fpsr(2));
+        w.push_back(enc::ldr_x(2, 0, k_img_fpcr));
+        w.push_back(enc::msr_fpcr(2));
+        for (std::uint32_t r = 0; r < 32; r += 2) {
+            w.push_back(enc::ldp_q(r, r + 1, 0, static_cast<std::int32_t>(k_img_q + (r * 16))));
+        }
+        // x2/x3 .. x16/x17, then x19/x20 .. x29/x30; x0 and x1 last, as x0 is the base.
+        for (std::uint32_t r = 2; r < 18; r += 2) {
+            w.push_back(enc::ldp_x(r, r + 1, 0, static_cast<std::int32_t>(r * 8)));
+        }
+        for (std::uint32_t r = 19; r < 31; r += 2) {
+            w.push_back(enc::ldp_x(r, r + 1, 0, static_cast<std::int32_t>(r * 8)));
+        }
+        w.push_back(enc::ldr_x(1, 0, 8));
+        w.push_back(enc::ldr_x(0, 0, 0));
+
+        const std::size_t hook_at = w.size() * 4;
+        w.push_back(k_nop);
+
+        // Nothing below changes the flags or runs a floating-point instruction before they are
+        // stored.
+        w.push_back(enc::push_x(0, 1));
+        w.push_back(enc::ldr_x(0, enc::sp, 16));
+        for (std::uint32_t r = 2; r < 18; r += 2) {
+            w.push_back(enc::stp_x(r, r + 1, 0, static_cast<std::int32_t>(r * 8)));
+        }
+        w.push_back(enc::str_x(18, 0, 18 * 8));
+        for (std::uint32_t r = 19; r < 31; r += 2) {
+            w.push_back(enc::stp_x(r, r + 1, 0, static_cast<std::int32_t>(r * 8)));
+        }
+        w.push_back(enc::pop_x(2, 3));
+        w.push_back(enc::stp_x(2, 3, 0, 0));
+        // sp is back at its value at the hooked nop.
+        w.push_back(enc::mov_from_sp(2));
+        w.push_back(enc::str_x(2, 0, k_img_sp));
+        w.push_back(enc::pop_x(3, 2));
+        w.push_back(enc::str_x(2, 0, k_img_x18e));
+        w.push_back(enc::mrs_nzcv(2));
+        w.push_back(enc::str_x(2, 0, k_img_nzcv));
+        w.push_back(enc::mrs_fpsr(2));
+        w.push_back(enc::str_x(2, 0, k_img_fpsr));
+        w.push_back(enc::mrs_fpcr(2));
+        w.push_back(enc::str_x(2, 0, k_img_fpcr));
+        for (std::uint32_t r = 0; r < 32; r += 2) {
+            w.push_back(enc::stp_q(r, r + 1, 0, static_cast<std::int32_t>(k_img_q + (r * 16))));
+        }
+
+        // Epilogue, in reverse.
+        w.push_back(enc::pop_x(2, 3));
+        w.push_back(enc::msr_fpsr(2));
+        w.push_back(enc::msr_fpcr(3));
+        for (std::uint32_t r = 14; r >= 8; r -= 2) {
+            w.push_back(enc::pop_q(r, r + 1));
+        }
+        for (std::uint32_t r = 27; r >= 19; r -= 2) {
+            w.push_back(enc::pop_x(r, r + 1));
+        }
+        w.push_back(enc::pop_x(29, 30));
+        w.push_back(enc::ret);
+
+        harness h {.bytes = {}, .hook_at = hook_at};
+        for (const std::uint32_t word : w) {
+            for (std::size_t b = 0; b < 4; ++b) {
+                h.bytes.push_back(static_cast<std::uint8_t>(word >> (8 * b)));
+            }
+        }
+        return h;
+    }
+
+    auto xreg(context &ctx, std::size_t n) -> std::uint64_t * {
+        // x0..x30 are consecutive 8-byte fields; test_arm64_stubs.cpp checks the layout.
+        return reinterpret_cast<std::uint64_t *>(reinterpret_cast<std::uint8_t *>(&ctx) +
+                                                 offsetof(context, x0) + (n * 8));
+    }
+
+    auto qreg_at(context &ctx, std::size_t n) -> arm64::qreg * {
+        return reinterpret_cast<arm64::qreg *>(reinterpret_cast<std::uint8_t *>(&ctx) +
+                                               offsetof(context, q0) + (n * 16));
+    }
+
+    /// Checks the context against `in`, then overwrites every register but x18 with `want`.
+    struct round_trip {
+        static inline reg_image     in {};
+        static inline reg_image     want {};
+        static inline int           mismatches {};
+        static inline std::uint64_t seen_x18 {};
+        static inline std::uint64_t seen_sp {};
+        static inline std::uint64_t seen_pc {};
+        /// Assigned to ctx.pc when nonzero.
+        static inline std::uintptr_t redirect {};
+
+        static void callback(context &ctx) {
+            for (std::size_t n = 0; n < 31; ++n) {
+                if (n != 18 && *xreg(ctx, n) != in.x.at(n)) {
+                    ++mismatches;
+                }
+            }
+            for (std::size_t n = 0; n < 32; ++n) {
+                if (std::memcmp(qreg_at(ctx, n), &in.q.at(n), sizeof(arm64::qreg)) != 0) {
+                    ++mismatches;
+                }
+            }
+            if (ctx.nzcv != in.nzcv || ctx.fpsr != in.fpsr || ctx.fpcr != in.fpcr) {
+                ++mismatches;
+            }
+            if (ctx.fp != ctx.x29 || ctx.lr != ctx.x30) {
+                ++mismatches;
+            }
+            seen_x18 = ctx.x18;
+            seen_sp  = ctx.sp;
+            seen_pc  = ctx.pc;
+
+            for (std::size_t n = 0; n < 31; ++n) {
+                if (n != 18) {
+                    *xreg(ctx, n) = want.x.at(n);
+                }
+            }
+            for (std::size_t n = 0; n < 32; ++n) {
+                *qreg_at(ctx, n) = want.q.at(n);
+            }
+            ctx.nzcv = want.nzcv;
+            ctx.fpsr = want.fpsr;
+            ctx.fpcr = want.fpcr;
+            if (redirect != 0) {
+                ctx.pc = redirect;
+            }
+        }
+
+        static void reset(std::uintptr_t to) {
+            for (std::size_t n = 0; n < 31; ++n) {
+                in.x.at(n)   = 0xA5A5'0000'0000'0000ULL | (n << 8) | n;
+                want.x.at(n) = ~in.x.at(n);
+            }
+            for (std::size_t n = 0; n < 32; ++n) {
+                in.q.at(n).u64[0]   = 0x0101'0101'0101'0101ULL * (n + 1);
+                in.q.at(n).u64[1]   = 0x1000'0000'0000'0000ULL | n;
+                want.q.at(n).u64[0] = ~in.q.at(n).u64[0];
+                want.q.at(n).u64[1] = ~in.q.at(n).u64[1];
+            }
+            // N and C in, Z and V out.
+            in.nzcv   = 0xA000'0000U;
+            want.nzcv = 0x5000'0000U;
+            // QC and IXC in, DZC and IOC out.
+            in.fpsr   = 0x0800'0010U;
+            want.fpsr = 0x0000'0003U;
+            // DN in; FZ and round towards plus infinity out.
+            in.fpcr    = 0x0200'0000U;
+            want.fpcr  = 0x0140'0000U;
+            mismatches = 0;
+            seen_x18   = 0;
+            seen_sp    = 0;
+            seen_pc    = 0;
+            redirect   = to;
+        }
+    };
+
+    /// Maps arena::max_size bytes 72 to 120 MiB above (`up`) or below `from`, nearest first.
+    auto map_side(std::uintptr_t from, bool up) -> test::code_buffer {
+        const auto     gran = os::info().allocation_granularity;
+        constexpr auto mib  = std::uintptr_t {1} << 20;
+        const auto     rwx  = os::access::read | os::access::write | os::access::execute;
+        for (std::uintptr_t d = 72 * mib; d <= 120 * mib; d += mib) {
+            if (up ? from > ~std::uintptr_t {0} - d - arena::max_size : from < d) {
+                break;
+            }
+            const std::uintptr_t at = (up ? from + d : from - d) / gran * gran;
+            if (const auto got = os::allocate_at(at, arena::max_size, rwx)) {
+                return test::code_buffer {*got, arena::max_size};
+            }
+        }
+        return {};
+    }
+
+    /// k_plus1 with an arena 72 to 120 MiB below and another above its hooked instruction: each
+    /// in B reach of it, the two more than 128 MiB apart.
+    struct split_layout {
+        test::code_buffer code;
+        test::code_buffer below;
+        test::code_buffer above;
+    };
+
+    auto make_split_layout() -> split_layout {
+        // Only an address in the mapping area, to search from.
+        const auto anchor = test::make_code(k_plus1);
+        if (anchor.address() == 0) {
+            return {};
+        }
+        const auto     gran = os::info().allocation_granularity;
+        const auto     page = os::info().page_size;
+        constexpr auto mib  = std::uintptr_t {1} << 20;
+        const auto     rwx  = os::access::read | os::access::write | os::access::execute;
+        const auto     a    = anchor.address();
+        for (std::uintptr_t d = 256 * mib; d <= 4096 * mib; d += 64 * mib) {
+            for (const bool up : {false, true}) {
+                if (up ? a > ~std::uintptr_t {0} - d : a < d) {
+                    continue;
+                }
+                const std::uintptr_t at  = (up ? a + d : a - d) / gran * gran;
+                const auto           got = os::allocate_at(at, page, rwx);
+                if (!got) {
+                    continue;
+                }
+                test::code_buffer code {*got, page};
+                std::memcpy(reinterpret_cast<void *>(*got), k_plus1.data(), k_plus1.size());
+                os::flush_icache(*got, k_plus1.size());
+                auto below = map_side(*got + k_add_at, false);
+                auto above = map_side(*got + k_add_at, true);
+                if (below.address() != 0 && above.address() != 0) {
+                    return {std::move(code), std::move(below), std::move(above)};
+                }
+            }
+        }
+        return {};
+    }
+
+    /// The first allocation (the stub) prefers `first`; every later one prefers `second`.
+    struct split_alloc {
+        static inline arena *first {};
+        static inline arena *second {};
+        static inline int    calls {};
+
+        static auto allocate(std::size_t size, alloc::near_range range, const options &o)
+            -> std::expected<alloc::allocation, error> {
+            const bool stub = calls++ == 0;
+            for (arena *a : {stub ? first : second, stub ? second : first}) {
+                options with    = o;
+                with.user_arena = a;
+                if (auto r = alloc::user::allocate(size, range, with)) {
+                    return r;
+                }
+            }
+            return make_error(errc::no_memory_in_range, range.lo);
+        }
+        static void free(const alloc::allocation &a) { alloc::user::free(a); }
+    };
+} // namespace
+
+TEST_CASE("ARM64 mid hook patches a B to a stub that starts with BTI j", "[mid]") {
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    const auto target = code.address() + k_add_at;
+    auto       h      = mid_hook<test_policies>::create(at(code, k_add_at), &set_ax_41);
+    REQUIRE(h.has_value());
+    CHECK(h->form() == jump_form::rel32);
+    CHECK(h->original_bytes().size() == 4);
+    REQUIRE((word_at(target) & k_b_mask) == k_b);
+    CHECK(word_at(b_target(target)) == k_bti_j);
+    h->reset();
+    CHECK(bytes_of(code, k_plus1.size()) ==
+          std::vector<std::uint8_t>(k_plus1.begin(), k_plus1.end()));
+}
+
+TEST_CASE("ARM64 mid hook rejects abs_indirect, even with allow_scratch_clobber", "[mid]") {
+    using P   = with_patch<test_policies, patch::abs_only>;
+    auto code = test::make_code(test::k_ret43);
+    REQUIRE(code.address() != 0);
+    for (const bool allow : {false, true}) {
+        CAPTURE(allow);
+        const auto h =
+            mid_hook<P>::create(at(code, 0), &count_only, options {.allow_scratch_clobber = allow});
+        REQUIRE_FALSE(h.has_value());
+        CHECK(h.error().code == errc::ip_relative_out_of_range);
+        REQUIRE(h.error().attempt_count == 1);
+        CHECK(h.error().attempts[0].form == jump_form::abs_indirect);
+    }
+    CHECK(code.as<int()>()() == 43);
+}
+
+TEST_CASE("ARM64 mid hook stub out of B reach fails and leaves the target unchanged", "[mid]") {
+    using P   = with_alloc<test_policies, alloc::user>;
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    auto far = test::make_code_away(code.address(), k_far_distance, {}, arena::max_size);
+    if (far.address() == 0) {
+        SKIP("no page could be mapped 512 MiB or more from the target");
+    }
+    arena      region {far.address(), far.address(), far.size()};
+    const auto h =
+        mid_hook<P>::create(at(code, k_add_at),
+                            &set_ax_41,
+                            options {.user_arena = &region, .allow_scratch_clobber = true});
+    REQUIRE_FALSE(h.has_value());
+    CHECK(h.error().code == errc::no_memory_in_range);
+    REQUIRE(h.error().attempt_count == 1);
+    CHECK(h.error().attempts[0].form == jump_form::rel32);
+    CHECK(bytes_of(code, k_plus1.size()) ==
+          std::vector<std::uint8_t>(k_plus1.begin(), k_plus1.end()));
+    CHECK(code.as<int(int)>()(5) == 6);
+}
+
+TEST_CASE("ARM64 mid hook trampoline stays in B reach of the stub", "[mid]") {
+    using P              = with_alloc<test_policies, split_alloc>;
+    const split_layout l = make_split_layout();
+    if (l.code.address() == 0) {
+        SKIP("no target with free memory 72 to 120 MiB on both sides could be mapped");
+    }
+    const auto &code  = l.code;
+    const auto &below = l.below;
+    const auto &above = l.above;
+    arena       lo {below.address(), below.address(), below.size()};
+    arena       hi {above.address(), above.address(), above.size()};
+    split_alloc::first  = &lo;
+    split_alloc::second = &hi;
+    split_alloc::calls  = 0;
+    calls::count        = 0;
+
+    auto h = mid_hook<P>::create(at(code, k_add_at), &set_ax_41);
+    REQUIRE(h.has_value());
+    CHECK(split_alloc::calls == 2);
+    CHECK(code.as<int(int)>()(5) == 42);
+    CHECK(calls::count == 1);
+    h->reset();
+    CHECK(code.as<int(int)>()(5) == 6);
+}
+
+// Catch2's assertion macros count as branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("ARM64 every register round-trips through the context", "[mid]") {
+    const harness hs   = make_harness();
+    auto          code = test::make_code(hs.bytes);
+    REQUIRE(code.address() != 0);
+    const std::uintptr_t hook = code.address() + hs.hook_at;
+    using fn                  = void(const reg_image *, reg_image *);
+
+    reg_image out {};
+    SECTION("pc unchanged: x16 and x17 come from the context too") {
+        round_trip::reset(0);
+        auto h = mid_hook<test_policies>::create(at(code, hs.hook_at), &round_trip::callback);
+        REQUIRE(h.has_value());
+        code.as<fn>()(&round_trip::in, &out);
+        CHECK(round_trip::mismatches == 0);
+        // ctx.pc starts at the relocated nop, after the trampoline's BTI jc.
+        REQUIRE(round_trip::seen_pc != 0);
+        CHECK(word_at(round_trip::seen_pc) == k_bti_jc);
+        CHECK(word_at(round_trip::seen_pc + 4) == k_nop);
+        CHECK(out.x.at(16) == round_trip::want.x.at(16));
+    }
+    SECTION("pc changed: every register but x16, which holds the new pc") {
+        // Skipping the hooked nop resumes the harness right after it.
+        round_trip::reset(hook + 4);
+        auto h = mid_hook<test_policies>::create(at(code, hs.hook_at), &round_trip::callback);
+        REQUIRE(h.has_value());
+        code.as<fn>()(&round_trip::in, &out);
+        CHECK(round_trip::mismatches == 0);
+        CHECK(out.x.at(16) == hook + 4);
+    }
+    for (std::size_t n = 0; n < 31; ++n) {
+        CAPTURE(n);
+        if (n == 18) {
+            CHECK(out.x.at(n) == out.x18_entry);
+        } else if (n != 16) {
+            CHECK(out.x.at(n) == round_trip::want.x.at(n));
+        }
+    }
+    CHECK(round_trip::seen_x18 == out.x18_entry);
+    CHECK(round_trip::seen_sp == out.sp);
+    CHECK(out.nzcv == round_trip::want.nzcv);
+    CHECK(out.fpsr == round_trip::want.fpsr);
+    CHECK(out.fpcr == round_trip::want.fpcr);
+    for (std::size_t n = 0; n < 32; ++n) {
+        CAPTURE(n);
+        CHECK(out.q.at(n).u64[0] == round_trip::want.q.at(n).u64[0]);
+        CHECK(out.q.at(n).u64[1] == round_trip::want.q.at(n).u64[1]);
+    }
+}
+#endif

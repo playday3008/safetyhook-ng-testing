@@ -9,7 +9,12 @@
 #include <safetyhook-ng/mid_hook.hpp>
 #include <safetyhook-ng/os.hpp>
 
-#include "arch/x86/stubs/mid_stubs.inc"
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+#    include "arch/x86/stubs/mid_stubs.inc"
+#elifdef SHNG_ARCH_ARM64
+#    include "arch/arm64/jumps.hpp"
+#    include "arch/arm64/stubs/mid_stubs.inc"
+#endif
 
 namespace shng::detail {
     namespace {
@@ -17,17 +22,25 @@ namespace shng::detail {
         constexpr x86::stubs::stub k_native = x86::stubs::k_win64;
 #elifdef SHNG_ARCH_X64
         constexpr x86::stubs::stub k_native = x86::stubs::k_sysv64;
-#elifdef SHNG_OS_WINDOWS
+#elifdef SHNG_ARCH_X86
+#    ifdef SHNG_OS_WINDOWS
         constexpr x86::stubs::stub k_native = x86::stubs::k_win32;
-#else
+#    else
         constexpr x86::stubs::stub k_native = x86::stubs::k_sysv32;
+#    endif
+#elifdef SHNG_ARCH_ARM64
+        constexpr arm64::stubs::stub k_native = arm64::stubs::k_aapcs64;
+#else
+#    error "safetyhook-ng: no mid-hook stub for this architecture"
 #endif
 
         static_assert(k_native.bytes.size() <= k_mid_stub_alloc);
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
         static_assert(x86::stubs::k_win64.bytes.size() <= k_mid_stub_alloc);
         static_assert(x86::stubs::k_sysv64.bytes.size() <= k_mid_stub_alloc);
         static_assert(x86::stubs::k_win32.bytes.size() <= k_mid_stub_alloc);
         static_assert(x86::stubs::k_sysv32.bytes.size() <= k_mid_stub_alloc);
+#endif
     } // namespace
 
     auto build_mid_stub(const alloc::allocation &stub,
@@ -40,15 +53,24 @@ namespace shng::detail {
         if (stub.size < k_native.bytes.size()) {
             return make_error(errc::not_enough_space, stub.exec);
         }
+#ifdef SHNG_ARCH_ARM64
+        const auto resume_b = arm64::encode_b(stub.exec + k_native.slot_resume_b, resume);
+        if (!resume_b) {
+            return make_error(errc::ip_relative_out_of_range, stub.exec);
+        }
+#endif
         auto *out = reinterpret_cast<std::uint8_t *>(stub.write);
         std::memcpy(out, k_native.bytes.data(), k_native.bytes.size());
-        // Each slot is a pointer-sized absolute immediate.
+        // Each slot is a pointer-sized absolute immediate (ARM64: a 64-bit literal).
         const auto put = [out](std::size_t slot, std::uintptr_t value) -> void {
             std::memcpy(out + slot, &value, sizeof(value));
         };
         put(k_native.slot_callback, reinterpret_cast<std::uintptr_t>(fn));
         put(k_native.slot_user, reinterpret_cast<std::uintptr_t>(user));
         put(k_native.slot_resume, resume);
+#ifdef SHNG_ARCH_ARM64
+        std::memcpy(out + k_native.slot_resume_b, &*resume_b, sizeof(*resume_b));
+#endif
         os::flush_icache(stub.exec, k_native.bytes.size());
         return {};
     }

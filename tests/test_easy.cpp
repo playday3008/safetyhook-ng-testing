@@ -14,6 +14,7 @@
 #include <safetyhook-ng/mid_hook.hpp>
 
 #include "support/code_buffer.hpp"
+#include "support/sample_code.hpp"
 
 #if defined(_MSC_VER)
 #    define SHNG_TEST_NOINLINE __declspec(noinline)
@@ -40,9 +41,12 @@ namespace {
         return g_add_hook.original()(a, b) * 10;
     }
 
-    /// `x + 1` for an int argument, with the 5-byte `add eax, imm32` at k_add_at.
+    /// `x + 1` for an int argument, with the 5-byte `add eax, imm32` (ARM64: `add w0, w0, #1`)
+    /// at k_add_at.
 #if defined(SHNG_ARCH_ARM64)
-    // mid_hook has no ARM64 stub yet; test_arm64_pending.cpp lists the case.
+    // nop; add w0, w0, #1; ret
+    constexpr auto        k_plus1  = shng::test::a64<3>({0xD503'201F, 0x1100'0400, 0xD65F'03C0});
+    constexpr std::size_t k_add_at = 4;
 #elif defined(SHNG_ARCH_X64) && defined(SHNG_OS_WINDOWS)
     // mov eax, ecx; add eax, 1; ret
     constexpr std::array<std::uint8_t, 8> k_plus1 {0x89, 0xC8, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3};
@@ -77,7 +81,6 @@ TEST_CASE("easy hook passes options", "[easy]") {
     CHECK(g_add(2, 3) == 5);
 }
 
-#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
 TEST_CASE("easy mid hook forwards the callback", "[easy]") {
     auto code = shng::test::make_code(k_plus1);
     REQUIRE(code.address() != 0);
@@ -95,4 +98,3 @@ TEST_CASE("easy mid hook forwards the callback", "[easy]") {
     REQUIRE(disabled);
     CHECK(!disabled->enabled());
 }
-#endif

@@ -19,12 +19,10 @@ namespace shng {
         return inline_hook<R(A...)>::create(target, destination, o);
     }
 
-#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
     /// mid_hook<>::create(target, callback, o): `callback` is a mid_fn or any callable invocable
     /// with `context &`.
     [[nodiscard]] auto hook_mid(void *target, auto &&callback, const options &o = {})
         -> std::expected<mid_hook<>, error> {
         return mid_hook<>::create(target, std::forward<decltype(callback)>(callback), o);
     }
-#endif
 } // namespace shng

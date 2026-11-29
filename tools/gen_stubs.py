@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Assemble the x86 mid-hook stubs and write src/arch/x86/stubs/mid_stubs.inc.
+"""Assemble the mid-hook stubs and write src/arch/<arch>/stubs/mid_stubs.inc.
 
-Each stub is assembled with clang's integrated assembler, checked for relocations (a stub is
-copied to arbitrary memory, so it must have none), and its .text is extracted as raw bytes.
-The patch slots are found by scanning for the marker immediates, each of which must occur
-exactly once. The CTX_* layout constants declared in each .S are emitted alongside, so the
-tests can check them against the C++ context types.
+There is one output per architecture family: x86 (four stubs, one per ABI) and arm64 (one
+AAPCS64 stub for Linux and Windows). Each stub is assembled with clang's integrated assembler,
+checked for relocations (a stub is copied to arbitrary memory, so it must have none), and its
+.text is extracted as raw bytes. The patch slots are found by scanning for marker bytes, each of
+which must occur exactly once. The CTX_* layout constants declared in each .S are emitted
+alongside, so the tests can check them against the C++ context types.
 
 Usage: python3 -I tools/gen_stubs.py [--check]
 
---check regenerates the file in memory and exits with status 1 if it differs from the
+--check regenerates every file in memory and exits with status 1 if any differs from the
 committed one. Tools are taken from $CLANG and $LLVM_OBJCOPY, or clang and llvm-objcopy on
 PATH.
 """
@@ -27,19 +28,66 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-STUB_DIR = ROOT / "src" / "arch" / "x86" / "stubs"
-OUTPUT = STUB_DIR / "mid_stubs.inc"
 
-# (name, target triple, slot width in bytes)
-STUBS: list[tuple[str, str, int]] = [
-    ("win64", "x86_64-pc-windows-msvc", 8),
-    ("win32", "i686-pc-windows-msvc", 4),
-    ("sysv64", "x86_64-linux-gnu", 8),
-    ("sysv32", "i686-linux-gnu", 4),
+
+def repeated(byte: int, width: int) -> bytes:
+    return bytes([byte]) * width
+
+
+def x86_markers(width: int) -> list[tuple[str, bytes]]:
+    """Pointer-sized absolute immediates."""
+    return [(slot, repeated(byte, width)) for slot, byte in (("callback", 0x11), ("user", 0x22), ("resume", 0x33))]
+
+
+# The 64-bit literals, then `udf #0x4444`, the word that becomes the direct `B resume`.
+ARM64_MARKERS: list[tuple[str, bytes]] = [
+    ("callback", repeated(0x11, 8)),
+    ("user", repeated(0x22, 8)),
+    ("resume", repeated(0x33, 8)),
+    ("resume_b", struct.pack("<I", 0x00004444)),
 ]
 
-# slot name -> repeated marker byte
-MARKERS: list[tuple[str, int]] = [("callback", 0x11), ("user", 0x22), ("resume", 0x33)]
+
+@dataclass(frozen=True)
+class StubSpec:
+    name: str
+    triple: str
+    markers: list[tuple[str, bytes]]
+
+
+@dataclass(frozen=True)
+class StubSet:
+    arch: str
+    struct_doc: str
+    specs: list[StubSpec]
+
+    @property
+    def stub_dir(self) -> Path:
+        return ROOT / "src" / "arch" / self.arch / "stubs"
+
+    @property
+    def output(self) -> Path:
+        return self.stub_dir / "mid_stubs.inc"
+
+
+STUB_SETS: list[StubSet] = [
+    StubSet(
+        "x86",
+        "A mid-hook stub blob and the offsets of its absolute-immediate patch slots.",
+        [
+            StubSpec("win64", "x86_64-pc-windows-msvc", x86_markers(8)),
+            StubSpec("win32", "i686-pc-windows-msvc", x86_markers(4)),
+            StubSpec("sysv64", "x86_64-linux-gnu", x86_markers(8)),
+            StubSpec("sysv32", "i686-linux-gnu", x86_markers(4)),
+        ],
+    ),
+    StubSet(
+        "arm64",
+        "A mid-hook stub blob, its 64-bit literal slots and the word that becomes `B resume`.",
+        # Windows and Linux share the stub; the ELF triple only picks the object format.
+        [StubSpec("aapcs64", "aarch64-linux-gnu", ARM64_MARKERS)],
+    ),
+]
 
 CTX_SET = re.compile(r"^\s*\.set\s+CTX_([A-Z0-9_]+)\s*,\s*(\d+)\s*$", re.MULTILINE)
 
@@ -117,8 +165,8 @@ def relocation_sections(obj: bytes) -> list[str]:
     raise GenError("unrecognised object format")
 
 
-def find_slot(code: bytes, slot: str, byte: int, width: int, stub: str) -> int:
-    marker = bytes([byte]) * width
+def find_slot(code: bytes, slot: str, marker: bytes, stub: str) -> int:
+    width = len(marker)
     # Overlapping matches count, so a longer run of the marker byte is rejected as ambiguous.
     hits = [i for i in range(len(code) - width + 1) if code[i : i + width] == marker]
     if len(hits) != 1:
@@ -126,8 +174,9 @@ def find_slot(code: bytes, slot: str, byte: int, width: int, stub: str) -> int:
     return hits[0]
 
 
-def build_stub(name: str, triple: str, width: int, clang: str, objcopy: str, tmp: str) -> Stub:
-    source = STUB_DIR / f"mid_{name}.S"
+def build_stub(stub_dir: Path, spec: StubSpec, clang: str, objcopy: str, tmp: str) -> Stub:
+    name, triple = spec.name, spec.triple
+    source = stub_dir / f"mid_{name}.S"
     obj_path = Path(tmp) / f"mid_{name}.o"
     text_path = Path(tmp) / f"mid_{name}.bin"
     run([clang, "-c", f"--target={triple}", "-x", "assembler", str(source), "-o", str(obj_path)])
@@ -142,7 +191,7 @@ def build_stub(name: str, triple: str, width: int, clang: str, objcopy: str, tmp
     if not code:
         raise GenError(f"{name}: empty .text")
 
-    slots = {slot: find_slot(code, slot, byte, width, name) for slot, byte in MARKERS}
+    slots = {slot: find_slot(code, slot, marker, name) for slot, marker in spec.markers}
 
     layout = [(field.lower(), int(value)) for field, value in CTX_SET.findall(source.read_text())]
     if not layout:
@@ -150,9 +199,11 @@ def build_stub(name: str, triple: str, width: int, clang: str, objcopy: str, tmp
     return Stub(name, code, slots, layout)
 
 
-def render(stubs: list[Stub]) -> str:
+def render(stub_set: StubSet, stubs: list[Stub]) -> str:
+    arch = stub_set.arch
+    slot_names = [slot for slot, _ in stub_set.specs[0].markers]
     out: list[str] = []
-    out.append("// Generated by tools/gen_stubs.py from src/arch/x86/stubs/mid_*.S. Do not edit.")
+    out.append(f"// Generated by tools/gen_stubs.py from src/arch/{arch}/stubs/mid_*.S. Do not edit.")
     out.append("// Regenerate with `python3 -I tools/gen_stubs.py`.")
     out.append("#pragma once")
     out.append("")
@@ -162,15 +213,14 @@ def render(stubs: list[Stub]) -> str:
     out.append("#include <array>")
     out.append("#include <span>")
     out.append("")
-    out.append("namespace shng::detail::x86::stubs {")
-    out.append("    /// A mid-hook stub blob and the offsets of its absolute-immediate patch slots.")
+    out.append(f"namespace shng::detail::{arch}::stubs {{")
+    out.append(f"    /// {stub_set.struct_doc}")
     out.append("    // Only mid_engine.cpp includes this file, so the type never crosses a translation unit.")
     out.append("    // NOLINTNEXTLINE(misc-use-internal-linkage)")
     out.append("    struct stub {")
     out.append("        std::span<const std::uint8_t> bytes;")
-    out.append("        std::size_t                   slot_callback;")
-    out.append("        std::size_t                   slot_user;")
-    out.append("        std::size_t                   slot_resume;")
+    for slot in slot_names:
+        out.append(f"        std::size_t                   slot_{slot};")
     out.append("    };")
     for stub in stubs:
         name, code, slots, layout = stub.name, stub.code, stub.slots, stub.layout
@@ -180,11 +230,8 @@ def render(stubs: list[Stub]) -> str:
             chunk = ", ".join(f"0x{b:02x}" for b in code[i : i + BYTES_PER_LINE])
             out.append(f"        {chunk},")
         out.append("    };")
-        out.append(
-            f"    inline constexpr stub k_{name}{{.bytes = k_{name}_bytes, "
-            f".slot_callback = {slots['callback']}, .slot_user = {slots['user']}, "
-            f".slot_resume = {slots['resume']}}};"
-        )
+        inits = "".join(f", .slot_{slot} = {slots[slot]}" for slot in slot_names)
+        out.append(f"    inline constexpr stub k_{name}{{.bytes = k_{name}_bytes{inits}}};")
         out.append("")
         out.append(f"    /// Context field offsets the {name} stub builds its frame with.")
         out.append(f"    namespace {name}_frame {{")
@@ -192,45 +239,50 @@ def render(stubs: list[Stub]) -> str:
         for field, value in layout:
             out.append(f"        inline constexpr std::size_t {field.ljust(width)} = {value};")
         out.append(f"    }} // namespace {name}_frame")
-    out.append("} // namespace shng::detail::x86::stubs")
+    out.append(f"}} // namespace shng::detail::{arch}::stubs")
     out.append("")
     return "\n".join(out)
 
 
-def generate() -> str:
+def generate() -> list[tuple[Path, str]]:
     clang = find_tool("CLANG", "clang")
     objcopy = find_tool("LLVM_OBJCOPY", "llvm-objcopy")
+    outputs: list[tuple[Path, str]] = []
     with tempfile.TemporaryDirectory() as tmp:
-        stubs = [build_stub(name, triple, width, clang, objcopy, tmp) for name, triple, width in STUBS]
-    return render(stubs)
+        for stub_set in STUB_SETS:
+            stubs = [build_stub(stub_set.stub_dir, spec, clang, objcopy, tmp) for spec in stub_set.specs]
+            outputs.append((stub_set.output, render(stub_set, stubs)))
+    return outputs
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Generate src/arch/x86/stubs/mid_stubs.inc.")
-    parser.add_argument("--check", action="store_true", help="diff against the committed file instead of writing it")
+    parser = argparse.ArgumentParser(description="Generate src/arch/<arch>/stubs/mid_stubs.inc.")
+    parser.add_argument("--check", action="store_true", help="diff against the committed files instead of writing them")
     check: bool = parser.parse_args().check
 
     try:
-        text = generate()
+        outputs = generate()
     except GenError as e:
         print(f"gen_stubs: {e}", file=sys.stderr)
         return 2
 
-    rel = OUTPUT.relative_to(ROOT).as_posix()
-    if check:
-        current = OUTPUT.read_text() if OUTPUT.exists() else ""
-        if current == text:
-            print(f"{rel} is up to date")
-            return 0
-        sys.stdout.writelines(
-            difflib.unified_diff(current.splitlines(True), text.splitlines(True), f"a/{rel}", f"b/{rel}")
-        )
-        print(f"{rel} is stale; run python3 -I tools/gen_stubs.py", file=sys.stderr)
-        return 1
-
-    OUTPUT.write_text(text, newline="\n")
-    print(f"wrote {rel}")
-    return 0
+    status = 0
+    for output, text in outputs:
+        rel = output.relative_to(ROOT).as_posix()
+        if check:
+            current = output.read_text() if output.exists() else ""
+            if current == text:
+                print(f"{rel} is up to date")
+                continue
+            sys.stdout.writelines(
+                difflib.unified_diff(current.splitlines(True), text.splitlines(True), f"a/{rel}", f"b/{rel}")
+            )
+            print(f"{rel} is stale; run python3 -I tools/gen_stubs.py", file=sys.stderr)
+            status = 1
+            continue
+        output.write_text(text, newline="\n")
+        print(f"wrote {rel}")
+    return status
 
 
 if __name__ == "__main__":

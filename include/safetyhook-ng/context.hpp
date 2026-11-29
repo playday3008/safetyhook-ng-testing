@@ -4,6 +4,8 @@
 
 #if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_X86)
 #    include <safetyhook-ng/arch/x86/context.hpp>
+#elifdef SHNG_ARCH_ARM64
+#    include <safetyhook-ng/arch/arm64/context.hpp>
 #endif
 
 namespace shng {
@@ -13,5 +15,8 @@ namespace shng {
 #elifdef SHNG_ARCH_X86
     /// Register context a mid-hook callback receives on this architecture.
     using context = x86::context32;
+#elifdef SHNG_ARCH_ARM64
+    /// Register context a mid-hook callback receives on this architecture.
+    using context = arm64::context;
 #endif
 } // namespace shng

@@ -151,15 +151,23 @@ namespace shng {
                 options                          opts {};
             };
 
-            static auto create_form(jump_form      form,
-                                    std::uintptr_t target,
-                                    std::uintptr_t destination,
-                                    const options &o) -> std::expected<basic_inline_hook, error> {
+            /// Creates the disabled hook for one form. The trampoline goes where the analysis
+            /// says, narrowed to `within` (mid_hook keeps it in reach of its stub).
+            static auto create_form(jump_form         form,
+                                    std::uintptr_t    target,
+                                    std::uintptr_t    destination,
+                                    const options    &o,
+                                    alloc::near_range within = alloc::anywhere)
+                -> std::expected<basic_inline_hook, error> {
                 const auto a = analyze_inline(target, form, o);
                 if (!a) {
                     return std::unexpected {a.error()};
                 }
-                const auto mem = P::alloc::allocate(a->trampoline_size, a->trampoline_range, o);
+                // Not std::max/min: a consumer may include <windows.h> without NOMINMAX.
+                const alloc::near_range &t = a->trampoline_range;
+                const alloc::near_range  range {.lo = t.lo > within.lo ? t.lo : within.lo,
+                                                .hi = t.hi < within.hi ? t.hi : within.hi};
+                const auto               mem = P::alloc::allocate(a->trampoline_size, range, o);
                 if (!mem) {
                     return std::unexpected {mem.error()};
                 }

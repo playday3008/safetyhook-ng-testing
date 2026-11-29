@@ -1,28 +1,25 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+
+#include <concepts>
+#include <expected>
+#include <memory>
+#include <new>
+#include <span>
+#include <type_traits>
+#include <utility>
+
 #include <safetyhook-ng/config.hpp>
-
-// Needs a register context and a stub per architecture; ARM64 gets both later in step 3.
-#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
-
-#    include <cstddef>
-#    include <cstdint>
-
-#    include <concepts>
-#    include <expected>
-#    include <memory>
-#    include <new>
-#    include <span>
-#    include <type_traits>
-#    include <utility>
-
-#    include <safetyhook-ng/context.hpp>
-#    include <safetyhook-ng/detail/engine.hpp>
-#    include <safetyhook-ng/error.hpp>
-#    include <safetyhook-ng/heap.hpp>
-#    include <safetyhook-ng/inline_hook.hpp>
-#    include <safetyhook-ng/options.hpp>
-#    include <safetyhook-ng/policy/default_policies.hpp>
+#include <safetyhook-ng/context.hpp>
+#include <safetyhook-ng/detail/engine.hpp>
+#include <safetyhook-ng/error.hpp>
+#include <safetyhook-ng/heap.hpp>
+#include <safetyhook-ng/inline_hook.hpp>
+#include <safetyhook-ng/options.hpp>
+#include <safetyhook-ng/policy/alloc.hpp>
+#include <safetyhook-ng/policy/default_policies.hpp>
 
 namespace shng {
     /// Mid-hook callback.
@@ -32,16 +29,24 @@ namespace shng {
 
     namespace detail {
         /// Copies the native mid-hook stub to `stub.write`, patches its callback, user and resume
-        /// slots there and flushes the instruction cache at `stub.exec`. Fails with
-        /// errc::not_enough_space if `stub` is smaller than the stub, and with
-        /// errc::invalid_argument for a null allocation, callback or resume address.
+        /// slots there (on ARM64 also the `B resume` it continues with when ctx.pc is unchanged)
+        /// and flushes the instruction cache at `stub.exec`. Fails with errc::not_enough_space if
+        /// `stub` is smaller than the stub, with errc::invalid_argument for a null allocation,
+        /// callback or resume address, and on ARM64 with errc::ip_relative_out_of_range if
+        /// `resume` is out of B reach of the stub.
         SHNG_API auto build_mid_stub(const alloc::allocation &stub,
                                      mid_user_fn              fn,
                                      void                    *user,
                                      std::uintptr_t           resume) -> std::expected<void, error>;
 
-        /// Bytes allocated for a stub; at least the largest native stub (SysV x64, 574 bytes).
+        /// Bytes allocated for a stub; at least the largest native stub (SysV x64, 574 bytes;
+        /// AAPCS64 is 400).
         inline constexpr std::size_t k_mid_stub_alloc = 576;
+
+#ifdef SHNG_ARCH_ARM64
+        /// `B` reaches [-128 MiB, +128 MiB).
+        inline constexpr std::uintptr_t k_mid_b_reach = std::uintptr_t {1} << 27;
+#endif
     } // namespace detail
 
     /// Diverts execution at an arbitrary instruction into a callback that sees, and may change,
@@ -49,15 +54,32 @@ namespace shng {
     /// relocated original instructions or wherever the callback redirected to.
     ///
     /// The target is overwritten with an inline-hook jump (5 bytes for rel32, 14 for the x64
-    /// absolute form) that must be covered by whole instructions before the function ends, as
-    /// for inline_hook. The stub saves and restores the general-purpose registers, flags and
+    /// absolute form, 4 on ARM64) that must be covered by whole instructions before the function
+    /// ends, as for inline_hook.
+    ///
+    /// On x86/x64 the stub saves and restores the general-purpose registers, flags and
     /// xmm0-xmm15 (xmm0-xmm7 on x86). It does not save the upper halves of YMM/ZMM registers,
     /// xmm16-xmm31, the AVX-512 mask registers, MXCSR or the x87 state, so a callback that
     /// changes any of them changes them for the hooked code too. The direction flag is clear
     /// during the callback and restored afterwards.
     ///
-    /// The Win64 stub has no unwind information: stack walks through the callback stop at the
-    /// stub, and an exception (SEH or C++) must not propagate out of the callback.
+    /// On ARM64 (Linux and Windows) the patch is always `B stub` (jump_form::rel32). The stub
+    /// is allocated within +/-128 MiB of the target, so no x16 thunk is ever placed there; if no
+    /// memory is in reach, the allocator's error (errc::no_memory_in_range for alloc::nearby
+    /// and alloc::pool) is returned and the target is left untouched. jump_form::abs_indirect
+    /// fails with errc::ip_relative_out_of_range, even with options::allow_scratch_clobber. The
+    /// trampoline is kept within B reach of both the target and the stub. The stub starts with
+    /// `BTI j` and builds its 16-byte aligned frame directly below the entry sp (AAPCS64 has no
+    /// red zone). It saves and restores x0-x30, nzcv, fpsr, fpcr and q0-q31. It does not save
+    /// the SVE or SME state, and restoring q0-q31 zeroes the bits of each SVE Z register above
+    /// 128. With ctx.pc unchanged, every register is restored and a direct `B` resumes at the
+    /// trampoline, so nothing is clobbered; if the callback changed ctx.pc, x16 is clobbered (it
+    /// holds the new pc, reached through `BR x16`). ctx.sp is the entry sp and writing it has no
+    /// effect; x18 is passed through untouched. See arm64::context.
+    ///
+    /// The Win64 and Windows ARM64 stubs have no unwind information: stack walks through the
+    /// callback stop at the stub, and an exception (SEH or C++) must not propagate out of the
+    /// callback.
     ///
     /// Move-only. Destroying the hook disables it, then frees the stub, then destroys the
     /// callable (if any). If disabling fails, all three are leaked, since the target still
@@ -225,6 +247,21 @@ namespace shng {
             return out;
         }
 
+        /// Where the trampoline may go for a stub at `stub`. On ARM64 the stub resumes into it
+        /// with a direct B, so it must also lie in B reach of the stub; the x86 stubs resume
+        /// through an absolute address.
+        static auto trampoline_range_for([[maybe_unused]] const alloc::allocation &stub,
+                                         [[maybe_unused]] std::size_t              trampoline_size)
+            -> alloc::near_range {
+#ifdef SHNG_ARCH_ARM64
+            return alloc::range_around(stub.exec,
+                                       stub.exec + detail::k_mid_stub_alloc,
+                                       detail::k_mid_b_reach - trampoline_size);
+#else
+            return alloc::anywhere;
+#endif
+        }
+
         /// Allocates the stub where `form` reaches it, creates the disabled inner hook to it and
         /// builds the stub to resume through the inner hook's trampoline. Leaves nothing behind
         /// on failure.
@@ -233,6 +270,12 @@ namespace shng {
                      mid_user_fn    fn,
                      void          *user,
                      const options &o) -> std::expected<void, error> {
+#ifdef SHNG_ARCH_ARM64
+            // The absolute form would reach the stub through x16, clobbering it at the target.
+            if (form == jump_form::abs_indirect) {
+                return make_error(errc::ip_relative_out_of_range, target);
+            }
+#endif
             const auto a = detail::analyze_inline(target, form, o);
             if (!a) {
                 return std::unexpected {a.error()};
@@ -242,7 +285,11 @@ namespace shng {
             if (!mem) {
                 return std::unexpected {mem.error()};
             }
-            auto inner = inner_hook::create_form(form, target, mem->exec, o);
+            auto inner = inner_hook::create_form(form,
+                                                 target,
+                                                 mem->exec,
+                                                 o,
+                                                 trampoline_range_for(*mem, a->trampoline_size));
             if (!inner) {
                 Policies::alloc::free(*mem);
                 return std::unexpected {inner.error()};
@@ -262,5 +309,3 @@ namespace shng {
         box               box_ {};
     };
 } // namespace shng
-
-#endif

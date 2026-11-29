@@ -5,14 +5,6 @@
 
 #include <safetyhook-ng/config.hpp>
 
-TEST_CASE("test_easy.cpp: easy mid hook is x86/x64 only until the ARM64 mid-hook stub", "[easy]") {
-    SKIP("needs the ARM64 mid-hook stub");
-}
-
-TEST_CASE("test_mid_hook.cpp: x86/x64 only until the ARM64 mid-hook stub", "[mid]") {
-    SKIP("needs the ARM64 mid-hook stub");
-}
-
 #ifdef SHNG_OS_WINDOWS
 TEST_CASE("test_threads_windows.cpp: hooks x86 code", "[threads]") {
     SKIP("needs ARM64 code for the Windows thread policy tests");

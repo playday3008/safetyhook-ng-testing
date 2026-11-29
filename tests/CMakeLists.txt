@@ -10,6 +10,7 @@ add_executable(safetyhook-ng.tests
     test_alloc.cpp
     test_arm64_inline.cpp
     test_arm64_relocate.cpp
+    test_arm64_stubs.cpp
     test_batch.cpp
     test_call_site_hook.cpp
     test_config.cpp
@@ -18,6 +19,7 @@ add_executable(safetyhook-ng.tests
     test_error.cpp
     test_heap.cpp
     test_inline_hook.cpp
+    test_mid_hook.cpp
     test_pointer_hook.cpp
     test_policy_concepts.cpp
     test_umbrella.cpp
@@ -33,7 +35,6 @@ set_source_files_properties(test_vmt_rtti.cpp PROPERTIES
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")
     target_sources(safetyhook-ng.tests PRIVATE
-        test_mid_hook.cpp
         test_x86_relocate.cpp
         test_x86_stubs.cpp
     )
@@ -83,9 +84,7 @@ add_test(NAME isolated.set_heap_after_use COMMAND safetyhook-ng.tests "[isolated
 add_test(NAME isolated.alloc_free_no_heap COMMAND safetyhook-ng.tests "[isolated_alloc]")
 add_test(NAME isolated.decoder_heap COMMAND safetyhook-ng.tests "[isolated_decode]")
 add_test(NAME isolated.vtable_block COMMAND safetyhook-ng.tests "[isolated_vmt]")
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")
-    add_test(NAME isolated.mid_hook_box COMMAND safetyhook-ng.tests "[isolated_mid]")
-endif()
+add_test(NAME isolated.mid_hook_box COMMAND safetyhook-ng.tests "[isolated_mid]")
 
 # Header-only consumers must build without exceptions and RTTI, the way the library does.
 add_executable(safetyhook-ng.noexcept-consumer consumer/noexcept_consumer.cpp)
