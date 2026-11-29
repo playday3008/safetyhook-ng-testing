@@ -38,6 +38,24 @@ jobs:
           find $(ls -d include src tests module 2>/dev/null) -type f \( -name '*.cpp' -o -name '*.hpp' -o -name '*.cppm' \) -print0 \
             | xargs -0 clang-format --dry-run --Werror
 
+  stubs:
+    name: Stub Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-llvm
+        with:
+          llvm-version: ${{ env.LLVM_VERSION }}
+          extra-tools: clang llvm-objcopy
+
+      - name: Check generated mid-hook stubs
+        run: python3 -I tools/gen_stubs.py --check
+
   tidy:
     name: Clang-Tidy
     runs-on: ubuntu-latest
