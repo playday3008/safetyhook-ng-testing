@@ -112,6 +112,24 @@
             }
         },
         {
+            "name": "wine-x64-shared",
+            "displayName": "Wine x64 shared",
+            "generator": "Ninja Multi-Config",
+            "binaryDir": "${sourceDir}/build/wine-x64-shared",
+            "toolchainFile": "${sourceDir}/cmake/toolchains/msvc-wine-clang-cl-x64.cmake",
+            "cacheVariables": {
+                "CMAKE_CONFIGURATION_TYPES": "Release;Debug",
+                "SHNG_BUILD_TESTS": "ON",
+                "SHNG_WERROR": "ON",
+                "SHNG_SHARED": "ON"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            }
+        },
+        {
             "name": "wine-x86",
             "displayName": "Wine x86",
             "generator": "Ninja Multi-Config",
@@ -256,6 +274,16 @@
         {
             "name": "wine-x64-debug",
             "configurePreset": "wine-x64",
+            "configuration": "Debug"
+        },
+        {
+            "name": "wine-x64-shared-release",
+            "configurePreset": "wine-x64-shared",
+            "configuration": "Release"
+        },
+        {
+            "name": "wine-x64-shared-debug",
+            "configurePreset": "wine-x64-shared",
             "configuration": "Debug"
         },
         {
@@ -434,6 +462,28 @@
         {
             "name": "wine-x64-debug",
             "configurePreset": "wine-x64",
+            "configuration": "Debug",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "wine-x64-shared-release",
+            "configurePreset": "wine-x64-shared",
+            "configuration": "Release",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "wine-x64-shared-debug",
+            "configurePreset": "wine-x64-shared",
             "configuration": "Debug",
             "output": {
                 "outputOnFailure": true

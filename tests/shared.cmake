@@ -1,8 +1,9 @@
-# Shared-library checks: a consumer that installs one inline and one mid hook, and the unit tests
-# that use only the public API, both linked against the shared library. The excluded tests reach
-# into src/ for symbols the library does not export; they still run in safetyhook-ng.tests,
-# against the static copy. src/ is not on the include path here, so a public test that starts
-# using an internal header fails to build instead of silently testing the static copy.
+# Shared-library checks: a consumer that installs one inline, one mid and one pointer hook, and
+# the unit tests that use only the public API, both linked against the shared library. The
+# excluded tests reach into src/ for symbols the library does not export; they still run in
+# safetyhook-ng.tests, against the static copy. src/ is not on the include path here, so a public
+# test that starts using an internal header fails to build instead of silently testing the static
+# copy.
 get_target_property(shng_shared_test_sources safetyhook-ng.tests SOURCES)
 list(FILTER shng_shared_test_sources EXCLUDE REGEX
     "(^|/)(test_decode|test_heap|test_memory_policy_linux|test_x86_relocate|test_x86_stubs)\\.cpp$")
@@ -21,7 +22,8 @@ set_target_properties(safetyhook-ng.tests-shared PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
 )
 if(WIN32)
-    add_dependencies(safetyhook-ng.tests-shared safetyhook-ng.trap_unload)
+    add_dependencies(safetyhook-ng.tests-shared
+        safetyhook-ng.trap_unload safetyhook-ng.pe_export safetyhook-ng.pe_import)
 endif()
 catch_discover_tests(safetyhook-ng.tests-shared DISCOVERY_MODE PRE_TEST TEST_PREFIX "shared.")
 
