@@ -234,7 +234,11 @@ namespace shng {
             /// would. The trampoline returns to the target with a direct `B`, so it must lie
             /// within +/-128 MiB of it (errc::no_memory_in_range from alloc::nearby otherwise,
             /// leaving the target untouched); original() starts with `BTI jc` and clobbers
-            /// nothing. abs_indirect (patch::abs_only) needs
+            /// nothing. A landing pad at the target stays one, so indirect calls into a
+            /// BTI-guarded function keep working: a `BTI c`/`j`/`jc` is left in place and the
+            /// patch goes after it, and a `PACIASP`/`PACIBSP` becomes `BTI c` followed by the
+            /// patch, with the PACIxSP moved into original(), so `destination` is entered with LR
+            /// unsigned. abs_indirect (patch::abs_only) needs
             /// `o.allow_scratch_clobber` and otherwise fails with
             /// errc::ip_relative_out_of_range; see options::allow_scratch_clobber for what it
             /// permits. A target that is not 4-byte aligned fails with errc::invalid_argument.

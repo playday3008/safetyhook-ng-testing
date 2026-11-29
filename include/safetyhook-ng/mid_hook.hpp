@@ -54,8 +54,9 @@ namespace shng {
     /// relocated original instructions or wherever the callback redirected to.
     ///
     /// The target is overwritten with an inline-hook jump (5 bytes for rel32, 14 for the x64
-    /// absolute form, 4 on ARM64) that must be covered by whole instructions before the function
-    /// ends, as for inline_hook.
+    /// absolute form, 4 on ARM64: placed after a BTI pad, or 8 for `BTI c; B` over a PACIASP or
+    /// PACIBSP) that must be covered by whole instructions before the function ends, as for
+    /// inline_hook.
     ///
     /// On x86/x64 the stub saves and restores the general-purpose registers, flags and
     /// xmm0-xmm15 (xmm0-xmm7 on x86). It does not save the upper halves of YMM/ZMM registers,

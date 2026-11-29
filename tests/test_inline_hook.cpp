@@ -22,6 +22,10 @@
 #include <safetyhook-ng/policy/memory.hpp>
 #include <safetyhook-ng/policy/threads.hpp>
 
+#ifdef SHNG_OS_LINUX
+#    include <sys/mman.h>
+#endif
+
 #include "support/code_buffer.hpp"
 #include "support/counting_threads.hpp"
 #include "support/sample_code.hpp"
@@ -508,6 +512,84 @@ TEST_CASE("ARM64 rel32 patch is a B and original() starts with BTI jc", "[inline
     CHECK(hook.original()() == 43);
     hook.reset();
     CHECK(bytes_at(code.address(), k_ret43.size()) == to_vector(k_ret43));
+}
+
+namespace {
+    constexpr std::uint32_t k_bti_c = 0xD503'245FU;
+
+    /// bti c; mov w0, #42; mov w1, #1; add w0, w0, w1; ret
+    constexpr auto k_bti43 =
+        a64<5>({0xD503'245F, 0x5280'0540, 0x5280'0021, 0x0B01'0000, 0xD65F'03C0});
+    /// paciasp; mov w0, #42; mov w1, #1; add w0, w0, w1; autiasp; ret
+    constexpr auto k_paciasp43 =
+        a64<6>({0xD503'233F, 0x5280'0540, 0x5280'0021, 0x0B01'0000, 0xD503'23BF, 0xD65F'03C0});
+    /// pacibsp; mov w0, #42; mov w1, #1; add w0, w0, w1; autibsp; ret
+    constexpr auto k_pacibsp43 =
+        a64<6>({0xD503'237F, 0x5280'0540, 0x5280'0021, 0x0B01'0000, 0xD503'23FF, 0xD65F'03C0});
+
+    /// Remaps `code` read-execute with PROT_BTI, so an indirect branch into it that lands on no
+    /// pad faults. False where there is no BTI: Windows, or a kernel or CPU without it.
+    auto guard_bti([[maybe_unused]] const test::code_buffer &code) -> bool {
+#    ifdef SHNG_OS_LINUX
+        constexpr int k_prot_bti = 0x10;
+        return ::mprotect(reinterpret_cast<void *>(code.address()),
+                          code.size(),
+                          PROT_READ | PROT_EXEC | k_prot_bti) == 0;
+#    else
+        return false;
+#    endif
+    }
+
+    /// Hooks a function that starts with a landing pad and calls it through a function pointer
+    /// (BLR) and through original() (BLR into the trampoline).
+    template<class Policies>
+    void check_pad_hook(std::span<const std::uint8_t> bytes, std::size_t pad_words) {
+        using hook_t = inline_hook<int(), Policies>;
+        auto code    = test::make_code(bytes);
+        REQUIRE(code.address() != 0);
+        CAPTURE(guard_bti(code));
+        auto h = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100);
+        REQUIRE(h.has_value());
+        slot<hook_t>::hook = std::move(*h);
+        auto &hook         = slot<hook_t>::hook;
+        // The pad stays, or a BTI c replaces the PACIxSP, which moves into the trampoline.
+        CHECK(word_at(code.address()) == k_bti_c);
+        CHECK((word_at(code.address() + 4) & k_b_mask) == k_b);
+        CHECK(hook.original_bytes().size() == 4 * pad_words);
+        int (*volatile fn)() = code.as<int()>();
+        CHECK(fn() == 143);
+        CHECK(hook.original()() == 43);
+        hook.reset();
+        CHECK(bytes_at(code.address(), bytes.size()) == to_vector(bytes));
+        CHECK(fn() == 43);
+    }
+} // namespace
+
+TEST_CASE("ARM64 hook keeps the landing pad of a BTI-guarded function", "[inline]") {
+    using rel32_policies = patched<patch::rel32_only>;
+    SECTION("BTI c, default memory policy") {
+        check_pad_hook<rel32_policies>(k_bti43, 1);
+    }
+    SECTION("PACIASP, default memory policy") {
+        check_pad_hook<rel32_policies>(k_paciasp43, 2);
+    }
+    SECTION("PACIBSP, default memory policy") {
+        check_pad_hook<rel32_policies>(k_pacibsp43, 2);
+    }
+#    ifdef SHNG_OS_LINUX
+    // Writes through /proc/self/mem leave the page protection, PROT_BTI included, untouched,
+    // also under qemu-user.
+    using mem_policies = with_memory<rel32_policies, memory::linux_proc_self_mem>;
+    SECTION("BTI c, proc_self_mem") {
+        check_pad_hook<mem_policies>(k_bti43, 1);
+    }
+    SECTION("PACIASP, proc_self_mem") {
+        check_pad_hook<mem_policies>(k_paciasp43, 2);
+    }
+    SECTION("PACIBSP, proc_self_mem") {
+        check_pad_hook<mem_policies>(k_pacibsp43, 2);
+    }
+#    endif
 }
 
 TEST_CASE("ARM64 destination beyond B reach goes through a thunk", "[inline]") {

@@ -19,7 +19,10 @@ namespace shng::detail::arm64 {
 
     /// detail::analyze_inline for the instruction bytes `code` read at `target`.
     /// trampoline_range is +/-128 MiB around the stolen bytes, less the trampoline size, for
-    /// rel32 (both the patch and the jump back are `B imm26`), and anywhere for abs_indirect.
+    /// rel32 (both the patch and the jump back are `B imm26`), and anywhere for abs_indirect. A
+    /// `BTI c`/`j`/`jc` at `target` is kept and stealing starts after it; a `PACIASP`/`PACIBSP`
+    /// there is stolen with the instructions after it, the patch then needing one word more for the
+    /// `BTI c` that plan() puts in its place.
     auto analyze(std::uintptr_t                target,
                  jump_form                     form,
                  bool                          allow_scratch_clobber,

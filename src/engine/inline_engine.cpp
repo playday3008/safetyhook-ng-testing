@@ -284,8 +284,9 @@ namespace shng::detail {
         if (target == 0) {
             return make_error(errc::invalid_argument, target);
         }
-        // The widest patch, abs_indirect, covers 4 instructions.
-        std::array<std::uint8_t, 16> window {};
+        // The widest patch, abs_indirect, covers 4 instructions, after a BTI pad or with the
+        // BTI c that replaces a PACIxSP.
+        std::array<std::uint8_t, 20> window {};
         const std::size_t            avail = readable(target, window.size());
         std::memcpy(window.data(), reinterpret_cast<const void *>(target), avail);
         return arm64::analyze(target,

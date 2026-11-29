@@ -34,6 +34,10 @@ namespace {
 
     constexpr std::uint32_t k_ldr_x16_8 = 0x5800'0050U;
     constexpr std::uint32_t k_br_x16    = 0xD61F'0200U;
+    constexpr std::uint32_t k_bti_c     = 0xD503'245FU;
+    constexpr std::uint32_t k_bti_j     = 0xD503'249FU;
+    constexpr std::uint32_t k_paciasp   = 0xD503'233FU;
+    constexpr std::uint32_t k_pacibsp   = 0xD503'237FU;
 
     /// mov w0, #42; mov w1, #1; add w0, w0, w1; nop; ret
     constexpr std::array<std::uint32_t, 5> k_ret43 {
@@ -263,6 +267,147 @@ TEST_CASE("arm64 inline plan errors", "[arm64]") {
     auto small = at(k_near);
     small.size = 8;
     CHECK(arm64::plan(a, k_target + 0x2000, small).error().code == errc::not_enough_space);
+}
+
+TEST_CASE("arm64 inline plan keeps a BTI landing pad at the target", "[arm64]") {
+    for (const std::uint32_t pad : {k_bti_c, k_bti_j, arm64::k_bti_jc}) {
+        CAPTURE(pad);
+        const auto code = le({pad, k_ret43[0], k_ret43[1], k_ret43[2], k_ret43[3], k_ret43[4]});
+
+        SECTION("rel32 patches the instruction after the pad") {
+            const auto a = analyze(jump_form::rel32, false, code);
+            REQUIRE(a.insn_count == 1);
+            CHECK(a.insns[0].address == k_target + 4);
+            CHECK(a.patch_size == 4);
+            constexpr std::uintptr_t reach = (std::uintptr_t {1} << 27) - 28;
+            CHECK(a.trampoline_range.lo == k_target + 8 - reach);
+            CHECK(a.trampoline_range.hi == k_target + 4 + reach);
+
+            const auto p = arm64::plan(a, k_target + 0x2000, at(k_near));
+            REQUIRE(p.has_value());
+            CHECK(p->patch_address == k_target + 4);
+            CHECK(p->patch_size == 4);
+            CHECK(word(p->patch, 0) == *arm64::encode_b(k_target + 4, k_target + 0x2000));
+            CHECK(word(p->original, 0) == k_ret43[0]);
+            REQUIRE(p->trampoline_size == 12);
+            CHECK(word(tramp(*p), 0) == arm64::k_bti_jc);
+            CHECK(word(tramp(*p), 4) == k_ret43[0]);
+            CHECK(word(tramp(*p), 8) == *arm64::encode_b(k_near + 8, k_target + 8));
+            // A thread on the pad itself runs into the patch and needs no move.
+            REQUIRE(p->map_count == 1);
+            CHECK(p->maps[0].from == k_target + 4);
+            CHECK(p->maps[0].to == k_near + 4);
+            check_back(*p,
+                       {{.from = k_near, .to = k_target + 4},
+                        {.from = k_near + 4, .to = k_target + 4},
+                        {.from = k_near + 8, .to = k_target + 8}});
+        }
+        SECTION("abs_indirect patches the 16 bytes after the pad") {
+            const auto a = analyze(jump_form::abs_indirect, true, code);
+            REQUIRE(a.insn_count == 4);
+            CHECK(a.insns[0].address == k_target + 4);
+            const auto p = arm64::plan(a, k_far, at(k_near));
+            REQUIRE(p.has_value());
+            CHECK(p->patch_address == k_target + 4);
+            CHECK(p->patch_size == 16);
+            CHECK(word(p->patch, 0) == k_ldr_x16_8);
+            CHECK(word(p->patch, 4) == k_br_x16);
+            CHECK(quad(p->patch, 8) == k_far);
+            REQUIRE(p->trampoline_size == 24);
+            CHECK(word(tramp(*p), 20) == *arm64::encode_b(k_near + 20, k_target + 20));
+            check_back(*p,
+                       {{.from = k_near, .to = k_target + 4},
+                        {.from = k_near + 4, .to = k_target + 4},
+                        {.from = k_near + 8, .to = k_target + 8},
+                        {.from = k_near + 12, .to = k_target + 12},
+                        {.from = k_near + 16, .to = k_target + 16},
+                        {.from = k_near + 20, .to = k_target + 20},
+                        {.from = k_target + 8, .to = k_target + 4}});
+        }
+    }
+}
+
+TEST_CASE("arm64 inline plan puts a BTI c pad in place of PACIASP or PACIBSP", "[arm64]") {
+    for (const std::uint32_t pac : {k_paciasp, k_pacibsp}) {
+        CAPTURE(pac);
+        const auto code = le({pac, k_ret43[0], k_ret43[1], k_ret43[2], k_ret43[3], k_ret43[4]});
+
+        SECTION("rel32 is BTI c then B, and the trampoline signs") {
+            const auto a = analyze(jump_form::rel32, false, code);
+            REQUIRE(a.insn_count == 2);
+            CHECK(a.insns[0].address == k_target);
+            CHECK(a.patch_size == 8);
+            // Thunk 16, BTI 4, two plain instructions 8, B back 4.
+            CHECK(a.trampoline_size == 32);
+
+            const auto p = arm64::plan(a, k_target + 0x2000, at(k_near));
+            REQUIRE(p.has_value());
+            CHECK(p->patch_address == k_target);
+            CHECK(p->patch_size == 8);
+            CHECK(word(p->patch, 0) == k_bti_c);
+            CHECK(word(p->patch, 4) == *arm64::encode_b(k_target + 4, k_target + 0x2000));
+            CHECK(word(p->original, 0) == pac);
+            CHECK(word(p->original, 4) == k_ret43[0]);
+            REQUIRE(p->trampoline_size == 16);
+            CHECK(word(tramp(*p), 0) == arm64::k_bti_jc);
+            CHECK(word(tramp(*p), 4) == pac);
+            CHECK(word(tramp(*p), 8) == k_ret43[0]);
+            CHECK(word(tramp(*p), 12) == *arm64::encode_b(k_near + 12, k_target + 8));
+            REQUIRE(p->map_count == 2);
+            CHECK(p->maps[0].from == k_target);
+            CHECK(p->maps[0].to == k_near + 4);
+            CHECK(p->maps[1].from == k_target + 4);
+            CHECK(p->maps[1].to == k_near + 8);
+            check_back(*p,
+                       {{.from = k_near, .to = k_target},
+                        {.from = k_near + 4, .to = k_target},
+                        {.from = k_near + 8, .to = k_target + 4},
+                        {.from = k_near + 12, .to = k_target + 8},
+                        // Past the BTI c, the PACIxSP it replaced has not run.
+                        {.from = k_target + 4, .to = k_target}});
+        }
+        SECTION("rel32 to a far destination branches from the second word to the thunk") {
+            const auto a = analyze(jump_form::rel32, false, code);
+            const auto p = arm64::plan(a, k_far, at(k_near));
+            REQUIRE(p.has_value());
+            CHECK(word(p->patch, 0) == k_bti_c);
+            CHECK(word(p->patch, 4) == *arm64::encode_b(k_target + 4, k_near));
+            CHECK(quad(tramp(*p), 8) == k_far);
+            CHECK(p->original_entry == k_near + 16);
+        }
+        SECTION("abs_indirect is BTI c then the 16-byte form") {
+            const auto a = analyze(jump_form::abs_indirect, true, code);
+            REQUIRE(a.insn_count == 5);
+            CHECK(a.patch_size == 20);
+            const auto p = arm64::plan(a, k_far, at(k_near));
+            REQUIRE(p.has_value());
+            CHECK(p->patch_address == k_target);
+            CHECK(p->patch_size == 20);
+            CHECK(word(p->patch, 0) == k_bti_c);
+            CHECK(word(p->patch, 4) == k_ldr_x16_8);
+            CHECK(word(p->patch, 8) == k_br_x16);
+            CHECK(quad(p->patch, 12) == k_far);
+            REQUIRE(p->trampoline_size == 28);
+            CHECK(word(tramp(*p), 4) == pac);
+            CHECK(word(tramp(*p), 24) == *arm64::encode_b(k_near + 24, k_target + 20));
+            check_back(*p,
+                       {{.from = k_near, .to = k_target},
+                        {.from = k_near + 4, .to = k_target},
+                        {.from = k_near + 8, .to = k_target + 4},
+                        {.from = k_near + 12, .to = k_target + 8},
+                        {.from = k_near + 16, .to = k_target + 12},
+                        {.from = k_near + 20, .to = k_target + 16},
+                        {.from = k_near + 24, .to = k_target + 20},
+                        {.from = k_target + 4, .to = k_target},
+                        {.from = k_target + 8, .to = k_target}});
+        }
+        SECTION("the window must cover the pad and the patch") {
+            const auto truncated =
+                arm64::analyze(k_target, jump_form::abs_indirect, true, std::span {code}.first(16));
+            REQUIRE_FALSE(truncated.has_value());
+            CHECK(truncated.error().code == errc::failed_to_query);
+        }
+    }
 }
 
 TEST_CASE("arm64 thunk literal sits at +8", "[arm64]") {

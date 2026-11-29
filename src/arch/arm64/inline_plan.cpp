@@ -25,18 +25,47 @@ namespace shng::detail::arm64 {
 
         constexpr std::size_t k_max_insns = std::tuple_size_v<decltype(inline_analysis::insns)>;
 
+        constexpr std::uint32_t k_bti_c   = 0xD503'245FU;
+        constexpr std::uint32_t k_bti_j   = 0xD503'249FU;
+        constexpr std::uint32_t k_paciasp = 0xD503'233FU;
+        constexpr std::uint32_t k_pacibsp = 0xD503'237FU;
+
+        /// `BTI c`, `BTI j` or `BTI jc`: an indirect branch may land here, so the patch goes
+        /// after it and it stays in place.
+        auto is_bti_pad(std::uint32_t w) -> bool {
+            return w == k_bti_c || w == k_bti_j || w == k_bti_jc;
+        }
+
+        /// `PACIASP` or `PACIBSP`, an implicit `BTI c`. It has to run in the trampoline, so the
+        /// destination is entered with an unsigned LR, and the patch puts a `BTI c` in its place.
+        auto is_pac_pad(std::uint32_t w) -> bool {
+            return w == k_paciasp || w == k_pacibsp;
+        }
+
+        auto le_word(std::span<const std::uint8_t> code) -> std::uint32_t {
+            std::uint32_t w = 0;
+            for (std::size_t i = 0; i < k_insn_size; ++i) {
+                // Bounded by the caller's size check.
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                w |= static_cast<std::uint32_t>(code[i]) << (8 * i);
+            }
+            return w;
+        }
+
         // Any analysis plan() accepts fits the plan: thunk, BTI, every instruction at its widest,
         // and an x16 jump back. The 16-byte abs_indirect patch steals only 4 of these.
         static_assert(k_abs_branch_size + k_insn_size + (k_max_insns * k_max_insn_reloc) +
                           k_abs_branch_size <=
                       std::tuple_size_v<decltype(inline_plan::trampoline)>);
-        // Two thunk words, the BTI, the BR x16 inside the abs_indirect patch, three per relocated
-        // instruction (relocate.hpp) and two for an x16 jump back.
-        static_assert(2 + 1 + 1 + (k_max_insns * 3) + 2 <=
+        // Two thunk words, the BTI, the words after the first of the patch that run before its
+        // branch (at most the LDR x16 and BR x16 after a BTI c), three per relocated instruction
+        // (relocate.hpp) and two for an x16 jump back.
+        static_assert(2 + 1 + 2 + (k_max_insns * 3) + 2 <=
                       std::tuple_size_v<decltype(inline_plan::back_maps)>);
         static_assert(k_max_insns <= std::tuple_size_v<decltype(inline_plan::maps)>);
         static_assert(k_max_insns <= k_max_reloc_insns);
-        static_assert(k_abs_branch_size <= std::tuple_size_v<decltype(inline_plan::patch)>);
+        static_assert(k_insn_size + k_abs_branch_size <=
+                      std::tuple_size_v<decltype(inline_plan::patch)>);
         static_assert(k_max_insns * k_insn_size <=
                       std::tuple_size_v<decltype(inline_plan::original)>);
 
@@ -117,26 +146,40 @@ namespace shng::detail::arm64 {
             return std::unexpected {dec.error()};
         }
 
+        // The first stolen instruction: after a BTI pad, which stays. A PACIxSP pad is stolen
+        // and the patch grows by the BTI c that replaces it.
+        std::size_t start = 0;
+        std::size_t want  = need;
+        if (code.size() >= k_insn_size) {
+            const std::uint32_t first = le_word(code);
+            if (is_bti_pad(first)) {
+                start = k_insn_size;
+            } else if (is_pac_pad(first)) {
+                want += k_insn_size;
+            }
+        }
+        const std::uintptr_t from = target + start;
+
         inline_analysis out {.target                = target,
                              .form                  = form,
-                             .patch_size            = need,
+                             .patch_size            = want,
                              .allow_scratch_clobber = allow_scratch_clobber};
         std::size_t     covered = 0;
-        while (covered < need) {
-            if (covered >= code.size()) {
-                return make_error(errc::failed_to_query, target + covered);
+        while (covered < want) {
+            if (start + covered >= code.size()) {
+                return make_error(errc::failed_to_query, from + covered);
             }
-            const auto i = dec->decode(target + covered, code.subspan(covered));
+            const auto i = dec->decode(from + covered, code.subspan(start + covered));
             if (!i) {
                 return std::unexpected {i.error()};
             }
-            // Index bounded by need / k_insn_size, at most 4.
+            // Index bounded by want / k_insn_size, at most 5.
             // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             out.insns[out.insn_count++] = *i;
             covered += i->length;
             // The words after a flow end may belong to something else, such as a literal pool
             // or the next function.
-            if (covered < need && i->ends_flow) {
+            if (covered < want && i->ends_flow) {
                 return make_error(errc::not_enough_space, i->address);
             }
         }
@@ -148,8 +191,7 @@ namespace shng::detail::arm64 {
         if (form == jump_form::rel32) {
             // Thunk to a destination out of B reach of the target, and the B back.
             size += k_abs_branch_size + k_insn_size;
-            out.trampoline_range =
-                alloc::range_around(target, target + covered, k_b26_reach - size);
+            out.trampoline_range = alloc::range_around(from, from + covered, k_b26_reach - size);
         } else {
             // Jump back through x16 if the trampoline ends up out of B reach.
             size += k_abs_branch_size;
@@ -167,8 +209,11 @@ namespace shng::detail::arm64 {
         }
         const auto  insns  = std::span {a.insns}.first(a.insn_count);
         std::size_t stolen = 0;
-        inline_plan p {.patch_address = a.target};
-        emitter     original {p.original};
+        // After a kept BTI pad the stolen bytes start one word past the target.
+        const std::uintptr_t from = insns.front().address;
+        const bool           pac  = from == a.target && is_pac_pad(insns.front().raw);
+        inline_plan          p {.patch_address = from};
+        emitter              original {p.original};
         for (const auto &i : insns) {
             original.bytes(std::span {i.bytes}.first(i.length));
             stolen += i.length;
@@ -177,15 +222,19 @@ namespace shng::detail::arm64 {
 
         emitter patch {p.patch};
         emitter tramp {p.trampoline};
+        if (pac) {
+            patch.word(k_bti_c);
+        }
         if (a.form == jump_form::abs_indirect) {
             patch.words(encode_abs_branch(destination));
         } else {
-            std::uintptr_t to = destination;
-            if (!fits_b26(a.target, destination)) {
+            const std::uintptr_t at = from + patch.offset();
+            std::uintptr_t       to = destination;
+            if (!fits_b26(at, destination)) {
                 tramp.words(encode_abs_branch(destination));
                 to = t.exec;
             }
-            const auto b = encode_b(a.target, to);
+            const auto b = encode_b(at, to);
             if (!b) {
                 return make_error(errc::ip_relative_out_of_range, a.target);
             }
@@ -200,7 +249,7 @@ namespace shng::detail::arm64 {
         }
         tramp.bytes(std::span {rel->code}.first(rel->size));
 
-        const std::uintptr_t resume    = a.target + stolen;
+        const std::uintptr_t resume    = from + stolen;
         const std::uintptr_t jump_back = t.exec + tramp.offset();
         bool                 back_abs  = false;
         if (const auto b = encode_b(jump_back, resume)) {
@@ -219,17 +268,17 @@ namespace shng::detail::arm64 {
         std::ranges::copy(std::span {rel->maps}.first(rel->map_count), p.maps.begin());
         p.map_count = rel->map_count;
 
-        const auto back = [&](std::uintptr_t from, std::uintptr_t to) -> void {
+        const auto back = [&](std::uintptr_t from_ip, std::uintptr_t to_ip) -> void {
             // Bounded by the static_asserts above.
             // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
-            p.back_maps[p.back_count++] = threads::ip_map {.from = from, .to = to};
+            p.back_maps[p.back_count++] = threads::ip_map {.from = from_ip, .to = to_ip};
         };
         // A thread on the destination thunk or the BTI has not run any stolen instruction.
         if (p.original_entry != t.exec) {
-            back(t.exec, a.target);
-            back(t.exec + k_insn_size, a.target);
+            back(t.exec, from);
+            back(t.exec + k_insn_size, from);
         }
-        back(p.original_entry, a.target);
+        back(p.original_entry, from);
         for (const auto &m : std::span {rel->back_maps}.first(rel->back_count)) {
             back(m.from, m.to);
         }
@@ -237,11 +286,13 @@ namespace shng::detail::arm64 {
         if (back_abs) {
             back(jump_back + k_insn_size, resume);
         }
-        // A thread between the LDR x16 and the BR x16 of the patch has run none of the original
-        // instructions; once they are restored it must restart at the target, not run the
-        // second one alone. x16 is dead there.
-        if (a.form == jump_form::abs_indirect) {
-            back(a.target + k_insn_size, a.target);
+        // A thread past the first word of the patch but before its branch (on the B after a
+        // BTI c, or between the LDR x16 and the BR x16) has run none of the original
+        // instructions; once they are restored it must restart at the first, not run a later
+        // one alone. x16 is dead there.
+        const std::size_t ahead = (pac ? 1 : 0) + (a.form == jump_form::abs_indirect ? 1 : 0);
+        for (std::size_t n = 1; n <= ahead; ++n) {
+            back(from + (n * k_insn_size), from);
         }
         return p;
     }

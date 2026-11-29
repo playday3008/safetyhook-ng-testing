@@ -25,7 +25,9 @@ namespace shng::detail {
         std::uint8_t                insn_count {};
         /// Bytes that must be covered by whole instructions at `target`. x86/x64: 5 for rel32,
         /// 14 for abs_indirect, 2 for hot_patch (whose jump also uses the 5 bytes before
-        /// `target`). ARM64: 4 for rel32, 16 for abs_indirect.
+        /// `target`). ARM64: 4 for rel32, 16 for abs_indirect, 4 more when the target is
+        /// `PACIASP`/`PACIBSP`; after a `BTI c`/`j`/`jc` at the target they are counted from
+        /// target + 4.
         std::size_t patch_size {};
         /// Where the trampoline must live so every rel32 (ARM64: imm26) field in it and in the
         /// patch reaches.
@@ -38,7 +40,7 @@ namespace shng::detail {
 
     /// Everything needed to write, enable and disable one inline hook.
     struct inline_plan {
-        /// `target`, or `target - 5` for hot_patch.
+        /// `target`, `target - 5` for hot_patch, or `target + 4` after an ARM64 BTI pad.
         std::uintptr_t                patch_address {};
         std::size_t                   patch_size {};
         std::array<std::uint8_t, 32>  patch {};
@@ -52,9 +54,11 @@ namespace shng::detail {
         std::uint8_t                    map_count {};
         /// Every instruction boundary in the trampoline -> the original address a thread stopped
         /// there resumes at, used on disable: each emitted instruction of a relocated copy, the
-        /// jump back (-> end of the stolen bytes), the x64/ARM64 destination thunk (-> target)
-        /// and the ARM64 `BTI jc` at original_entry (-> target). On ARM64 abs_indirect it also
-        /// maps the `BR x16` at target + 4, inside the patch itself, back to the target.
+        /// jump back (-> end of the stolen bytes), the x64/ARM64 destination thunk and the ARM64
+        /// `BTI jc` at original_entry (-> the first stolen instruction: the target, or target + 4
+        /// after a kept ARM64 BTI pad). On ARM64 it also maps each word of the patch itself that
+        /// runs before its branch, other than the first, back to patch_address: the `BR x16` of
+        /// abs_indirect and the word after a `BTI c` pad.
         std::array<threads::ip_map, 34> back_maps {};
         std::uint8_t                    back_count {};
     };
@@ -78,7 +82,11 @@ namespace shng::detail {
     /// original() is called through BLR), the relocated instructions, then `B target + stolen`
     /// (with allow_scratch_clobber and the trampoline beyond B reach, `LDR x16, #8; BR x16;
     /// .quad target + stolen`). The rel32 patch is `B destination` when that reaches, else
-    /// `B` to the thunk; abs_indirect is `LDR x16, #8; BR x16; .quad destination`.
+    /// `B` to the thunk; abs_indirect is `LDR x16, #8; BR x16; .quad destination`. A target that
+    /// starts with a BTI landing pad keeps it: on `BTI c`/`j`/`jc` the patch and the stolen
+    /// instructions start at target + 4, and on `PACIASP`/`PACIBSP` (an implicit `BTI c`) the
+    /// patch is `BTI c` followed by the jump, and the PACIxSP is stolen and runs in the
+    /// trampoline, so the destination is entered with LR unsigned.
     SHNG_API auto plan_inline(const inline_analysis   &a,
                               std::uintptr_t           destination,
                               const alloc::allocation &trampoline)
