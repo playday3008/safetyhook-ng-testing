@@ -15,8 +15,8 @@ namespace shng {
 #else
         using memory = shng::memory::posix_mprotect;
 #endif
-        /// threads::none until the freezing policies exist; it gives no thread safety.
-        using threads  = shng::threads::none;
+        /// threads::win_trap on Windows, threads::linux_signal_stop<> on Linux.
+        using threads  = shng::threads::platform_default;
         using alloc    = shng::alloc::nearby;
         using patch    = shng::patch::prefer_rel32;
         using observer = shng::observer::none;

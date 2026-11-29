@@ -1,0 +1,394 @@
+#include <cerrno>
+#include <climits>
+#include <csignal>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <ctime>
+
+#include <array>
+#include <atomic>
+#include <expected>
+#include <fcntl.h>
+#include <linux/futex.h>
+#include <sched.h>
+#include <span>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/ucontext.h>
+#include <unistd.h>
+
+#include <safetyhook-ng/detail/freeze_lock.hpp>
+#include <safetyhook-ng/detail/function_ref.hpp>
+#include <safetyhook-ng/error.hpp>
+#include <safetyhook-ng/options.hpp>
+#include <safetyhook-ng/policy/threads.hpp>
+
+namespace shng::detail {
+    namespace {
+        /// Most threads one freeze tracks. A slot index must fit the low 16 bits of the signal
+        /// value.
+        constexpr std::size_t k_max_threads = 4096;
+        static_assert(k_max_threads <= 0xFFFF);
+
+        enum class slot_state : std::uint8_t { pending, arrived, gone };
+
+        // Everything below is written only by the freeze lock owner, except where a handler is
+        // named as a writer.
+
+        /// Thread id of each slot.
+        constinit std::array<pid_t, k_max_threads> g_tids {};
+        /// slot_state of each slot; the handler of that slot's thread stores `arrived`.
+        constinit std::array<std::atomic<slot_state>, k_max_threads> g_states {};
+        /// Generation in the high 16 bits, number of handlers inside the freeze in the low 16.
+        /// A handler joins only while the generation matches the one in its signal value, so a
+        /// late signal from an earlier freeze, or one arriving after this freeze has closed,
+        /// touches nothing.
+        constinit std::atomic<std::uint32_t> g_state {0};
+        /// Futex word: 0 while handlers must wait, 1 once they may leave.
+        alignas(std::atomic_ref<std::uint32_t>::required_alignment) constinit std::uint32_t
+            g_release {0};
+        /// Whether handlers apply g_maps on leaving, set only after fn succeeded.
+        constinit std::atomic<bool>      g_apply {false};
+        constinit const threads::ip_map *g_maps      = nullptr;
+        constinit std::size_t            g_map_count = 0;
+
+        static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
+        static_assert(std::atomic<slot_state>::is_always_lock_free);
+        static_assert(std::atomic<bool>::is_always_lock_free);
+
+        void futex_wait(std::uint32_t *word, std::uint32_t value) {
+            syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, value, nullptr, nullptr, 0);
+        }
+
+        void futex_wake_all(std::uint32_t *word) {
+            syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+        }
+
+        void remap(void *context) {
+            auto *uc = static_cast<ucontext_t *>(context);
+#if defined(SHNG_ARCH_X64)
+            greg_t &ip = uc->uc_mcontext.gregs[REG_RIP];
+#else
+            greg_t &ip = uc->uc_mcontext.gregs[REG_EIP];
+#endif
+            const auto at = static_cast<std::uintptr_t>(ip);
+            for (const threads::ip_map &m : std::span {g_maps, g_map_count}) {
+                if (m.from == at) {
+                    ip = static_cast<greg_t>(m.to);
+                    return;
+                }
+            }
+        }
+
+        /// Async-signal-safe: atomics and raw syscalls only.
+        void on_signal(int /*sig*/, siginfo_t *info, void *context) {
+            const int saved_errno = errno;
+            if (info->si_code != SI_QUEUE || info->si_pid != getpid()) {
+                return;
+            }
+            const auto value = static_cast<std::uint32_t>(info->si_value.sival_int);
+            const auto gen   = value >> 16;
+            const auto slot  = value & 0xFFFFU;
+
+            std::uint32_t s = g_state.load(std::memory_order_relaxed);
+            do {
+                if ((s >> 16) != gen || slot >= k_max_threads) {
+                    return;
+                }
+            } while (!g_state.compare_exchange_weak(s,
+                                                    s + 1,
+                                                    std::memory_order_acquire,
+                                                    std::memory_order_relaxed));
+
+            g_states[slot].store(slot_state::arrived, std::memory_order_release);
+            const std::atomic_ref<std::uint32_t> release {g_release};
+            while (release.load(std::memory_order_acquire) == 0) {
+                futex_wait(&g_release, 0);
+            }
+            if (g_apply.load(std::memory_order_relaxed)) {
+                remap(context);
+            }
+            errno = saved_errno;
+            g_state.fetch_sub(1, std::memory_order_release);
+        }
+
+        struct freeze_guard {
+            freeze_guard() { freeze_lock_acquire(); }
+            ~freeze_guard() { freeze_lock_release(); }
+            freeze_guard(const freeze_guard &)                     = delete;
+            auto operator=(const freeze_guard &) -> freeze_guard & = delete;
+            freeze_guard(freeze_guard &&)                          = delete;
+            auto operator=(freeze_guard &&) -> freeze_guard &      = delete;
+        };
+
+        auto is_default(const struct sigaction &sa) -> bool {
+            return (sa.sa_flags & SA_SIGINFO) == 0 && sa.sa_handler == SIG_DFL;
+        }
+
+        auto now_ms() -> std::uint64_t {
+            timespec ts {};
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            return (static_cast<std::uint64_t>(ts.tv_sec) * 1000U) +
+                   (static_cast<std::uint64_t>(ts.tv_nsec) / 1000000U);
+        }
+
+        struct freeze {
+            int           sig {};
+            std::uint32_t gen {};
+            pid_t         pid {};
+            pid_t         self {};
+            uid_t         uid {};
+            std::size_t   count {};
+        };
+
+        /// Queues the signal to `tid` with `value`; returns 0 or an errno value.
+        auto send(const freeze &f, pid_t tid, std::uint32_t value) -> int {
+            siginfo_t info;
+            std::memset(&info, 0, sizeof(info));
+            info.si_signo           = f.sig;
+            info.si_code            = SI_QUEUE;
+            info.si_pid             = f.pid;
+            info.si_uid             = f.uid;
+            info.si_value.sival_int = static_cast<int>(value);
+            if (syscall(SYS_rt_tgsigqueueinfo, f.pid, tid, f.sig, &info) == 0) {
+                return 0;
+            }
+            return errno;
+        }
+
+        /// False once `tid` has been reaped. A thread that is exiting still exists but never
+        /// takes the signal, so a pending slot is rechecked with this until it goes.
+        auto alive(const freeze &f, pid_t tid) -> bool {
+            return syscall(SYS_tgkill, f.pid, tid, 0) == 0 || errno != ESRCH;
+        }
+
+        auto parse_tid(const char *name) -> pid_t {
+            pid_t tid = 0;
+            if (*name == '\0') {
+                return 0;
+            }
+            for (; *name != '\0'; ++name) {
+                if (*name < '0' || *name > '9') {
+                    return 0;
+                }
+                tid = (tid * 10) + (*name - '0');
+            }
+            return tid;
+        }
+
+        /// A tid whose slot is gone may have been reused by a new thread, so it counts as unknown.
+        auto known(const freeze &f, pid_t tid) -> bool {
+            for (std::size_t i = 0; i < f.count; ++i) {
+                if (g_tids[i] == tid &&
+                    g_states[i].load(std::memory_order_relaxed) != slot_state::gone) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// Gives every thread in /proc/self/task that has no live slot a slot and the signal.
+        /// Returns how many it signalled.
+        auto signal_new_threads(freeze &f) -> std::expected<std::size_t, error> {
+            const int fd = ::open("/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (fd < 0) {
+                return make_error(errc::thread_freeze_failed, 0, static_cast<std::uint32_t>(errno));
+            }
+
+            // linux_dirent64: u64 d_ino, s64 d_off, u16 d_reclen, u8 d_type, char d_name[].
+            constexpr std::size_t k_reclen_offset = 16;
+            constexpr std::size_t k_name_offset   = 19;
+
+            alignas(8) std::array<char, 4096> buf {};
+            std::size_t                       added = 0;
+            for (;;) {
+                const auto n = syscall(SYS_getdents64, fd, buf.data(), buf.size());
+                if (n < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    const auto code = static_cast<std::uint32_t>(errno);
+                    ::close(fd);
+                    return make_error(errc::thread_freeze_failed, 0, code);
+                }
+                if (n == 0) {
+                    break;
+                }
+                for (std::size_t at = 0; at < static_cast<std::size_t>(n);) {
+                    std::uint16_t reclen = 0;
+                    std::memcpy(&reclen, buf.data() + at + k_reclen_offset, sizeof(reclen));
+                    const pid_t tid = parse_tid(buf.data() + at + k_name_offset);
+                    at += reclen;
+                    if (tid <= 0 || tid == f.self || known(f, tid)) {
+                        continue;
+                    }
+                    if (f.count == k_max_threads) {
+                        ::close(fd);
+                        return make_error(errc::thread_freeze_failed);
+                    }
+                    const std::size_t slot = f.count++;
+                    g_tids[slot]           = tid;
+                    g_states[slot].store(slot_state::pending, std::memory_order_release);
+                    const int e = send(f, tid, (f.gen << 16) | static_cast<std::uint32_t>(slot));
+                    if (e == ESRCH) {
+                        g_states[slot].store(slot_state::gone, std::memory_order_relaxed);
+                    } else if (e != 0) {
+                        ::close(fd);
+                        return make_error(errc::thread_freeze_failed,
+                                          0,
+                                          static_cast<std::uint32_t>(e));
+                    }
+                    ++added;
+                }
+            }
+            ::close(fd);
+            return added;
+        }
+
+        /// Waits until every slot has arrived or gone; false if `deadline` passes first.
+        auto wait_arrivals(const freeze &f, std::uint64_t deadline) -> bool {
+            for (;;) {
+                bool done = true;
+                for (std::size_t i = 0; i < f.count; ++i) {
+                    slot_state st = g_states[i].load(std::memory_order_acquire);
+                    if (st == slot_state::pending && !alive(f, g_tids[i])) {
+                        g_states[i].compare_exchange_strong(st,
+                                                            slot_state::gone,
+                                                            std::memory_order_relaxed);
+                        st = g_states[i].load(std::memory_order_acquire);
+                    }
+                    if (st == slot_state::pending) {
+                        done = false;
+                    }
+                }
+                if (done) {
+                    return true;
+                }
+                if (now_ms() >= deadline) {
+                    return false;
+                }
+                sched_yield();
+            }
+        }
+
+        /// Signals other than the ones a fault or a debugger raises synchronously, which must
+        /// stay deliverable.
+        auto async_signals() -> sigset_t {
+            sigset_t set;
+            sigfillset(&set);
+            for (const int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP}) {
+                sigdelset(&set, sig);
+            }
+            return set;
+        }
+    } // namespace
+
+    auto signal_stop_run(int                                                offset,
+                         std::span<const threads::ip_map>                   maps,
+                         detail::function_ref<std::expected<void, error>()> fn,
+                         const options &o) -> std::expected<void, error> {
+        const freeze_guard guard;
+
+        // While frozen, the installer takes no signal: a host handler could run the target, and
+        // another freezer's signal would park the installer itself.
+        const sigset_t block = async_signals();
+        sigset_t       old_mask;
+        pthread_sigmask(SIG_BLOCK, &block, &old_mask);
+
+        struct sigaction ours {};
+        ours.sa_sigaction = &on_signal;
+        ours.sa_flags     = SA_SIGINFO | SA_RESTART;
+        // A parked thread runs no host handler, which could execute the code being patched.
+        sigfillset(&ours.sa_mask);
+
+        struct sigaction old {};
+        int              sig = 0;
+        if (offset >= 0 && offset <= SIGRTMAX - SIGRTMIN) {
+            for (int s = SIGRTMIN + offset; s <= SIGRTMAX; ++s) {
+                struct sigaction cur {};
+                if (sigaction(s, nullptr, &cur) != 0 || !is_default(cur)) {
+                    continue;
+                }
+                if (sigaction(s, &ours, &old) != 0) {
+                    continue;
+                }
+                if (is_default(old)) {
+                    sig = s;
+                    break;
+                }
+                // Taken between the two calls.
+                sigaction(s, &old, nullptr);
+            }
+        }
+        if (sig == 0) {
+            pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
+            return make_error(errc::thread_freeze_failed);
+        }
+
+        freeze f {.sig   = sig,
+                  .gen   = ((g_state.load(std::memory_order_relaxed) >> 16) + 1) & 0xFFFFU,
+                  .pid   = getpid(),
+                  .self  = static_cast<pid_t>(syscall(SYS_gettid)),
+                  .uid   = getuid(),
+                  .count = 0};
+        g_maps      = maps.data();
+        g_map_count = maps.size();
+        g_apply.store(false, std::memory_order_relaxed);
+        std::atomic_ref<std::uint32_t> {g_release}.store(0, std::memory_order_relaxed);
+        // No handler is inside: the previous freeze waited for all of them.
+        g_state.store(f.gen << 16, std::memory_order_seq_cst);
+
+        // Parked threads cannot start new ones, so a pass that finds none ends the freeze.
+        const std::uint64_t        deadline = now_ms() + o.freeze_timeout_ms;
+        std::expected<void, error> result {};
+        bool                       frozen = false;
+        for (;;) {
+            const auto added = signal_new_threads(f);
+            if (!added) {
+                result = std::unexpected {added.error()};
+                break;
+            }
+            if (!wait_arrivals(f, deadline)) {
+                result = make_error(errc::thread_freeze_failed);
+                break;
+            }
+            if (*added == 0) {
+                frozen = true;
+                break;
+            }
+        }
+
+        if (frozen) {
+            result = fn();
+            g_apply.store(result.has_value(), std::memory_order_relaxed);
+        }
+
+        std::atomic_ref<std::uint32_t> {g_release}.store(1, std::memory_order_release);
+        futex_wake_all(&g_release);
+
+        // Close the generation, then wait for every handler that joined it to leave.
+        std::uint32_t s = g_state.load(std::memory_order_relaxed);
+        while (!g_state.compare_exchange_weak(s,
+                                              ((((s >> 16) + 1) & 0xFFFFU) << 16) | (s & 0xFFFFU),
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_relaxed)) {
+        }
+        while ((g_state.load(std::memory_order_acquire) & 0xFFFFU) != 0) {
+            sched_yield();
+        }
+
+        // SIG_IGN discards every instance still pending, such as one sent to a thread that
+        // blocks the signal, which would otherwise hit the restored default action later.
+        struct sigaction ignore {};
+        ignore.sa_handler = SIG_IGN;
+        sigemptyset(&ignore.sa_mask);
+        sigaction(sig, &ignore, nullptr);
+        sigaction(sig, &old, nullptr);
+
+        g_maps      = nullptr;
+        g_map_count = 0;
+        pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
+        return result;
+    }
+} // namespace shng::detail
