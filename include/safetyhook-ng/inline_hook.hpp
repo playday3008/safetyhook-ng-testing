@@ -43,7 +43,7 @@ namespace shng {
             }
             ~basic_inline_hook() { reset(); }
 
-            /// Tries each form of P::patch in order; see inline_hook::create.
+            /// Tries each form of P::patch in order, then enables once; see inline_hook::create.
             [[nodiscard]] static auto
                 create(std::uintptr_t target, std::uintptr_t destination, const options &o)
                     -> std::expected<basic_inline_hook, error> {
@@ -53,10 +53,18 @@ namespace shng {
                 error total {};
                 for (const jump_form form : std::span<const jump_form> {P::patch::forms}) {
                     auto hook = create_form(form, target, destination, o);
-                    if (hook) {
-                        return hook;
+                    if (!hook) {
+                        record_attempt(total, form, hook.error());
+                        continue;
                     }
-                    record_attempt(total, form, hook.error());
+                    // Every form writes the same target, so an enable failure is not retried.
+                    // On failure the hook is destroyed unpatched, which frees the trampoline.
+                    if (!o.start_disabled) {
+                        if (auto r = hook->enable(); !r) {
+                            return std::unexpected {r.error()};
+                        }
+                    }
+                    return hook;
                 }
                 if (total.attempt_count == 0) {
                     return make_error(errc::invalid_argument, target);
@@ -181,12 +189,6 @@ namespace shng {
                                  .form           = form,
                                  .enabled        = false,
                                  .opts           = o};
-                if (!o.start_disabled) {
-                    // On failure the hook is destroyed unpatched, which frees the trampoline.
-                    if (auto r = hook.enable(); !r) {
-                        return std::unexpected {r.error()};
-                    }
-                }
                 return hook;
             }
 
@@ -214,7 +216,9 @@ namespace shng {
             /// Hooks `target` so it jumps to `destination`. Each form in P::patch::forms is tried
             /// in order; a form that fails leaves no allocation behind and the next is tried. If
             /// every form fails, the error of the last one is returned with every attempt
-            /// recorded. Unless `o.start_disabled`, the hook is enabled before it is returned.
+            /// recorded. Unless `o.start_disabled`, the hook of the first form that succeeds is
+            /// then enabled once; if that fails, its error is returned as is, with no attempts
+            /// recorded, and no other form is tried.
             [[nodiscard]] static auto
                 create(fn_type target, fn_type destination, const options &o = {})
                     -> std::expected<Derived, error> {

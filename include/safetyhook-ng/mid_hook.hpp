@@ -94,8 +94,8 @@ namespace shng {
         /// Hooks the instruction at `target` so `fn` runs before it. Each form in
         /// Policies::patch::forms is tried in order, with the stub allocated where that form's
         /// jump reaches it; every failed attempt is recorded as for inline_hook. Unless
-        /// `o.start_disabled`, the hook is enabled before it is returned. A null `target` or
-        /// `fn` fails with errc::invalid_argument.
+        /// `o.start_disabled`, the hook is then enabled once, and an enable failure is returned
+        /// as is, as for inline_hook. A null `target` or `fn` fails with errc::invalid_argument.
         [[nodiscard]] static auto create(void *target, mid_fn fn, const options &o = {})
             -> std::expected<mid_hook, error> {
             if (fn == nullptr) {
@@ -244,9 +244,7 @@ namespace shng {
             if (!mem) {
                 return std::unexpected {mem.error()};
             }
-            options disabled        = o;
-            disabled.start_disabled = true;
-            auto inner              = inner_hook::create_form(form, target, mem->exec, disabled);
+            auto inner = inner_hook::create_form(form, target, mem->exec, o);
             if (!inner) {
                 Policies::alloc::free(*mem);
                 return std::unexpected {inner.error()};

@@ -304,6 +304,67 @@ TEST_CASE("signal_stop fails cleanly when a thread blocks the signal", "[threads
     CHECK(code.as<int()>()() == 43);
 }
 
+TEST_CASE("signal_stop freeze failure is not retried with the next form", "[threads]") {
+    // mov eax, 43; ret, then padding: rel32 fits, the 14-byte absolute form does not.
+    constexpr std::array<std::uint8_t, 16> k_short43 {0xB8,
+                                                      0x2B,
+                                                      0x00,
+                                                      0x00,
+                                                      0x00,
+                                                      0xC3,
+                                                      0xCC,
+                                                      0xCC,
+                                                      0xCC,
+                                                      0xCC,
+                                                      0xCC,
+                                                      0xCC,
+                                                      0xCC,
+                                                      0xCC,
+                                                      0xCC,
+                                                      0xCC};
+    auto                                   short_code = test::make_code(k_short43);
+    auto                                   long_code  = test::make_code(k_ret43);
+    REQUIRE(short_code.address() != 0);
+    REQUIRE(long_code.address() != 0);
+
+    std::atomic<bool> blocked {false};
+    spin_workers      workers;
+    workers.spawn(1, [&](const std::atomic<bool> &stop) {
+        sigset_t set;
+        sigemptyset(&set);
+        for (int sig = SIGRTMIN; sig <= SIGRTMAX; ++sig) {
+            sigaddset(&set, sig);
+        }
+        pthread_sigmask(SIG_BLOCK, &set, nullptr);
+        blocked.store(true);
+        while (!stop.load(std::memory_order_relaxed)) {
+            std::this_thread::yield();
+        }
+    });
+    wait_for([&] { return blocked.load(); });
+
+    constexpr int timeout_ms = 300;
+    options       o;
+    o.freeze_timeout_ms   = timeout_ms;
+    const auto short_hook = ret43_hook::create(short_code.as<int()>(), &seven, o);
+    // Every form analyses on the long target, so a retry would freeze once per form.
+    const auto start     = std::chrono::steady_clock::now();
+    const auto long_hook = ret43_hook::create(long_code.as<int()>(), &seven, o);
+    const auto elapsed   = std::chrono::steady_clock::now() - start;
+    workers.stop();
+
+    REQUIRE_FALSE(short_hook.has_value());
+    CHECK(short_hook.error().code == errc::thread_freeze_failed);
+    CHECK(short_hook.error().attempt_count == 0);
+    REQUIRE_FALSE(long_hook.has_value());
+    CHECK(long_hook.error().code == errc::thread_freeze_failed);
+    CHECK(long_hook.error().attempt_count == 0);
+    // One freeze takes just under the timeout; two take just under twice it.
+    CHECK(elapsed < std::chrono::milliseconds {timeout_ms * 3 / 2});
+    CHECK(short_code.as<int()>()() == 43);
+    CHECK(long_code.as<int()>()() == 43);
+}
+
 TEST_CASE("signal_stop leaves host handlers alone", "[threads]") {
     struct sigaction host {};
     host.sa_sigaction = &host_handler;

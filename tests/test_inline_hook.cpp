@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include <array>
+#include <expected>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -11,9 +12,13 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <safetyhook-ng/config.hpp>
+#include <safetyhook-ng/detail/function_ref.hpp>
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/inline_hook.hpp>
+#include <safetyhook-ng/options.hpp>
 #include <safetyhook-ng/policy/default_policies.hpp>
+#include <safetyhook-ng/policy/memory.hpp>
+#include <safetyhook-ng/policy/threads.hpp>
 
 #include "support/code_buffer.hpp"
 #include "support/counting_threads.hpp"
@@ -96,6 +101,19 @@ namespace {
                                            jump_form::rel32,
                                            jump_form::rel32,
                                            jump_form::rel32};
+    };
+
+    /// Thread policy whose every freeze fails, counting the attempts.
+    struct failing_threads {
+        static inline int calls = 0;
+
+        template<memory::memory_policy M>
+        static auto run_frozen(std::span<const threads::ip_map> /*maps*/,
+                               detail::function_ref<std::expected<void, error>()> /*fn*/,
+                               const options & /*opts*/) -> std::expected<void, error> {
+            ++calls;
+            return make_error(errc::thread_freeze_failed);
+        }
     };
 
     struct counting_destination {
@@ -227,6 +245,20 @@ TEST_CASE("attempt count saturates at four", "[inline]") {
     REQUIRE_FALSE(h.has_value());
     CHECK(h.error().attempt_count == 4);
     CHECK(h.error().code == errc::no_memory_in_range);
+}
+
+TEST_CASE("enable failure is reported once and not as a form attempt", "[inline]") {
+    using hook_t =
+        inline_hook<int(), with_patch<with_threads<test_policies, failing_threads>, five_rel32>>;
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    failing_threads::calls = 0;
+    const auto h           = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100);
+    REQUIRE_FALSE(h.has_value());
+    CHECK(h.error().code == errc::thread_freeze_failed);
+    CHECK(h.error().attempt_count == 0);
+    CHECK(failing_threads::calls == 1);
+    CHECK(bytes_at(code.address(), k_ret43.size()) == to_vector(k_ret43));
 }
 
 TEST_CASE("hot patch over CC padding", "[inline]") {
