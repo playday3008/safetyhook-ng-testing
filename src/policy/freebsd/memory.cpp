@@ -1,10 +1,17 @@
+#include <cstddef>
 #include <cstdint>
 
+#include <array>
 #include <expected>
+#include <span>
+#include <sys/syscall.h>
 
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/os.hpp>
+#include <safetyhook-ng/policy/memory.hpp>
 
+#include "policy/freebsd/procfs_mem.hpp"
+#include "policy/posix/mem_fd.hpp"
 #include "policy/posix/mprotect_core.hpp"
 
 namespace shng::detail::mprotect_core {
@@ -14,3 +21,120 @@ namespace shng::detail::mprotect_core {
         return kept_prot {.bits = 0, .end = ~std::uintptr_t {0}};
     }
 } // namespace shng::detail::mprotect_core
+
+namespace shng::detail::procfs_mem {
+    namespace {
+        constinit path_override *g_override = nullptr;
+    } // namespace
+
+    path_override::path_override(const char *path) : path_(path) {
+        g_override = this;
+    }
+
+    path_override::~path_override() {
+        g_override = nullptr;
+    }
+
+    auto path_override::active() -> path_override * {
+        return g_override;
+    }
+
+    auto path_override::get() -> std::expected<int, error> {
+        return cache_.get(std::span<const char *const> {&path_, 1});
+    }
+} // namespace shng::detail::procfs_mem
+
+namespace shng::memory {
+    namespace {
+        auto raw_mprotect(std::uintptr_t address, std::size_t size, int prot) -> int {
+            static_assert(SYS_mprotect == 74);
+            // The asm statements below modify these, which the check does not see.
+            // NOLINTBEGIN(misc-const-correctness)
+            std::uintptr_t ret    = SYS_mprotect;
+            bool           failed = false;
+            // NOLINTEND(misc-const-correctness)
+#ifdef SHNG_ARCH_X64
+            // The kernel hands back a second result in rdx, so it is an output as well, and its
+            // sysret path zeroes r8, r9 and r10, which Linux preserves.
+            auto rdx = static_cast<std::uintptr_t>(prot);
+            __asm__ __volatile__("syscall"
+                                 : "+a"(ret), "+d"(rdx), "=@ccc"(failed)
+                                 : "D"(address), "S"(size)
+                                 : "rcx", "r8", "r9", "r10", "r11", "memory");
+#elifdef SHNG_ARCH_X86
+            // The kernel reads the arguments from one word above the stack pointer, where a
+            // libc stub's return address sits, and hands back a second result in edx. lea moves
+            // the stack pointer back without touching the carry flag.
+            __asm__ __volatile__("pushl %[prot]\n\t"
+                                 "pushl %[size]\n\t"
+                                 "pushl %[addr]\n\t"
+                                 "pushl $0\n\t"
+                                 "int $0x80\n\t"
+                                 "leal 16(%%esp), %%esp"
+                                 : "+a"(ret), "=@ccc"(failed)
+                                 : [addr] "r"(address), [size] "r"(size), [prot] "r"(prot)
+                                 : "edx", "memory");
+#elifdef SHNG_ARCH_ARM64
+#    error "safetyhook-ng: freebsd_raw_syscall is not implemented for ARM64 yet"
+#else
+#    error "safetyhook-ng: no raw mprotect system call for this architecture"
+#endif
+            // On failure the carry flag is set and the result register holds a positive errno.
+            return failed ? static_cast<int>(ret) : 0;
+        }
+
+        constexpr std::array<const char *, 1> k_mem_paths {"/proc/curproc/mem"};
+        constinit shng::detail::mem_fd::cache g_mem;
+
+        auto mem_descriptor() -> std::expected<int, error> {
+            if (auto *o = shng::detail::procfs_mem::path_override::active()) {
+                return o->get();
+            }
+            return g_mem.get(k_mem_paths);
+        }
+    } // namespace
+
+    void freebsd_raw_syscall::prepare() {
+        static_cast<void>(os::info());
+    }
+
+    void freebsd_procfs_mem::prepare() {
+        static_cast<void>(os::info());
+        [[maybe_unused]] const auto warmed = mem_descriptor();
+    }
+
+    auto freebsd_raw_syscall::protect(std::uintptr_t address, std::size_t size, os::access prot)
+        -> std::expected<restore_token, error> {
+        return shng::detail::mprotect_core::protect_with<&raw_mprotect>(address, size, prot);
+    }
+
+    void freebsd_raw_syscall::restore(const restore_token &token) {
+        shng::detail::mprotect_core::restore_with<&raw_mprotect>(token);
+    }
+
+    auto freebsd_raw_syscall::write(std::uintptr_t address, std::span<const std::uint8_t> bytes)
+        -> std::expected<void, error> {
+        return shng::detail::mprotect_core::write_with<&raw_mprotect>(address, bytes);
+    }
+
+    auto freebsd_procfs_mem::protect(std::uintptr_t address, std::size_t size, os::access prot)
+        -> std::expected<restore_token, error> {
+        return posix_mprotect::protect(address, size, prot);
+    }
+
+    void freebsd_procfs_mem::restore(const restore_token &token) {
+        posix_mprotect::restore(token);
+    }
+
+    auto freebsd_procfs_mem::write(std::uintptr_t address, std::span<const std::uint8_t> bytes)
+        -> std::expected<void, error> {
+        if (bytes.empty()) {
+            return {};
+        }
+        auto fd = mem_descriptor();
+        if (!fd) {
+            return std::unexpected(fd.error());
+        }
+        return shng::detail::mem_fd::write(*fd, address, bytes);
+    }
+} // namespace shng::memory

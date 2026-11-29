@@ -6,7 +6,7 @@
 # copy.
 get_target_property(shng_shared_test_sources safetyhook-ng.tests SOURCES)
 list(FILTER shng_shared_test_sources EXCLUDE REGEX
-    "(^|/)(test_arm64_inline|test_arm64_relocate|test_arm64_stubs|test_decode|test_heap|test_memory_policy_linux|test_vmmap_freebsd|test_x86_relocate|test_x86_stubs)\\.cpp$")
+    "(^|/)(test_arm64_inline|test_arm64_relocate|test_arm64_stubs|test_decode|test_heap|test_memory_policy_freebsd|test_memory_policy_linux|test_vmmap_freebsd|test_x86_relocate|test_x86_stubs)\\.cpp$")
 
 add_executable(safetyhook-ng.tests-shared ${shng_shared_test_sources})
 target_link_libraries(safetyhook-ng.tests-shared PRIVATE
