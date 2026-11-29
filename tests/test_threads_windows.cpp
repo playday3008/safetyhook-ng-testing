@@ -1,7 +1,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 
 #include <algorithm>
 #include <array>
@@ -18,6 +17,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <safetyhook-ng/config.hpp>
+#include <safetyhook-ng/detail/freeze_lock.hpp>
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/inline_hook.hpp>
 #include <safetyhook-ng/options.hpp>
@@ -26,7 +26,7 @@
 
 #include "support/code_buffer.hpp"
 
-#if defined(SHNG_ARCH_X86)
+#ifdef SHNG_ARCH_X86
 #    define SHNG_TEST_FASTCALL __fastcall
 #else
 #    define SHNG_TEST_FASTCALL
@@ -59,7 +59,7 @@ namespace {
       public:
         spin_workers(std::size_t count, int (*fn)(), int a, int b) {
             for (std::size_t i = 0; i < count; ++i) {
-                threads_.emplace_back([this, fn, a, b] {
+                threads_.emplace_back([this, fn, a, b] -> void {
                     int (*volatile call)() = fn;
                     started_.fetch_add(1);
                     while (!stop_.load(std::memory_order_relaxed)) {
@@ -77,6 +77,8 @@ namespace {
         }
         spin_workers(const spin_workers &)                     = delete;
         auto operator=(const spin_workers &) -> spin_workers & = delete;
+        spin_workers(spin_workers &&)                          = delete;
+        auto operator=(spin_workers &&) -> spin_workers &      = delete;
         ~spin_workers() { stop(); }
 
         void stop() {
@@ -106,7 +108,7 @@ namespace {
         explicit watchdog(std::chrono::milliseconds limit)
             : limit_(limit),
               last_(std::chrono::steady_clock::now().time_since_epoch().count()),
-              thread_([this] {
+              thread_([this] -> void {
                   while (!done_.load()) {
                       const auto last = std::chrono::steady_clock::time_point {
                           std::chrono::steady_clock::duration {last_.load()}};
@@ -120,6 +122,8 @@ namespace {
               }) {}
         watchdog(const watchdog &)                     = delete;
         auto operator=(const watchdog &) -> watchdog & = delete;
+        watchdog(watchdog &&)                          = delete;
+        auto operator=(watchdog &&) -> watchdog &      = delete;
         ~watchdog() {
             done_.store(true);
             thread_.join();
@@ -144,7 +148,7 @@ namespace {
         ctx.ContextFlags  = CONTEXT_CONTROL;
         std::uintptr_t ip = 0;
         if (GetThreadContext(t, &ctx) != 0) {
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
             ip = ctx.Rip;
 #else
             ip = ctx.Eip;
@@ -226,6 +230,8 @@ TEMPLATE_TEST_CASE("hooking a function other threads are spinning in",
     CHECK(target() == 43);
 }
 
+// Catch2's assertion macros count as branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEMPLATE_TEST_CASE("ip inside stolen bytes is moved to trampoline",
                    "[threads]",
                    threads::win_trap,
@@ -237,7 +243,7 @@ TEMPLATE_TEST_CASE("ip inside stolen bytes is moved to trampoline",
 
     volatile std::uint8_t flag = 0;
     std::atomic<int>      result {0};
-    std::thread           worker([&] { result.store(target(&flag)); });
+    std::thread           worker([&] -> void { result.store(target(&flag)); });
 
     // Hooking before the worker reaches the loop would send it to the destination instead.
     const auto loop_lo  = code.address() + 2;
@@ -270,18 +276,19 @@ TEMPLATE_TEST_CASE("trap policy survives target on installer page",
                    "[threads]",
                    threads::win_trap) {
     std::array<std::uint8_t, 64 + k_ret5.size()> bytes {};
-    std::copy(k_ret43.begin(), k_ret43.end(), bytes.begin());
-    std::copy(k_ret5.begin(), k_ret5.end(), bytes.begin() + 64);
+    std::ranges::copy(k_ret43, bytes.begin());
+    std::ranges::copy(k_ret5, bytes.begin() + 64);
     auto code = test::make_code(bytes);
     REQUIRE(code.address() != 0);
     auto *target = code.as<int()>();
 
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): code inside the buffer.
     helper_calling_memory::helper        = reinterpret_cast<int (*)()>(code.address() + 64);
     helper_calling_memory::helper_result = 0;
 
     using policies = with_threads<with_memory<default_policies, helper_calling_memory>, TestType>;
-    watchdog dog {30s};
-    auto     hook = inline_hook<int(), policies>::create(target, &seven);
+    const watchdog dog {30s};
+    auto           hook = inline_hook<int(), policies>::create(target, &seven);
     REQUIRE(hook.has_value());
     CHECK(helper_calling_memory::helper_result == 5);
     CHECK(target() == 7);
@@ -289,6 +296,8 @@ TEMPLATE_TEST_CASE("trap policy survives target on installer page",
     CHECK(target() == 43);
 }
 
+// Catch2's assertion macros count as branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEMPLATE_TEST_CASE("suspend_all no deadlock with heap-hammering threads",
                    "[threads]",
                    threads::win_suspend_all<>,
@@ -299,16 +308,17 @@ TEMPLATE_TEST_CASE("suspend_all no deadlock with heap-hammering threads",
 
     std::atomic<bool>        stop {false};
     std::vector<std::thread> hammers;
+    hammers.reserve(4);
     for (int i = 0; i < 4; ++i) {
-        hammers.emplace_back([&stop, i] {
-            const HANDLE heap = GetProcessHeap();
-            std::size_t  size = 16 + static_cast<std::size_t>(i) * 8;
+        hammers.emplace_back([&stop, i] -> void {
+            auto *const heap = GetProcessHeap();
+            std::size_t size = 16 + (static_cast<std::size_t>(i) * 8);
             while (!stop.load(std::memory_order_relaxed)) {
                 void *p = HeapAlloc(heap, 0, size);
                 if (p != nullptr) {
                     HeapFree(heap, 0, p);
                 }
-                size = size % 4096 + 24;
+                size = (size % 4096) + 24;
             }
         });
     }
@@ -338,30 +348,39 @@ TEMPLATE_TEST_CASE("suspend_all no deadlock with heap-hammering threads",
     CHECK(longest < 30s);
 }
 
+// Catch2's assertion macros count as branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEMPLATE_TEST_CASE("concurrent installs from two threads",
                    "[threads]",
                    threads::win_trap,
                    threads::win_suspend_all<>,
                    threads::win_suspend_all<threads::enumerator::toolhelp>) {
     std::array<test::code_buffer, 2> code {test::make_code(k_ret43), test::make_code(k_ret43)};
-    REQUIRE(code[0].address() != 0);
-    REQUIRE(code[1].address() != 0);
+    REQUIRE(std::get<0>(code).address() != 0);
+    REQUIRE(std::get<1>(code).address() != 0);
+
+    // Each thread waits for the other's install on the freeze lock. Under parallel test load on
+    // wine one install can hold it past the default 1 s, so the waits get a generous bound: this
+    // test is about both installs succeeding without interleaving, and the freeze-lock timeout
+    // test covers giving up.
+    options o;
+    o.freeze_timeout_ms = 30'000;
 
     std::array<std::atomic<int>, 2> ok {};
     std::atomic<int>                ready {0};
-    watchdog                        dog {30s};
-    auto                            run = [&](std::size_t k) {
-        auto *target = code[k].as<int()>();
+    watchdog                        dog {60s};
+    auto                            run = [&](std::size_t k) -> void {
+        auto *target = code.at(k).as<int()>();
         ready.fetch_add(1);
         while (ready.load() != 2) {
             std::this_thread::yield();
         }
         for (int i = 0; i < 100; ++i) {
-            auto hook = inline_hook<int(), with<TestType>>::create(target, &seven);
+            auto hook = inline_hook<int(), with<TestType>>::create(target, &seven, o);
             if (hook && target() == 7) {
                 hook->reset();
                 if (target() == 43) {
-                    ok[k].fetch_add(1);
+                    ok.at(k).fetch_add(1);
                 }
             }
             dog.beat();
@@ -374,13 +393,14 @@ TEMPLATE_TEST_CASE("concurrent installs from two threads",
         a.join();
         b.join();
     }
-    CHECK(ok[0].load() == 100);
-    CHECK(ok[1].load() == 100);
+    CHECK(std::get<0>(ok).load() == 100);
+    CHECK(std::get<1>(ok).load() == 100);
 }
 
 TEST_CASE("unloading a module that used win_trap removes its handler - threads", "[threads]") {
     HMODULE dll = LoadLibraryW(L"safetyhook-ng.trap_unload.dll");
     REQUIRE(dll != nullptr);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): GetProcAddress result.
     auto *trap_once = reinterpret_cast<int (*)()>(GetProcAddress(dll, "shng_test_trap_once"));
     REQUIRE(trap_once != nullptr);
     CHECK(trap_once() == 0);
@@ -390,6 +410,8 @@ TEST_CASE("unloading a module that used win_trap removes its handler - threads",
     CHECK(raise_is_handled());
 }
 
+// Catch2's assertion macros count as branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_CASE("win_trap moves a descheduled thread out of stolen bytes - threads", "[threads]") {
     auto code = test::make_code(k_spin_until_flag);
     REQUIRE(code.address() != 0);
@@ -397,8 +419,8 @@ TEST_CASE("win_trap moves a descheduled thread out of stolen bytes - threads", "
 
     volatile std::uint8_t flag = 0;
     std::atomic<int>      result {0};
-    std::thread           worker([&] { result.store(target(&flag)); });
-    const HANDLE          h = worker.native_handle();
+    std::thread           worker([&] -> void { result.store(target(&flag)); });
+    auto *const           h = worker.native_handle();
 
     // Park the worker inside the loop and keep it suspended across the install, so it can
     // never fault on the trapped page: only the sweep can find it.
@@ -408,7 +430,7 @@ TEST_CASE("win_trap moves a descheduled thread out of stolen bytes - threads", "
         CONTEXT ctx {};
         ctx.ContextFlags = CONTEXT_CONTROL;
         REQUIRE(GetThreadContext(h, &ctx) != 0);
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
         const std::uintptr_t ip = ctx.Rip;
 #else
         const std::uintptr_t ip = ctx.Eip;
@@ -434,7 +456,7 @@ TEST_CASE("win_trap moves a descheduled thread out of stolen bytes - threads", "
     flag = 1;
     worker.join();
     REQUIRE(read);
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
     const std::uintptr_t moved = after.Rip;
 #else
     const std::uintptr_t moved = after.Eip;
@@ -453,7 +475,7 @@ TEST_CASE("win_trap fails cleanly when the freeze times out - threads", "[thread
 
     // Another thread, so the sweep has a thread to inspect after the deadline.
     std::atomic<bool> stop {false};
-    std::thread       idle([&] {
+    std::thread       idle([&] -> void {
         while (!stop.load()) {
             std::this_thread::sleep_for(1ms);
         }
@@ -467,8 +489,49 @@ TEST_CASE("win_trap fails cleanly when the freeze times out - threads", "[thread
 
     REQUIRE_FALSE(hook.has_value());
     CHECK(hook.error().code == errc::thread_freeze_failed);
-    CHECK(std::memcmp(reinterpret_cast<const void *>(code.address()),
-                      k_ret43.data(),
-                      k_ret43.size()) == 0);
+    CHECK(std::ranges::equal(std::span {code.as<const std::uint8_t>(), k_ret43.size()}, k_ret43));
+    CHECK(target() == 43);
+}
+
+// Catch2's assertion macros count as branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEMPLATE_TEST_CASE("install times out on a freeze lock held by another thread",
+                   "[threads]",
+                   threads::win_trap,
+                   threads::win_suspend_all<>,
+                   threads::win_suspend_all<threads::enumerator::toolhelp>) {
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    auto *target = code.as<int()>();
+
+    // Holds the freeze lock on another thread; gives it up after 3 s at the latest, so an
+    // install that ignores the timeout fails the checks below instead of hanging.
+    std::atomic<bool> held {false};
+    std::atomic<bool> release {false};
+    std::thread       holder([&] -> void {
+        detail::freeze_lock_acquire();
+        held.store(true);
+        const auto give_up = std::chrono::steady_clock::now() + 3s;
+        while (!release.load() && std::chrono::steady_clock::now() < give_up) {
+            std::this_thread::sleep_for(1ms);
+        }
+        detail::freeze_lock_release();
+    });
+    while (!held.load()) {
+        std::this_thread::yield();
+    }
+
+    options o;
+    o.freeze_timeout_ms = 100;
+    const auto start    = std::chrono::steady_clock::now();
+    auto       hook     = inline_hook<int(), with<TestType>>::create(target, &seven, o);
+    const auto elapsed  = std::chrono::steady_clock::now() - start;
+    release.store(true);
+    holder.join();
+
+    REQUIRE_FALSE(hook.has_value());
+    CHECK(hook.error().code == errc::thread_freeze_failed);
+    CHECK(elapsed < 1s);
+    CHECK(std::ranges::equal(std::span {code.as<const std::uint8_t>(), k_ret43.size()}, k_ret43));
     CHECK(target() == 43);
 }

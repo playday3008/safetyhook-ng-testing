@@ -12,6 +12,8 @@
 #include <safetyhook-ng/options.hpp>
 #include <safetyhook-ng/os.hpp>
 #include <safetyhook-ng/policy/memory.hpp>
+// Only reached from threads.hpp, whose include guard makes this a no-op.
+// NOLINTNEXTLINE(misc-header-include-cycle)
 #include <safetyhook-ng/policy/threads.hpp>
 
 /// Windows thread policies.
@@ -64,13 +66,18 @@ namespace shng::threads {
     /// the trap has ended, beyond a grace period sized from the dispatch delays seen so far, is
     /// retried without a remap, so that thread can run patched or freed bytes. Pages of ntdll,
     /// of the module holding this library and of the module holding the memory policy are never
-    /// trapped, since the fault path runs their code. Waits for and holds the freeze lock.
+    /// trapped, since the fault path runs their code; an install with a `from` address on such
+    /// a page runs as win_suspend_all instead.
     ///
-    /// Every wait is bounded by options::freeze_timeout_ms. If the sweep does not finish in
-    /// time, or meets a thread it cannot inspect, or more than 64 threads stand on `from`
-    /// addresses, everything is released and errc::thread_freeze_failed is returned with `fn`
-    /// not run. After `fn` a timeout only cuts the waiting short: the patch is in place, and a
-    /// thread still in the handler is left the trap's memory, which is then never freed.
+    /// Every wait of the installer is bounded by options::freeze_timeout_ms. If the freeze lock
+    /// is not free in time, or the sweep does not finish, meets a thread it cannot inspect, or
+    /// finds more than 64 threads on `from` addresses, everything is released and
+    /// errc::thread_freeze_failed is returned with `fn` not run. A thread waiting in the handler
+    /// has no timeout of its own, since releasing it early would let it run into the patch; it
+    /// waits only as long as the installer's bounded steps. After `fn`, the waits for late
+    /// faults get at least the grace period whatever the timeout, and a timeout only cuts them
+    /// short: the patch is in place, and a thread still in the handler is left the trap's
+    /// memory, which is then never freed.
     ///
     /// The vectored handler is registered by the first trap and stays registered, because a
     /// thread that faulted during a trap can reach it after the trap has ended. The first trap
@@ -95,7 +102,8 @@ namespace shng::threads {
     /// thread, runs `fn`, remaps the instruction pointer of each suspended thread through `maps`
     /// if `fn` succeeded, and resumes them. Fails with errc::thread_freeze_failed, with every
     /// thread resumed and `fn` not run, if the enumeration has not settled within
-    /// options::freeze_timeout_ms. Waits for and holds the freeze lock.
+    /// options::freeze_timeout_ms, and without touching anything if the freeze lock is not free
+    /// within that time. Holds the freeze lock throughout.
     template<enumerator E = enumerator::nt_get_next_thread>
     struct win_suspend_all {
         template<memory::memory_policy M>

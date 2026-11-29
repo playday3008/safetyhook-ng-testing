@@ -9,6 +9,7 @@
 #include <intrin.h>
 #include <memory>
 #include <new>
+#include <ranges>
 #include <span>
 
 #include <windows.h>
@@ -20,7 +21,7 @@
 
 namespace shng::detail {
     namespace {
-        using nt_status   = long;
+        using nt_status   = LONG;
         using nt_yield_fn = nt_status(NTAPI *)();
         using rtl_qpc_fn  = BOOLEAN(NTAPI *)(LARGE_INTEGER *);
         using nt_get_next_thread_fn =
@@ -64,8 +65,6 @@ namespace shng::detail {
             section                         *prev {};
             /// Performance counter just before the first page was trapped.
             LONGLONG trapped_at {};
-            /// options::freeze_timeout_ms in performance counter ticks.
-            LONGLONG timeout {};
             /// Set once `fn` has returned and the pages are restored.
             std::atomic<bool> done {false};
             /// Whether `fn` succeeded; written before `done`.
@@ -87,7 +86,7 @@ namespace shng::detail {
         constinit bool g_teardown_registered {false};
         /// Set by teardown(); every later trap runs as win_suspend_all instead.
         constinit std::atomic<bool> g_torn_down {false};
-#if defined(SHNG_ARCH_X86)
+#ifdef SHNG_ARCH_X86
         /// 1 if DEP is on for this process, 0 if off, -1 until checked.
         constinit std::atomic<int> g_dep {-1};
 #endif
@@ -111,12 +110,25 @@ namespace shng::detail {
         constexpr LONGLONG k_min_grace_us = 1000;
         constexpr LONGLONG k_max_grace_us = 10'000;
 
+        /// Holds the freeze lock if it could be taken within the freeze timeout.
         class freeze_guard {
           public:
-            freeze_guard() { freeze_lock_acquire(); }
+            explicit freeze_guard(std::uint32_t timeout_ms)
+                : owned_(freeze_lock_try_acquire(timeout_ms)) {}
             freeze_guard(const freeze_guard &)                     = delete;
             auto operator=(const freeze_guard &) -> freeze_guard & = delete;
-            ~freeze_guard() { freeze_lock_release(); }
+            freeze_guard(freeze_guard &&)                          = delete;
+            auto operator=(freeze_guard &&) -> freeze_guard &      = delete;
+            ~freeze_guard() {
+                if (owned_) {
+                    freeze_lock_release();
+                }
+            }
+
+            [[nodiscard]] auto owned() const -> bool { return owned_; }
+
+          private:
+            bool owned_;
         };
 
         /// `count` objects of T from the library heap, freed on destruction unless leaked.
@@ -130,6 +142,8 @@ namespace shng::detail {
                   count_(data_ != nullptr ? count : 0) {}
             heap_array(const heap_array &)                     = delete;
             auto operator=(const heap_array &) -> heap_array & = delete;
+            heap_array(heap_array &&)                          = delete;
+            auto operator=(heap_array &&) -> heap_array &      = delete;
             ~heap_array() {
                 if (data_ != nullptr) {
                     current_heap().deallocate(data_, count_ * sizeof(T), alignof(T));
@@ -149,7 +163,7 @@ namespace shng::detail {
         /// Thread id straight from the TEB, so the handler calls no code outside ntdll and this
         /// module, either of which may sit on a trapped page.
         auto current_thread_id() -> DWORD {
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
             return static_cast<DWORD>(__readgsqword(0x48));
 #else
             return static_cast<DWORD>(__readfsdword(0x24));
@@ -204,16 +218,12 @@ namespace shng::detail {
 
         auto find_page(const section &s, std::uintptr_t address) -> page * {
             const std::uintptr_t base = address & s.page_mask;
-            const auto           it =
-                std::lower_bound(s.pages.begin(),
-                                 s.pages.end(),
-                                 base,
-                                 [](const page &p, std::uintptr_t b) { return p.base < b; });
+            const auto           it   = std::ranges::lower_bound(s.pages, base, {}, &page::base);
             return it != s.pages.end() && it->base == base ? &*it : nullptr;
         }
 
         auto ip_of(const CONTEXT &ctx) -> std::uintptr_t {
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
             return ctx.Rip;
 #else
             return ctx.Eip;
@@ -221,7 +231,7 @@ namespace shng::detail {
         }
 
         void set_ip(CONTEXT &ctx, std::uintptr_t ip) {
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
             ctx.Rip = ip;
 #else
             ctx.Eip = static_cast<DWORD>(ip);
@@ -241,8 +251,9 @@ namespace shng::detail {
         }
 
         auto is_from(std::span<const threads::ip_map> maps, std::uintptr_t ip) -> bool {
-            return std::ranges::any_of(maps,
-                                       [&](const threads::ip_map &m) { return m.from == ip; });
+            return std::ranges::any_of(maps, [&](const threads::ip_map &m) -> bool {
+                return m.from == ip;
+            });
         }
 
         /// A thread that faulted on a trapped page can reach the handler only after its trap is
@@ -291,8 +302,7 @@ namespace shng::detail {
             }
             s->users.fetch_add(1);
             s->arrivals.fetch_add(1);
-            const LONGLONG arrived = handler_ticks();
-            note_delay(*s, arrived);
+            note_delay(*s, handler_ticks());
             g_walkers.fetch_sub(1);
 
             if (current_thread_id() == s->installer) {
@@ -308,18 +318,14 @@ namespace shng::detail {
                 return ours ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
             }
 
-            // Bounded by the freeze timeout: on expiry the instruction is retried, which faults
-            // and waits again while the page is still trapped.
-            const nt_yield_fn yield = reinterpret_cast<nt_yield_fn>(g_nt_yield.load());
+            // No timeout of its own: released early, the thread would run on from its old
+            // instruction pointer once the patch is written. The wait is bounded through the
+            // installer, whose every step until `done` is bounded by the freeze timeout, and the
+            // page stays non-executable until then.
+            auto *const yield = reinterpret_cast<nt_yield_fn>(g_nt_yield.load());
             for (unsigned spins = 1; !s->done.load(std::memory_order_acquire); ++spins) {
-                if (spins % k_spins_per_yield == 0) {
-                    if (arrived != 0 && handler_ticks() - arrived > s->timeout) {
-                        s->users.fetch_sub(1, std::memory_order_release);
-                        return EXCEPTION_CONTINUE_EXECUTION;
-                    }
-                    if (yield != nullptr) {
-                        yield();
-                    }
+                if (yield != nullptr && spins % k_spins_per_yield == 0) {
+                    yield();
                 } else {
                     YieldProcessor();
                 }
@@ -341,8 +347,9 @@ namespace shng::detail {
 
         /// Pages whose code the fault path or the memory policy runs. Trapping them would make
         /// the handler, or the restore it calls, fault inside itself.
-        struct exclusions {
-            std::array<void *, 3> modules {};
+        class exclusions {
+          public:
+            explicit exclusions(const std::array<void *, 3> &modules) : modules_(modules) {}
 
             [[nodiscard]] auto contains(std::uintptr_t page_base) const -> bool {
                 MEMORY_BASIC_INFORMATION mbi {};
@@ -351,8 +358,11 @@ namespace shng::detail {
                     mbi.State != MEM_COMMIT) {
                     return true;
                 }
-                return std::ranges::find(modules, mbi.AllocationBase) != modules.end();
+                return std::ranges::find(modules_, mbi.AllocationBase) != modules_.end();
             }
+
+          private:
+            std::array<void *, 3> modules_;
         };
 
         /// Base of every page holding a `from` or `to` address, sorted, without duplicates or
@@ -368,18 +378,18 @@ namespace shng::detail {
                                       page {.base = a & mask, .token = {}, .trapped = false});
                 }
             }
-            std::sort(out, out + n, [](const page &a, const page &b) { return a.base < b.base; });
-            const auto last = std::unique(out, out + n, [](const page &a, const page &b) {
-                return a.base == b.base;
+            const std::span<page> all {out, n};
+            std::ranges::sort(all, {}, &page::base);
+            const std::span<page> distinct = all.first(static_cast<std::size_t>(
+                std::ranges::unique(all, {}, &page::base).begin() - all.begin()));
+            const auto excluded = std::ranges::remove_if(distinct, [&](const page &p) -> bool {
+                return ex.contains(p.base);
             });
-            const auto kept =
-                std::remove_if(out, last, [&](const page &p) { return ex.contains(p.base); });
-            return {out, static_cast<std::size_t>(kept - out)};
+            return distinct.first(static_cast<std::size_t>(excluded.begin() - distinct.begin()));
         }
 
         void restore_pages(section &s) {
-            for (std::size_t i = s.pages.size(); i-- > 0;) {
-                page &p = s.pages[i];
+            for (page &p : std::views::reverse(s.pages)) {
                 if (p.trapped) {
                     s.restore(p.token);
                     p.trapped = false;
@@ -397,11 +407,15 @@ namespace shng::detail {
             explicit held_set(std::span<held_thread> storage) : items_(storage) {}
             held_set(const held_set &)                     = delete;
             auto operator=(const held_set &) -> held_set & = delete;
+            held_set(held_set &&)                          = delete;
+            auto operator=(held_set &&) -> held_set &      = delete;
             ~held_set() { release(false); }
 
             [[nodiscard]] auto full() const -> bool { return count_ == items_.size(); }
 
             void add(HANDLE h, const CONTEXT &ctx) {
+                // Callers check full() first.
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                 held_thread &t = items_[count_++];
                 t.ctx          = ctx;
                 t.handle       = h;
@@ -503,19 +517,24 @@ namespace shng::detail {
             return code;
         }
 
-        /// Keeps a finished section linked until no thread has found it for a grace period and
-        /// none is still inside it, or until `deadline`. A fault is dispatched some time after
+        /// How long a finished section stays linked after the last arrival, in performance
+        /// counter ticks.
+        auto grace_ticks() -> LONGLONG {
+            const LONGLONG freq = ticks_per_second();
+            const LONGLONG lo   = freq * k_min_grace_us / 1'000'000;
+            const LONGLONG hi   = freq * k_max_grace_us / 1'000'000;
+            return std::clamp(g_max_delay.load() * k_grace_factor, lo, hi);
+        }
+
+        /// Keeps a finished section linked until no thread has found it for `grace` and none is
+        /// still inside it, or until `deadline`. A fault is dispatched some time after
         /// it happens (under wine the fault path even waits on the lock NtProtectVirtualMemory
         /// holds), so a thread that faulted just before the pages were restored is still
         /// remapped by the trap it faulted in. The grace follows the dispatch delays this
         /// process has shown, so it stays short where faults are dispatched quickly.
-        void linger(const section &s, LONGLONG deadline) {
-            const LONGLONG freq  = ticks_per_second();
-            const LONGLONG lo    = freq * k_min_grace_us / 1'000'000;
-            const LONGLONG hi    = freq * k_max_grace_us / 1'000'000;
-            const LONGLONG grace = std::clamp(g_max_delay.load() * k_grace_factor, lo, hi);
-            std::uint32_t  seen  = s.arrivals.load();
-            LONGLONG       quiet = ticks_now();
+        void linger(const section &s, LONGLONG grace, LONGLONG deadline) {
+            std::uint32_t seen  = s.arrivals.load();
+            LONGLONG      quiet = ticks_now();
             for (;;) {
                 const std::uint32_t now_seen = s.arrivals.load();
                 const LONGLONG      now      = ticks_now();
@@ -577,7 +596,7 @@ namespace shng::detail {
         /// 32-bit process may run without DEP, where PAGE_READWRITE still executes and a trap
         /// would catch nothing. Checked once.
         auto dep_enforced() -> bool {
-#if defined(SHNG_ARCH_X86)
+#ifdef SHNG_ARCH_X86
             int v = g_dep.load(std::memory_order_acquire);
             if (v < 0) {
                 using get_dep_fn          = BOOL(WINAPI *)(HANDLE, LPDWORD, PBOOL);
@@ -620,17 +639,27 @@ namespace shng::detail {
         if (next_thread == nullptr) {
             return make_error(errc::thread_freeze_failed);
         }
-        const exclusions ex {.modules = {GetModuleHandleW(L"ntdll.dll"),
-                                         module_of(reinterpret_cast<const void *>(&on_exception)),
-                                         module_of(reinterpret_cast<const void *>(restore))}};
+        const exclusions ex {{GetModuleHandleW(L"ntdll.dll"),
+                              module_of(reinterpret_cast<const void *>(&on_exception)),
+                              module_of(reinterpret_cast<const void *>(restore))}};
+        // A thread running through patched bytes on a page that cannot be trapped would never
+        // fault, so such an install freezes every thread instead.
+        if (std::ranges::any_of(maps, [&](const threads::ip_map &m) -> bool {
+                return ex.contains(m.from & mask);
+            })) {
+            return win_suspend_all_run(maps, fn, o, threads::enumerator::nt_get_next_thread);
+        }
 
-        freeze_guard guard;
+        const freeze_guard guard {o.freeze_timeout_ms};
+        if (!guard.owned()) {
+            return make_error(errc::thread_freeze_failed);
+        }
 
         // Everything the trap needs, allocated before anything is trapped or held.
-        heap_array<section>         sec {1};
-        heap_array<page>            page_mem {maps.size() * 2};
-        heap_array<threads::ip_map> map_mem {maps.size()};
-        heap_array<held_thread>     held_mem {k_max_held};
+        heap_array<section>           sec {1};
+        heap_array<page>              page_mem {maps.size() * 2};
+        heap_array<threads::ip_map>   map_mem {maps.size()};
+        const heap_array<held_thread> held_mem {k_max_held};
         if (sec.data() == nullptr || held_mem.data() == nullptr ||
             (!maps.empty() && (page_mem.data() == nullptr || map_mem.data() == nullptr))) {
             return make_error(errc::bad_allocation);
@@ -654,7 +683,6 @@ namespace shng::detail {
         s.installer            = GetCurrentThreadId();
         s.prev                 = g_top.load();
         s.trapped_at           = start;
-        s.timeout              = timeout;
         g_top.store(&s);
 
         held_set                   held {{held_mem.data(), held_mem.size()}};
@@ -683,11 +711,13 @@ namespace shng::detail {
         s.done.store(true, std::memory_order_release);
 
         // The patch, if any, is in place and every page is executable again, so from here on a
-        // timeout only cuts the waiting short; it cannot fail the install.
-        const LONGLONG tail = ticks_now() + timeout;
-        linger(s, tail);
+        // timeout only cuts the waiting short; it cannot fail the install. Each wait gets its
+        // own budget, never shorter than the grace, so a short freeze timeout cannot shrink it.
+        const LONGLONG grace  = grace_ticks();
+        const LONGLONG budget = (std::max)(timeout, grace);
+        linger(s, grace, ticks_now() + budget);
         g_top.store(s.prev);
-        if (!drain(s, tail)) {
+        if (!drain(s, ticks_now() + budget)) {
             sec.leak();
             page_mem.leak();
             map_mem.leak();
