@@ -1,8 +1,8 @@
 InheritParentConfig: true
 
-# Hooking code reinterprets code and data addresses, walks raw memory and reads decoder
-# unions. Every such use is deliberate, so the checks that only flag the operation itself are
-# off here. The root config stays strict for everything else.
+# The consumer includes the public headers, which cast between function and data addresses and
+# walk raw memory. Diagnostics in a header follow the config of the file that includes it, so
+# the same three checks as in src/ are off here. The root config stays strict for everything else.
 Checks: >
   -cppcoreguidelines-pro-type-reinterpret-cast,
   -cppcoreguidelines-pro-bounds-pointer-arithmetic,
