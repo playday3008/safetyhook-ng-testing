@@ -36,14 +36,19 @@ namespace shng {
         std::uintptr_t address {};
     };
 
+    /// What a fallible operation reports. When a hook tries several jump forms and every one
+    /// fails, `code`, `address` and `os_code` describe the last failure and `attempts` lists
+    /// each form tried; any other failure leaves `attempt_count` at 0.
     struct error {
         errc code {};
         /// Instruction or region the failure is about, 0 if none.
         std::uintptr_t address {};
         /// GetLastError, NTSTATUS or errno, 0 if none.
-        std::uint32_t          os_code {};
+        std::uint32_t os_code {};
+        /// The first `attempt_count` entries are the forms tried, in order.
         std::array<attempt, 4> attempts {};
-        std::uint8_t           attempt_count {};
+        /// Number of valid entries in `attempts`. Saturates at 4 when more forms were tried.
+        std::uint8_t attempt_count {};
     };
 
     /// Stable, human-readable name of an error code.

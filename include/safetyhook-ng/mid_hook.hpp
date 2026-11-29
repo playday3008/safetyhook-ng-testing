@@ -70,6 +70,10 @@ namespace shng {
     /// Move-only. Destroying the hook disables it, then frees the stub, then destroys the
     /// callable (if any). If disabling fails, all three are leaked, since the target still
     /// jumps into the stub.
+    ///
+    /// As for inline_hook, hooks stacked on one target must be reset or destroyed in reverse
+    /// order of creation, or an earlier hook's disable overwrites the later patch and the later
+    /// hook's disable writes back a jump into freed memory.
     template<policy_pack Policies = default_policies>
     class mid_hook {
       public:

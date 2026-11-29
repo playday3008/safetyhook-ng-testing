@@ -20,7 +20,15 @@ namespace shng::threads {
     };
 
     /// A thread policy runs `fn` with other threads frozen (or not) and fixes up their
-    /// instruction pointers using `maps`. Every policy declares:
+    /// instruction pointers using `maps`.
+    ///
+    /// The freezing policies serialise on a freeze lock that belongs to one copy of the
+    /// library. Two modules in one process that each link safetyhook-ng statically have a lock
+    /// each, so their installs are not serialised against each other; on Windows two
+    /// concurrent win_suspend_all installers can then suspend each other and hang. Link the
+    /// shared build, or install every hook from one module.
+    ///
+    /// Every policy declares:
     ///   template<memory::memory_policy M>
     ///   static auto run_frozen(std::span<const ip_map>,
     ///                          detail::function_ref<std::expected<void, error>()>,

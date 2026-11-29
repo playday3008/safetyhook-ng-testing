@@ -285,6 +285,11 @@ namespace shng {
     /// the original. `Sig` is a function type `R(A...)`; on x86 it may carry a calling convention
     /// (`R __stdcall(A...)`, or the GCC/Clang attribute form). Destroying the hook disables it,
     /// then frees the trampoline.
+    ///
+    /// Hooks stacked on one target (a later inline_hook or mid_hook created on a target an
+    /// earlier one already patched) must be reset or destroyed in reverse order of creation.
+    /// Otherwise the earlier hook's disable writes its original bytes over the later patch, and
+    /// the later hook's disable then writes back a jump into the earlier hook's freed trampoline.
     template<class Sig, policy_pack Policies = default_policies>
     class inline_hook;
 

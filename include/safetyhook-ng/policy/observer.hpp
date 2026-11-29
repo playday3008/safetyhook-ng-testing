@@ -14,6 +14,9 @@ namespace shng {
 
     namespace observer {
         /// Receives the bytes before and after every patch, and the bytes restored on unpatch.
+        /// Both run on the thread that enables or disables the hook, after the write, once the
+        /// other threads are running again and the freeze lock is released, so an observer may
+        /// allocate and take locks.
         template<class O>
         concept observer_policy =
             requires(std::uintptr_t a, std::span<const std::uint8_t> b, patch_kind k) {
