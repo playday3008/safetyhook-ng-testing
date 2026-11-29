@@ -36,8 +36,14 @@ namespace shng::detail {
 
         /// `gone` means reaped, so its tid may be reused; `zombie` still holds its tid (a
         /// thread-group leader that exited while other threads run) but runs no user code;
-        /// `blocked` had the signal blocked when it was found and has not been sent it.
+        /// `blocked` was sent the signal but still had it blocked when the settle grace ended,
+        /// so it is no longer waited for.
         enum class slot_state : std::uint8_t { pending, arrived, gone, zombie, blocked };
+
+        /// How long a freeze keeps waiting once every slot it still waits for has the signal
+        /// blocked. A thread being created starts with every signal blocked and restores its
+        /// mask as soon as it is scheduled; the grace gives it time to do so.
+        constexpr std::uint64_t k_block_grace_ms = 5;
 
         // Everything below is written only by the freeze lock owner, except where a handler is
         // named as a writer.
@@ -331,42 +337,9 @@ namespace shng::detail {
             return e;
         }
 
-        /// Signals each blocked slot whose thread has unblocked the signal since. Returns how
-        /// many it signalled, or an errno value from sending as the error.
-        auto signal_unblocked(const freeze &f) -> std::expected<std::size_t, int> {
-            std::size_t added = 0;
-            for (std::size_t i = 0; i < f.count; ++i) {
-                // Index bounded by the loop or capacity guard.
-                // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
-                if (g_states[i].load(std::memory_order_relaxed) != slot_state::blocked) {
-                    continue;
-                }
-                if (!alive(f, g_tids[i])) {
-                    g_states[i].store(slot_state::gone, std::memory_order_relaxed);
-                    continue;
-                }
-                if (blocks(g_tids[i], f.sig)) {
-                    continue;
-                }
-                // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
-                if (const int e = signal_slot(f, i); e != 0) {
-                    return std::unexpected {e};
-                }
-                ++added;
-            }
-            return added;
-        }
-
-        /// Gives every thread in /proc/self/task that has no live slot a slot and the signal,
-        /// or the blocked state if it blocks the signal, and signals every blocked slot that no
-        /// longer does. Returns how many threads it found or signalled.
+        /// Gives every thread in /proc/self/task that has no live slot a slot and the signal.
+        /// Returns how many it signalled.
         auto signal_new_threads(freeze &f) -> std::expected<std::size_t, error> {
-            const auto unblocked = signal_unblocked(f);
-            if (!unblocked) {
-                return make_error(errc::thread_freeze_failed,
-                                  0,
-                                  static_cast<std::uint32_t>(unblocked.error()));
-            }
             const int fd = ::open("/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
             if (fd < 0) {
                 return make_error(errc::thread_freeze_failed, 0, static_cast<std::uint32_t>(errno));
@@ -377,7 +350,7 @@ namespace shng::detail {
             constexpr std::size_t k_name_offset   = 19;
 
             alignas(8) std::array<char, 4096> buf {};
-            std::size_t                       added = *unblocked;
+            std::size_t                       added = 0;
             for (;;) {
                 const auto n = syscall(SYS_getdents64, fd, buf.data(), buf.size());
                 if (n < 0) {
@@ -408,11 +381,6 @@ namespace shng::detail {
                     // Index bounded by the loop or capacity guard.
                     // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                     g_tids[slot] = tid;
-                    if (blocks(tid, f.sig)) {
-                        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
-                        g_states[slot].store(slot_state::blocked, std::memory_order_relaxed);
-                        continue;
-                    }
                     if (const int e = signal_slot(f, slot); e != 0) {
                         ::close(fd);
                         return make_error(errc::thread_freeze_failed,
@@ -425,13 +393,19 @@ namespace shng::detail {
             return added;
         }
 
-        /// Waits until no slot is pending; false if `deadline` passes first. A slot whose thread
-        /// blocks the signal after it was sent stays pending: qemu-user queues signals for the
-        /// guest itself, so a blocked mask there does not mean the signal is still undelivered,
-        /// and it could reach the thread after the default action is back.
+        /// Waits until no slot is pending; false if `deadline` passes first. Once every pending
+        /// slot has the signal blocked, it waits k_block_grace_ms more (no longer than
+        /// `deadline`), then moves the slots still pending to `blocked` and returns true. Their
+        /// signal stays queued, so each parks once it unblocks the signal while the freeze is
+        /// open; the final SIG_IGN discards it otherwise.
+        // One poll loop over the slots with the grace state; splitting it would spread them.
+        // NOLINTNEXTLINE(readability-function-cognitive-complexity)
         auto wait_arrivals(const freeze &f, std::uint64_t deadline) -> bool {
+            bool          settling = false;
+            std::uint64_t settle_end {};
             for (;;) {
-                bool done = true;
+                bool waiting = false;
+                bool blocked = false;
                 for (std::size_t i = 0; i < f.count; ++i) {
                     // Index bounded by the loop or capacity guard.
                     // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
@@ -446,17 +420,38 @@ namespace shng::detail {
                         if (to != slot_state::pending) {
                             g_states[i].compare_exchange_strong(st, to, std::memory_order_relaxed);
                             st = g_states[i].load(std::memory_order_acquire);
-                            // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                         }
                     }
                     if (st == slot_state::pending) {
-                        done = false;
+                        if (blocks(g_tids[i], f.sig)) {
+                            blocked = true;
+                        } else {
+                            waiting = true;
+                        }
+                        // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                     }
                 }
-                if (done) {
+                if (!waiting && !blocked) {
                     return true;
                 }
-                if (now_ms() >= deadline) {
+                const std::uint64_t now = now_ms();
+                if (waiting) {
+                    settling = false;
+                } else if (!settling) {
+                    settling   = true;
+                    settle_end = now + k_block_grace_ms;
+                } else if (now >= settle_end || now >= deadline) {
+                    for (std::size_t i = 0; i < f.count; ++i) {
+                        slot_state st = slot_state::pending;
+                        // Index bounded by the loop.
+                        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                        g_states[i].compare_exchange_strong(st,
+                                                            slot_state::blocked,
+                                                            std::memory_order_relaxed);
+                    }
+                    return true;
+                }
+                if (waiting && now >= deadline) {
                     return false;
                 }
                 sched_yield();
@@ -537,7 +532,8 @@ namespace shng::detail {
         g_state.store(f.gen << 16, std::memory_order_seq_cst);
 
         // Parked threads cannot start new ones, so a pass that finds none ends the freeze. A
-        // blocked thread can; that is part of the risk the policy documents for it.
+        // thread left blocked after the grace can; that is part of the risk the policy
+        // documents for it.
         const std::uint64_t        deadline = now_ms() + o.freeze_timeout_ms;
         std::expected<void, error> result {};
         bool                       frozen = false;

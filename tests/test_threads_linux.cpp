@@ -391,6 +391,82 @@ TEST_CASE("ip inside stolen bytes is moved to trampoline", "[threads]") {
     CHECK(result.load() == 42);
 }
 
+namespace {
+    std::atomic<bool> g_writing {false};
+
+    /// posix_mprotect whose write() raises g_writing and holds it for 2 ms before writing, so
+    /// a thread the freeze missed has time to see it.
+    struct marking_memory {
+        static void prepare() { memory::posix_mprotect::prepare(); }
+        static auto protect(std::uintptr_t address, std::size_t size, os::access prot)
+            -> std::expected<memory::restore_token, error> {
+            return memory::posix_mprotect::protect(address, size, prot);
+        }
+        static void restore(const memory::restore_token &token) {
+            memory::posix_mprotect::restore(token);
+        }
+        static auto write(std::uintptr_t address, std::span<const std::uint8_t> bytes)
+            -> std::expected<void, error> {
+            g_writing.store(true);
+            const auto until = std::chrono::steady_clock::now() + 2ms;
+            while (std::chrono::steady_clock::now() < until) {
+            }
+            auto r = memory::posix_mprotect::write(address, bytes);
+            g_writing.store(false);
+            return r;
+        }
+    };
+} // namespace
+
+TEST_CASE("signal_stop stops threads that are being created", "[threads]") {
+    using marking_hook = inline_hook<int(), with_memory<stop_policies, marking_memory>>;
+    auto code          = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    auto *fn = code.as<int()>();
+
+    // A new thread starts with every signal blocked and unblocks them only once it runs, so
+    // the freeze can find it blocked. Each one runs the target and records whether it ever ran
+    // while a write was in progress.
+    std::atomic<int>           ran_during_write {0};
+    std::atomic<int>           wrong {0};
+    std::atomic<std::uint64_t> created {0};
+    spin_workers               creators;
+    creators.spawn(4, [&](const std::atomic<bool> &stop) {
+        while (!stop.load(std::memory_order_relaxed)) {
+            std::thread t([&] {
+                for (int i = 0; i < 4; ++i) {
+                    if (g_writing.load()) {
+                        ran_during_write.fetch_add(1);
+                    }
+                    const int r = fn();
+                    if (r != 43 && r != 7) {
+                        wrong.fetch_add(1);
+                    }
+                }
+            });
+            t.join();
+            created.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    wait_for([&] { return created.load() >= 100; });
+
+    int failures = 0;
+    for (int i = 0; i < 200; ++i) {
+        auto h = marking_hook::create(fn, &seven);
+        if (!h) {
+            ++failures;
+            continue;
+        }
+        h->reset();
+    }
+    creators.stop();
+
+    CHECK(failures == 0);
+    CHECK(ran_during_write.load() == 0);
+    CHECK(wrong.load() == 0);
+    CHECK(fn() == 43);
+}
+
 TEST_CASE("signal_stop no deadlock with malloc-hammering threads", "[threads]") {
     auto code = test::make_code(k_ret43);
     REQUIRE(code.address() != 0);
@@ -431,7 +507,7 @@ TEST_CASE("signal_stop no deadlock with malloc-hammering threads", "[threads]") 
     CHECK(elapsed < 30s);
 }
 
-TEST_CASE("signal_stop skips a thread that blocks the signal", "[threads]") {
+TEST_CASE("signal_stop goes on without a thread that keeps the signal blocked", "[threads]") {
     if (under_qemu()) {
         SKIP("qemu-user shows its host signal mask, so a blocking guest thread is not seen");
     }
@@ -460,7 +536,9 @@ TEST_CASE("signal_stop skips a thread that blocks the signal", "[threads]") {
 
     options o;
     o.freeze_timeout_ms = 1000;
+    const auto start    = std::chrono::steady_clock::now();
     auto       h        = ret43_hook::create(code.as<int()>(), &seven, o);
+    const auto elapsed  = std::chrono::steady_clock::now() - start;
     const bool hooked   = h.has_value() && code.as<int()>()() == 7;
     if (h) {
         h->reset();
@@ -472,6 +550,8 @@ TEST_CASE("signal_stop skips a thread that blocks the signal", "[threads]") {
 
     INFO("error " << (h ? 0 : static_cast<int>(h.error().code)));
     CHECK(hooked);
+    // The freeze waited only the settle grace for it, not the freeze timeout.
+    CHECK(elapsed < 500ms);
     CHECK(still_spinning);
     CHECK(code.as<int()>()() == 43);
 }

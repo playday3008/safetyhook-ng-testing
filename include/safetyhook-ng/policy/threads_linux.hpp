@@ -36,16 +36,23 @@ namespace shng::threads {
     /// moved. The old action is restored, with any undelivered instance of the signal discarded,
     /// before returning.
     ///
-    /// A thread whose SigBlk mask in /proc/self/task/<tid>/status has the signal cannot be
-    /// interrupted, so it is not sent the signal and not waited for; every pass checks it again
-    /// and signals it once it has unblocked the signal. Such threads are taken not to be
-    /// executing the code being patched. That covers threads that block every signal, such as
-    /// some runtimes' helper threads and the RCU thread of qemu-user, but it is a stated risk:
-    /// a thread that runs the patched code, or unblocks the signal and reaches that code during
-    /// `fn` after the last check, can execute a partly written patch.
-    /// Under qemu-user the status file shows the emulator's host mask, in which the guest's
-    /// real-time signals have other numbers, so a guest thread that blocks the signal is not
-    /// seen as blocked and fails the freeze by timeout as below.
+    /// A thread whose SigBlk mask in /proc/self/task/<tid>/status has the signal is sent it
+    /// like any other and takes it the moment it unblocks it, but once every thread still
+    /// awaited has the signal blocked, the freeze waits only a short grace of a few
+    /// milliseconds (never past `o.freeze_timeout_ms`) and then goes on without them. The grace
+    /// covers threads being created: glibc's pthread_create blocks every signal around the
+    /// clone, and the new thread starts with all of them blocked until it is scheduled and
+    /// restores its mask. A thread still blocked when the grace ends keeps the signal queued:
+    /// if it unblocks it while `fn` runs, it parks then; otherwise the final SIG_IGN discards
+    /// it. A new thread restores its mask before it runs any code of the program, so it is
+    /// covered either way. The remaining risk is a thread that stays blocked past the grace
+    /// and runs the code being patched while it is, such as a thread that blocks every signal
+    /// (some runtimes' helper threads, the RCU thread of qemu-user): it can execute a partly
+    /// written patch. A thread that waits for real-time signals with sigwaitinfo or a
+    /// signalfd while blocking them can receive the stop signal. Under qemu-user the status
+    /// file shows the emulator's host mask, in which the guest's real-time signals have other
+    /// numbers, so a guest thread that blocks the signal is not seen as blocked and fails the
+    /// freeze by timeout as below.
     ///
     /// Fails with errc::thread_freeze_failed, without calling `fn` and after releasing every
     /// parked thread, if no signal in the range is free, if some thread has not reached the
