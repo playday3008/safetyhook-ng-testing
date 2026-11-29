@@ -1,5 +1,100 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+
+#include <expected>
+#include <span>
+
+#include <safetyhook-ng/config.hpp>
+#include <safetyhook-ng/detail/function_ref.hpp>
+#include <safetyhook-ng/error.hpp>
+#include <safetyhook-ng/options.hpp>
+#include <safetyhook-ng/os.hpp>
+#include <safetyhook-ng/policy/memory.hpp>
+#include <safetyhook-ng/policy/threads.hpp>
+
 /// Windows thread policies.
 
-namespace shng::threads {} // namespace shng::threads
+namespace shng::threads {
+    /// How win_suspend_all finds the threads of the process.
+    enum class enumerator : std::uint8_t {
+        /// NtGetNextThread, which takes no user-mode lock.
+        nt_get_next_thread,
+        /// CreateToolhelp32Snapshot, which may take the process heap lock while other threads
+        /// are already suspended. The freeze therefore holds that lock from before the first
+        /// suspend until after the last resume, so installing while holding it deadlocks.
+        toolhelp,
+    };
+} // namespace shng::threads
+
+namespace shng::detail {
+    /// Signature-independent part of threads::win_trap. `protect` and `restore` come from the
+    /// memory policy; `restore_code` is the address of `restore`, used to keep its module
+    /// executable.
+    SHNG_API auto win_trap_run(std::span<const threads::ip_map>           maps,
+                               function_ref<std::expected<void, error>()> fn,
+                               const options                             &o,
+                               auto (*protect)(std::uintptr_t, std::size_t, os::access)
+                                   ->std::expected<memory::restore_token, error>,
+                               void (*restore)(const memory::restore_token &))
+        -> std::expected<void, error>;
+
+    /// Signature-independent part of threads::win_suspend_all.
+    SHNG_API auto win_suspend_all_run(std::span<const threads::ip_map>           maps,
+                                      function_ref<std::expected<void, error>()> fn,
+                                      const options                             &o,
+                                      threads::enumerator e) -> std::expected<void, error>;
+} // namespace shng::detail
+
+namespace shng::threads {
+    /// Makes the pages holding the patched bytes and the trampolines non-executable while `fn`
+    /// runs. A thread that executes there faults into a vectored handler and waits until `fn`
+    /// has returned and the pages are restored, then resumes with its instruction pointer
+    /// remapped through `maps` if `fn` succeeded. A fault by the installing thread itself gives
+    /// that page its protection back and continues, so the install still succeeds when the
+    /// installer runs code on a trapped page.
+    ///
+    /// Only threads that execute on a trapped page during the freeze are caught: a thread that
+    /// stays descheduled with its instruction pointer inside the patched bytes is not remapped.
+    /// Pages of ntdll, of the module holding this library and of the module holding the memory
+    /// policy are never trapped, since the fault path runs their code. The vectored handler is
+    /// registered by the first trap and stays registered, because a thread that faulted during a
+    /// trap can reach it after the trap has ended. Waits for and holds the freeze lock.
+    struct win_trap {
+        template<memory::memory_policy M>
+        static auto run_frozen(std::span<const ip_map>                            maps,
+                               detail::function_ref<std::expected<void, error>()> fn,
+                               const options &o) -> std::expected<void, error> {
+            if constexpr (requires { M::prepare(); }) {
+                M::prepare();
+            }
+            return detail::win_trap_run(maps, fn, o, &M::protect, &M::restore);
+        }
+    };
+
+    /// Suspends every other thread of the process, enumerating again until a pass finds no new
+    /// thread, runs `fn`, remaps the instruction pointer of each suspended thread through `maps`
+    /// if `fn` succeeded, and resumes them. Fails with errc::thread_freeze_failed, with every
+    /// thread resumed and `fn` not run, if the enumeration has not settled within
+    /// options::freeze_timeout_ms. Waits for and holds the freeze lock.
+    template<enumerator E = enumerator::nt_get_next_thread>
+    struct win_suspend_all {
+        template<memory::memory_policy M>
+        static auto run_frozen(std::span<const ip_map>                            maps,
+                               detail::function_ref<std::expected<void, error>()> fn,
+                               const options &o) -> std::expected<void, error> {
+            if constexpr (requires { M::prepare(); }) {
+                M::prepare();
+            }
+            return detail::win_suspend_all_run(maps, fn, o, E);
+        }
+    };
+
+    /// The thread policy default_policies uses on Windows.
+    using platform_default = win_trap;
+
+    static_assert(thread_policy<win_trap>);
+    static_assert(thread_policy<win_suspend_all<>>);
+    static_assert(thread_policy<win_suspend_all<enumerator::toolhelp>>);
+} // namespace shng::threads

@@ -1,0 +1,355 @@
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <expected>
+#include <span>
+#include <thread>
+#include <vector>
+
+#include <windows.h>
+
+#include <catch2/catch_template_test_macros.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <safetyhook-ng/config.hpp>
+#include <safetyhook-ng/error.hpp>
+#include <safetyhook-ng/inline_hook.hpp>
+#include <safetyhook-ng/options.hpp>
+#include <safetyhook-ng/policy/default_policies.hpp>
+#include <safetyhook-ng/policy/threads.hpp>
+
+#include "support/code_buffer.hpp"
+
+#if defined(SHNG_ARCH_X86)
+#    define SHNG_TEST_FASTCALL __fastcall
+#else
+#    define SHNG_TEST_FASTCALL
+#endif
+
+namespace {
+    using namespace shng;
+    using namespace std::chrono_literals;
+
+    template<class T>
+    using with = with_threads<default_policies, T>;
+
+    /// mov eax, 42; mov ecx, 1; add eax, ecx; nop; nop; ret.
+    constexpr std::array<std::uint8_t, 15> k_ret43 {
+        0xB8, 0x2A, 0x00, 0x00, 0x00, 0xB9, 0x01, 0x00, 0x00, 0x00, 0x01, 0xC8, 0x90, 0x90, 0xC3};
+
+    /// xor eax, eax; pause; add eax, 43; ret. The patch covers all three instructions and the
+    /// slow pause keeps the workers at offsets 2 and 4, so a worker caught there crashes unless
+    /// it is moved to the trampoline.
+    constexpr std::array<std::uint8_t, 8> k_split43 {
+        0x31, 0xC0, 0xF3, 0x90, 0x83, 0xC0, 0x2B, 0xC3};
+
+    auto seven() -> int {
+        return 7;
+    }
+
+    /// Workers that call `fn` in a tight loop until stopped, counting calls whose result is
+    /// neither `a` nor `b`.
+    class spin_workers {
+      public:
+        spin_workers(std::size_t count, int (*fn)(), int a, int b) {
+            for (std::size_t i = 0; i < count; ++i) {
+                threads_.emplace_back([this, fn, a, b] {
+                    int (*volatile call)() = fn;
+                    started_.fetch_add(1);
+                    while (!stop_.load(std::memory_order_relaxed)) {
+                        const int r = call();
+                        if (r != a && r != b) {
+                            bad_.fetch_add(1);
+                        }
+                        calls_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                });
+            }
+            while (started_.load() != count) {
+                std::this_thread::yield();
+            }
+        }
+        spin_workers(const spin_workers &)                     = delete;
+        auto operator=(const spin_workers &) -> spin_workers & = delete;
+        ~spin_workers() { stop(); }
+
+        void stop() {
+            stop_.store(true);
+            for (auto &t : threads_) {
+                if (t.joinable()) {
+                    t.join();
+                }
+            }
+        }
+
+        [[nodiscard]] auto bad() const -> std::size_t { return bad_.load(); }
+        [[nodiscard]] auto calls() const -> std::size_t { return calls_.load(); }
+
+      private:
+        std::vector<std::thread> threads_;
+        std::atomic<std::size_t> started_ {0};
+        std::atomic<std::size_t> bad_ {0};
+        std::atomic<std::size_t> calls_ {0};
+        std::atomic<bool>        stop_ {false};
+    };
+
+    /// Kills the process if `done` is not set within `limit`, so a deadlock fails the test
+    /// instead of hanging the run.
+    class watchdog {
+      public:
+        explicit watchdog(std::chrono::milliseconds limit)
+            : thread_([this, limit] {
+                  const auto deadline = std::chrono::steady_clock::now() + limit;
+                  while (!done_.load()) {
+                      if (std::chrono::steady_clock::now() > deadline) {
+                          std::fputs("watchdog: deadlock, terminating\n", stderr);
+                          std::fflush(stderr);
+                          TerminateProcess(GetCurrentProcess(), 3);
+                      }
+                      std::this_thread::sleep_for(10ms);
+                  }
+              }) {}
+        watchdog(const watchdog &)                     = delete;
+        auto operator=(const watchdog &) -> watchdog & = delete;
+        ~watchdog() {
+            done_.store(true);
+            thread_.join();
+        }
+
+      private:
+        std::atomic<bool> done_ {false};
+        std::thread       thread_;
+    };
+
+    /// Instruction pointer of `t`, read while it is briefly suspended.
+    auto ip_of(HANDLE t) -> std::uintptr_t {
+        if (SuspendThread(t) == static_cast<DWORD>(-1)) {
+            return 0;
+        }
+        CONTEXT ctx {};
+        ctx.ContextFlags  = CONTEXT_CONTROL;
+        std::uintptr_t ip = 0;
+        if (GetThreadContext(t, &ctx) != 0) {
+#if defined(SHNG_ARCH_X64)
+            ip = ctx.Rip;
+#else
+            ip = ctx.Eip;
+#endif
+        }
+        ResumeThread(t);
+        return ip;
+    }
+
+    using spin_fn = int SHNG_TEST_FASTCALL(volatile std::uint8_t *);
+
+    auto SHNG_TEST_FASTCALL spin_seven(volatile std::uint8_t * /*flag*/) -> int {
+        return 7;
+    }
+
+    /// Spins while `*flag` (first argument, ecx/rcx) is zero, then returns 42:
+    ///   0: xor eax, eax
+    ///   2: cmp byte [ecx/rcx], al
+    ///   4: je 2
+    ///   6: mov eax, 42
+    ///  11: ret
+    /// The whole loop lies inside the 5 patched bytes of a rel32 hook, so a thread spinning in
+    /// it only survives the patch if it is moved into the trampoline copy, whose relocated je
+    /// loops on the same flag.
+    constexpr std::array<std::uint8_t, 12> k_spin_until_flag {
+        0x31, 0xC0, 0x38, 0x01, 0x74, 0xFC, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3};
+
+    /// Returns 5. Placed on the target's page and called from inside the freeze.
+    constexpr std::array<std::uint8_t, 6> k_ret5 {0xB8, 0x05, 0x00, 0x00, 0x00, 0xC3};
+
+    /// The default memory policy, except that every write first calls `helper`.
+    struct helper_calling_memory : default_policies::memory {
+        static inline int (*helper)()   = nullptr;
+        static inline int helper_result = 0;
+
+        static auto write(std::uintptr_t address, std::span<const std::uint8_t> bytes)
+            -> std::expected<void, error> {
+            helper_result = helper();
+            return default_policies::memory::write(address, bytes);
+        }
+    };
+} // namespace
+
+TEMPLATE_TEST_CASE("hooking a function other threads are spinning in",
+                   "[threads]",
+                   threads::win_trap,
+                   threads::win_suspend_all<>,
+                   threads::win_suspend_all<threads::enumerator::toolhelp>) {
+    auto code = test::make_code(k_split43);
+    REQUIRE(code.address() != 0);
+    auto *target = code.as<int()>();
+
+    spin_workers workers {4, target, 43, 7};
+    std::size_t  failures = 0;
+    for (int i = 0; i < 200; ++i) {
+        auto hook = inline_hook<int(), with<TestType>>::create(target, &seven);
+        if (!hook) {
+            ++failures;
+            continue;
+        }
+        hook->reset();
+    }
+    const auto calls = workers.calls();
+    workers.stop();
+
+    CHECK(failures == 0);
+    CHECK(workers.bad() == 0);
+    CHECK(calls > 0);
+    CHECK(target() == 43);
+}
+
+TEMPLATE_TEST_CASE("ip inside stolen bytes is moved to trampoline",
+                   "[threads]",
+                   threads::win_trap,
+                   threads::win_suspend_all<>,
+                   threads::win_suspend_all<threads::enumerator::toolhelp>) {
+    auto code = test::make_code(k_spin_until_flag);
+    REQUIRE(code.address() != 0);
+    auto *target = code.as<spin_fn>();
+
+    volatile std::uint8_t flag = 0;
+    std::atomic<int>      result {0};
+    std::thread           worker([&] { result.store(target(&flag)); });
+
+    // Hooking before the worker reaches the loop would send it to the destination instead.
+    const auto loop_lo  = code.address() + 2;
+    const auto loop_hi  = code.address() + 6;
+    bool       spinning = false;
+    for (int i = 0; i < 1000 && !spinning; ++i) {
+        const auto ip = ip_of(worker.native_handle());
+        spinning      = ip >= loop_lo && ip < loop_hi;
+        if (!spinning) {
+            std::this_thread::sleep_for(1ms);
+        }
+    }
+    if (!spinning) {
+        flag = 1;
+        worker.join();
+    }
+    REQUIRE(spinning);
+    // ip_of suspended the worker; under wine it takes a while to run again after ResumeThread,
+    // and win_trap only catches threads that run while the pages are trapped.
+    std::this_thread::sleep_for(50ms);
+
+    auto hook = inline_hook<spin_fn, with<TestType>>::create(target, &spin_seven);
+    // Unhooking would move the worker back, so only the enable path is exercised here.
+    REQUIRE(hook.has_value());
+    flag = 1;
+    worker.join();
+
+    CHECK(result.load() == 42);
+    CHECK(target(&flag) == 7);
+}
+
+TEMPLATE_TEST_CASE("trap policy survives target on installer page",
+                   "[threads]",
+                   threads::win_trap) {
+    std::array<std::uint8_t, 64 + k_ret5.size()> bytes {};
+    std::copy(k_ret43.begin(), k_ret43.end(), bytes.begin());
+    std::copy(k_ret5.begin(), k_ret5.end(), bytes.begin() + 64);
+    auto code = test::make_code(bytes);
+    REQUIRE(code.address() != 0);
+    auto *target = code.as<int()>();
+
+    helper_calling_memory::helper        = reinterpret_cast<int (*)()>(code.address() + 64);
+    helper_calling_memory::helper_result = 0;
+
+    using policies = with_threads<with_memory<default_policies, helper_calling_memory>, TestType>;
+    watchdog dog {30s};
+    auto     hook = inline_hook<int(), policies>::create(target, &seven);
+    REQUIRE(hook.has_value());
+    CHECK(helper_calling_memory::helper_result == 5);
+    CHECK(target() == 7);
+    hook->reset();
+    CHECK(target() == 43);
+}
+
+TEMPLATE_TEST_CASE("suspend_all no deadlock with heap-hammering threads",
+                   "[threads]",
+                   threads::win_suspend_all<>,
+                   threads::win_suspend_all<threads::enumerator::toolhelp>) {
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    auto *target = code.as<int()>();
+
+    std::atomic<bool>        stop {false};
+    std::vector<std::thread> hammers;
+    for (int i = 0; i < 4; ++i) {
+        hammers.emplace_back([&stop, i] {
+            const HANDLE heap = GetProcessHeap();
+            std::size_t  size = 16 + static_cast<std::size_t>(i) * 8;
+            while (!stop.load(std::memory_order_relaxed)) {
+                void *p = HeapAlloc(heap, 0, size);
+                if (p != nullptr) {
+                    HeapFree(heap, 0, p);
+                }
+                size = size % 4096 + 24;
+            }
+        });
+    }
+
+    const auto  start    = std::chrono::steady_clock::now();
+    std::size_t failures = 0;
+    // No watchdog: a deadlocked freeze would leave it suspended too.
+    for (int i = 0; i < 100; ++i) {
+        auto hook = inline_hook<int(), with<TestType>>::create(target, &seven);
+        if (!hook || target() != 7) {
+            ++failures;
+        }
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    stop.store(true);
+    for (auto &t : hammers) {
+        t.join();
+    }
+
+    CHECK(failures == 0);
+    CHECK(elapsed < 30s);
+}
+
+TEMPLATE_TEST_CASE("concurrent installs from two threads",
+                   "[threads]",
+                   threads::win_trap,
+                   threads::win_suspend_all<>,
+                   threads::win_suspend_all<threads::enumerator::toolhelp>) {
+    std::array<test::code_buffer, 2> code {test::make_code(k_ret43), test::make_code(k_ret43)};
+    REQUIRE(code[0].address() != 0);
+    REQUIRE(code[1].address() != 0);
+
+    std::array<std::atomic<int>, 2> ok {};
+    std::atomic<int>                ready {0};
+    auto                            run = [&](std::size_t k) {
+        auto *target = code[k].as<int()>();
+        ready.fetch_add(1);
+        while (ready.load() != 2) {
+            std::this_thread::yield();
+        }
+        for (int i = 0; i < 100; ++i) {
+            auto hook = inline_hook<int(), with<TestType>>::create(target, &seven);
+            if (hook && target() == 7) {
+                hook->reset();
+                if (target() == 43) {
+                    ok[k].fetch_add(1);
+                }
+            }
+        }
+    };
+
+    {
+        watchdog    dog {30s};
+        std::thread a(run, 0);
+        std::thread b(run, 1);
+        a.join();
+        b.join();
+    }
+    CHECK(ok[0].load() == 100);
+    CHECK(ok[1].load() == 100);
+}
