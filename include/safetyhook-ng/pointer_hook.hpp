@@ -47,14 +47,15 @@ namespace shng {
                     slot % std::atomic_ref<std::uintptr_t>::required_alignment != 0) {
                     return make_error(errc::invalid_argument, slot);
                 }
+                const auto original = slot_load(slot, sizeof(std::uintptr_t));
+                if (!original) {
+                    return std::unexpected {original.error()};
+                }
                 basic_pointer_hook hook;
-                hook.s_ = state {
-                    .slot = slot,
-                    .original =
-                        std::atomic_ref<std::uintptr_t> {*reinterpret_cast<std::uintptr_t *>(slot)}
-                            .load(std::memory_order_acquire),
-                    .destination = destination,
-                    .enabled     = false};
+                hook.s_ = state {.slot        = slot,
+                                 .original    = *original,
+                                 .destination = destination,
+                                 .enabled     = false};
                 if (!o.start_disabled) {
                     if (auto r = hook.enable(); !r) {
                         return std::unexpected {r.error()};
@@ -159,9 +160,9 @@ namespace shng {
 
             /// Hooks the function pointer at `slot` so it holds `destination`, recording the
             /// value it held as original(). Unless `o.start_disabled`, the hook is then enabled.
-            /// Fails with errc::invalid_argument for a null slot or destination, or a slot not
-            /// aligned to a pointer, and with the memory policy's error if the slot's page
-            /// cannot be made writable.
+            /// Fails with errc::invalid_argument for a null slot or destination, a slot not
+            /// aligned to a pointer or one that is not mapped and readable, and with the memory
+            /// policy's error if the slot's page cannot be made writable.
             [[nodiscard]] static auto
                 create(fn_type *slot, fn_type destination, const options &o = {})
                     -> std::expected<Derived, error> {

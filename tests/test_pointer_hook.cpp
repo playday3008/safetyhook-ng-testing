@@ -2,16 +2,19 @@
 #include <cstdint>
 #include <cstring>
 
+#include <expected>
 #include <span>
 #include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <safetyhook-ng/detail/slot.hpp>
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/os.hpp>
 #include <safetyhook-ng/pointer_hook.hpp>
 #include <safetyhook-ng/policy/default_policies.hpp>
+#include <safetyhook-ng/policy/memory.hpp>
 #include <safetyhook-ng/policy/observer.hpp>
 
 #if defined(_MSC_VER)
@@ -182,6 +185,65 @@ TEST_CASE("misaligned slot is rejected", "[pointer]") {
     auto h = pointer_hook<int(int)>::create(static_cast<void *>(&storage[1]), &times_ten);
     REQUIRE_FALSE(h.has_value());
     CHECK(h.error().code == errc::invalid_argument);
+}
+
+TEST_CASE("unmapped slot is rejected", "[pointer]") {
+    const std::size_t page = os::info().page_size;
+    auto              base = os::allocate(page, os::access::read | os::access::write);
+    REQUIRE(base.has_value());
+    os::free(*base, page);
+    auto h = pointer_hook<int(int)>::create(reinterpret_cast<void *>(*base), &times_ten);
+    REQUIRE_FALSE(h.has_value());
+    CHECK(h.error().code == errc::invalid_argument);
+}
+
+TEST_CASE("no-access slot is rejected and left alone", "[pointer]") {
+    const std::size_t page = os::info().page_size;
+    auto              base = os::allocate(page, os::access::read | os::access::write);
+    REQUIRE(base.has_value());
+    auto *slot = reinterpret_cast<fn_t *>(*base);
+    *slot      = &add_one;
+    REQUIRE(default_policies::memory::protect(*base, page, os::access::none).has_value());
+    auto h = pointer_hook<int(int)>::create(slot, &times_ten);
+    REQUIRE_FALSE(h.has_value());
+    CHECK(h.error().code == errc::invalid_argument);
+    CHECK(prot_at(*base) == os::access::none);
+    REQUIRE(default_policies::memory::protect(*base, page, os::access::read).has_value());
+    CHECK(*slot == &add_one);
+    os::free(*base, page);
+}
+
+TEST_CASE("slot_cas32 swaps one 4-byte word", "[pointer]") {
+    auto protect = [](std::uintptr_t address,
+                      std::size_t    size,
+                      os::access     prot) -> std::expected<memory::restore_token, error> {
+        return default_policies::memory::protect(address, size, prot);
+    };
+    auto restore = [](const memory::restore_token &token) -> void {
+        default_policies::memory::restore(token);
+    };
+    const detail::slot_io io {.protect = protect, .restore = restore};
+
+    // Word 1 is 4-byte aligned but, on x64, not pointer aligned.
+    alignas(8) std::uint32_t words[3] {0x11111111U, 0x22222222U, 0x33333333U};
+    const auto               slot = reinterpret_cast<std::uintptr_t>(&words[1]);
+
+    auto swapped = detail::slot_cas32(slot, 0x22222222U, 0xAABBCCDDU, io);
+    REQUIRE(swapped.has_value());
+    CHECK(*swapped);
+    CHECK(words[0] == 0x11111111U);
+    CHECK(words[1] == 0xAABBCCDDU);
+    CHECK(words[2] == 0x33333333U);
+
+    auto stale = detail::slot_cas32(slot, 0x22222222U, 0x44444444U, io);
+    REQUIRE(stale.has_value());
+    CHECK_FALSE(*stale);
+    CHECK(words[1] == 0xAABBCCDDU);
+
+    auto misaligned = detail::slot_cas32(slot + 2, 0U, 1U, io);
+    REQUIRE_FALSE(misaligned.has_value());
+    CHECK(misaligned.error().code == errc::invalid_argument);
+    CHECK(words[1] == 0xAABBCCDDU);
 }
 
 TEST_CASE("null slot or destination is rejected", "[pointer]") {

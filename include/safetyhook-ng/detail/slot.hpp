@@ -21,6 +21,13 @@ namespace shng::detail {
         function_ref<void(const memory::restore_token &)> restore;
     };
 
+    /// Reads the `width`-byte word at `slot`, 4 or the size of a pointer, with an acquire load.
+    /// Fails with errc::invalid_argument for a null slot, another width, a slot not aligned to
+    /// `width`, or one that is not in a mapped, readable region, and with the query error if the
+    /// region cannot be queried.
+    SHNG_API auto slot_load(std::uintptr_t slot, std::size_t width)
+        -> std::expected<std::uintptr_t, error>;
+
     /// Writes `desired` into the pointer-sized word at `slot` if it holds `expected`, with a
     /// release compare-exchange. The page gains read and write access through `io.protect` for
     /// the exchange, and `io.restore` puts its protection back. Returns true if the slot was

@@ -1,3 +1,4 @@
+#include <cstddef>
 #include <cstdint>
 
 #include <atomic>
@@ -39,6 +40,28 @@ namespace shng::detail {
             return swapped;
         }
     } // namespace
+
+    auto slot_load(std::uintptr_t slot, std::size_t width) -> std::expected<std::uintptr_t, error> {
+        if (slot == 0 || (width != sizeof(std::uint32_t) && width != sizeof(std::uintptr_t)) ||
+            slot % width != 0) {
+            return make_error(errc::invalid_argument, slot);
+        }
+        const auto region = os::query(slot);
+        if (!region) {
+            return std::unexpected {region.error()};
+        }
+        // A naturally aligned word never crosses a page, so the region holding its first byte
+        // holds all of it.
+        if (region->free || !os::has(region->prot, os::access::read)) {
+            return make_error(errc::invalid_argument, slot);
+        }
+        if (width == sizeof(std::uint32_t)) {
+            return std::atomic_ref<std::uint32_t> {*reinterpret_cast<std::uint32_t *>(slot)}.load(
+                std::memory_order_acquire);
+        }
+        return std::atomic_ref<std::uintptr_t> {*reinterpret_cast<std::uintptr_t *>(slot)}.load(
+            std::memory_order_acquire);
+    }
 
     auto slot_cas(std::uintptr_t slot,
                   std::uintptr_t expected,
