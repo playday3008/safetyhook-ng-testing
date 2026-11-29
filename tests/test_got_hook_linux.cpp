@@ -25,6 +25,10 @@ namespace {
         return 777;
     }
 
+    auto fake_value() -> int {
+        return 99;
+    }
+
     // The raw syscalls bypass every GOT, so they give the real answers while a hook is installed.
     auto real_pid() -> pid_t {
         return static_cast<pid_t>(::syscall(SYS_getpid));
@@ -139,4 +143,96 @@ TEST_CASE("missing symbol gives errc::invalid_argument", "[got]") {
     const auto hook = got_hook<pid_t()>::create(*exe, "shng_no_such_import", &fake_getpid);
     REQUIRE_FALSE(hook);
     CHECK(hook.error().code == errc::invalid_argument);
+}
+
+TEST_CASE("lazy slot of an RTLD_LOCAL module resolves through its dependencies", "[got]") {
+    void *lib = ::dlopen(SHNG_TEST_GOT_DEP_USER_LIB, RTLD_LAZY | RTLD_LOCAL);
+    REQUIRE(lib != nullptr);
+    auto *const call = reinterpret_cast<int (*)()>(::dlsym(lib, "got_dep_user_call"));
+    REQUIRE(call != nullptr);
+    // Found through the library's own handle, which searches its dependency, but not globally.
+    const auto real = reinterpret_cast<std::uintptr_t>(::dlsym(lib, "got_dep_value"));
+    REQUIRE(real != 0);
+    REQUIRE(::dlsym(RTLD_DEFAULT, "got_dep_value") == nullptr);
+
+    const auto base = elf::module_base(SHNG_TEST_GOT_DEP_USER_NAME);
+    REQUIRE(base);
+    const auto found = elf::find_got(*base, "got_dep_value");
+    REQUIRE(found);
+    REQUIRE(found->count == 1);
+    void **const slot = found->slots.at(0);
+    const auto   stub = load(slot);
+    REQUIRE(stub != real);
+
+    {
+        auto hook = got_hook<int()>::create(*base, "got_dep_value", &fake_value);
+        REQUIRE(hook);
+        CHECK(reinterpret_cast<std::uintptr_t>(hook->original()) == real);
+        CHECK(call() == 99);
+        CHECK(hook->original()() == 21);
+        CHECK(load(slot) == reinterpret_cast<std::uintptr_t>(&fake_value));
+        hook->reset();
+        CHECK(load(slot) == stub);
+    }
+    CHECK(call() == 21);
+
+    // A suffix matches whole path components only.
+    CHECK(elf::module_base(SHNG_TEST_GOT_DEP_NAME));
+    const auto partial = elf::module_base("dep.so");
+    REQUIRE_FALSE(partial);
+    CHECK(partial.error().code == errc::invalid_argument);
+
+    ::dlclose(lib);
+}
+
+TEST_CASE("bound slot of an RTLD_LOCAL module calling its own export", "[got]") {
+    void *lib = ::dlopen(SHNG_TEST_GOT_SELF_NOW_LIB, RTLD_LAZY | RTLD_LOCAL);
+    REQUIRE(lib != nullptr);
+    auto *const call = reinterpret_cast<int (*)()>(::dlsym(lib, "got_self_now_call"));
+    REQUIRE(call != nullptr);
+    const auto real = reinterpret_cast<std::uintptr_t>(::dlsym(lib, "got_self_value"));
+    REQUIRE(real != 0);
+    REQUIRE(::dlsym(RTLD_DEFAULT, "got_self_value") == nullptr);
+
+    const auto base = elf::module_base(SHNG_TEST_GOT_SELF_NOW_NAME);
+    REQUIRE(base);
+    const auto found = elf::find_got(*base, "got_self_value");
+    REQUIRE(found);
+    REQUIRE(found->count == 1);
+    void **const slot = found->slots.at(0);
+    // BIND_NOW: bound at load, to an address inside the library itself.
+    REQUIRE(load(slot) == real);
+
+    {
+        auto hook = got_hook<int()>::create(*base, "got_self_value", &fake_value);
+        REQUIRE(hook);
+        CHECK(reinterpret_cast<std::uintptr_t>(hook->original()) == real);
+        CHECK(call() == 99);
+        CHECK(hook->original()() == 33);
+    }
+    CHECK(load(slot) == real);
+    CHECK(call() == 33);
+    ::dlclose(lib);
+}
+
+TEST_CASE("destination equal to the original is rejected", "[got]") {
+    const auto exe = elf::module_base(nullptr);
+    REQUIRE(exe);
+    const auto found = elf::find_got(*exe, "getpid");
+    REQUIRE(found);
+    std::array<std::uintptr_t, elf::max_got_slots> before {};
+    for (std::size_t i = 0; i < found->count; ++i) {
+        before.at(i) = load(found->slots.at(i));
+    }
+
+    // The real getpid, as a destination that would call itself through original().
+    auto *const real = reinterpret_cast<pid_t (*)()>(::dlsym(RTLD_DEFAULT, "getpid"));
+    REQUIRE(real != nullptr);
+    const auto hook = got_hook<pid_t()>::create(*exe, "getpid", real);
+    REQUIRE_FALSE(hook);
+    CHECK(hook.error().code == errc::invalid_argument);
+    for (std::size_t i = 0; i < found->count; ++i) {
+        CHECK(load(found->slots.at(i)) == before.at(i));
+    }
+    CHECK(::getpid() == real_pid());
 }

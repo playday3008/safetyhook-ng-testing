@@ -23,7 +23,11 @@ namespace shng::detail::elf {
     /// A loaded module, copied out of dl_iterate_phdr.
     struct module_view {
         /// The load bias (l_addr): what is added to a link-time address.
-        std::uintptr_t                    bias {};
+        std::uintptr_t bias {};
+        /// dlpi_name: the path the module was loaded from, empty for the main executable.
+        const char *name {};
+        /// True for the main executable, the first entry dl_iterate_phdr reports.
+        bool                              main {};
         std::uintptr_t                    dynamic {};
         std::size_t                       dynamic_size {};
         std::array<segment, max_segments> segments {};

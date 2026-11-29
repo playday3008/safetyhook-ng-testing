@@ -28,16 +28,21 @@ namespace shng::elf {
     struct got_slots {
         /// The first `count` entries are the slots, in relocation-table order.
         std::array<void **, max_got_slots> slots {};
-        std::uint8_t                       count {};
+        /// True for a slot whose value at lookup is the bound target: one a GLOB_DAT
+        /// relocation names, or any slot of a module bound at load (DT_BIND_NOW, DF_BIND_NOW
+        /// or DF_1_NOW). Any other slot may still point at a lazy binding's PLT stub.
+        std::array<bool, max_got_slots> resolved {};
+        std::uint8_t                    count {};
         /// The symbol's NUL-terminated name in the module's dynamic string table.
         const char *name {};
     };
 
     /// Start of the lowest loaded segment, rounded down to a page, of the first loaded module
-    /// whose path ends with `path_suffix`, or of the main executable for nullptr. For a PIE
-    /// or a shared object that is where its ELF header is mapped. Walks the loader's module
-    /// list with dl_iterate_phdr, so it must not be called while threads are frozen. Fails
-    /// with errc::invalid_argument if no loaded module matches.
+    /// whose path ends with `path_suffix` on a component boundary ("b.so" matches "/x/b.so"
+    /// but not "/x/libb.so"), or of the main executable for nullptr. For a PIE or a shared
+    /// object that is where its ELF header is mapped. Walks the loader's module list with
+    /// dl_iterate_phdr, so it must not be called while threads are frozen. Fails with
+    /// errc::invalid_argument for an empty suffix or if no loaded module matches.
     SHNG_API auto module_base(const char *path_suffix = nullptr)
         -> std::expected<std::uintptr_t, error>;
 
@@ -54,13 +59,16 @@ namespace shng::elf {
 } // namespace shng::elf
 
 namespace shng::detail {
-    /// What got_hook::original() calls: the first nonzero entry of `values` that lies outside
-    /// the loaded segments of the module containing `module`, else dlsym(RTLD_DEFAULT, name).
-    /// A value inside the module is a lazy binding's PLT stub, and calling it would resolve
-    /// the symbol again and write the result over the hook. Fails with errc::invalid_argument
-    /// if `module` is in no loaded module or dlsym finds nothing.
+    /// What got_hook::original() calls. `values[i]` is the value of `found.slots[i]`. The
+    /// first nonzero value that is resolved (see elf::got_slots::resolved) or lies outside the
+    /// loaded segments of the module containing `module` is taken as is. Otherwise every
+    /// value may be a lazy binding's PLT stub, which must not be called because it would
+    /// resolve the symbol again and write the result over the hook, so `found.name` is looked
+    /// up with dlsym(RTLD_DEFAULT), then with dlsym on the module's own handle, which also
+    /// finds what a module loaded with RTLD_LOCAL imports from its dependencies. Fails with
+    /// errc::invalid_argument if `module` is in no loaded module or neither lookup finds it.
     SHNG_API auto got_original(std::uintptr_t                  module,
-                               const char                     *name,
+                               const shng::elf::got_slots     &found,
                                std::span<const std::uintptr_t> values)
         -> std::expected<std::uintptr_t, error>;
 } // namespace shng::detail
@@ -72,11 +80,13 @@ namespace shng {
     /// other modules keep their own slots. `Sig` is a function type, with any calling
     /// convention.
     ///
-    /// original() is the function the slots led to: a slot's value when it points outside the
-    /// module, else dlsym(RTLD_DEFAULT, symbol). The fallback covers a lazily bound slot that
-    /// still points at the module's PLT stub, which must not be called because resolving
-    /// through it would overwrite the hook. With symbol versions or interposition, dlsym's
-    /// answer can differ from the one the dynamic linker would have bound.
+    /// original() is the function the slots led to: a slot's value when it is already bound
+    /// (a GLOB_DAT slot, any slot of a BIND_NOW module, or a value outside the module), else
+    /// dlsym(RTLD_DEFAULT, symbol), else dlsym on the module's own handle. The fallback covers
+    /// a lazily bound slot that still points at the module's PLT stub, which must not be
+    /// called because resolving through it would overwrite the hook. With symbol versions or
+    /// interposition, dlsym's answer can differ from the one the dynamic linker would have
+    /// bound.
     ///
     /// Lifetime: move-only; destroying or resetting the hook disables it. The module must stay
     /// loaded while the hook is enabled. A thread that loaded the destination from a slot
@@ -94,7 +104,10 @@ namespace shng {
     /// compare-exchange between P::memory::protect and P::memory::restore, so a concurrent
     /// caller sees either the old or the new pointer; with several slots, callers can see some
     /// patched and others not while enable or disable runs. A read-only GOT (full RELRO) is
-    /// made writable for the write and has the same protection afterwards. create walks the
+    /// made writable for the write and has the same protection afterwards. A thread already
+    /// inside the dynamic linker's lazy resolver for a slot can write the resolved address
+    /// over a hook installed meanwhile; this is inherent to hooking a lazy GOT, so prefer
+    /// BIND_NOW modules or hook before the symbol's first call. create walks the
     /// loader's module list and may call dlsym, so it must not run while threads are frozen.
     /// A hook object itself is not thread-safe.
     template<class Sig, policy_pack P = default_policies>
@@ -127,8 +140,9 @@ namespace shng {
         /// hold `destination`. Unless `o.start_disabled`, every slot is then swapped, all or
         /// nothing: if one cannot be written, the ones already swapped are put back. Fails
         /// with errc::invalid_argument for a null destination, with elf::find_got's error,
-        /// with errc::invalid_argument if original() cannot be resolved, and with the memory
-        /// policy's error if a slot's page cannot be made writable.
+        /// with errc::invalid_argument if original() cannot be resolved or is `destination`
+        /// itself (calling original() from the destination would recurse forever), and with the
+        /// memory policy's error if a slot's page cannot be made writable.
         [[nodiscard]] static auto create(std::uintptr_t   module,
                                          std::string_view symbol,
                                          fn_type          destination,
@@ -157,9 +171,12 @@ namespace shng {
                 hook.count_       = static_cast<std::uint8_t>(i + 1);
             }
             const auto original =
-                detail::got_original(module, found->name, std::span {values.data(), hook.count_});
+                detail::got_original(module, *found, std::span {values.data(), hook.count_});
             if (!original) {
                 return std::unexpected {original.error()};
+            }
+            if (*original == reinterpret_cast<std::uintptr_t>(destination)) {
+                return make_error(errc::invalid_argument, *original);
             }
             hook.original_ = *original;
 

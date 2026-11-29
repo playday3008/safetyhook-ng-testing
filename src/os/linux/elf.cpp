@@ -23,12 +23,14 @@ namespace shng::detail::elf {
             std::uintptr_t page_mask;
             module_view   *out;
             bool           found;
+            /// Entries seen so far; the first one is the main executable.
+            std::size_t index;
         };
 
         /// Fills `out` from one dl_iterate_phdr entry; false if it has no PT_LOAD segment.
         auto describe(const dl_phdr_info &info, std::uintptr_t page_mask, module_view &out)
             -> bool {
-            out = module_view {.bias = info.dlpi_addr};
+            out = module_view {.bias = info.dlpi_addr, .name = info.dlpi_name};
             const std::span phdrs {info.dlpi_phdr, info.dlpi_phnum};
             for (const auto &ph : phdrs) {
                 if (ph.p_type == PT_LOAD && out.segment_count < max_segments) {
@@ -65,15 +67,18 @@ namespace shng::detail::elf {
         find_request req {.address   = address,
                           .page_mask = page_mask(),
                           .out       = &view,
-                          .found     = false};
+                          .found     = false,
+                          .index     = 0};
         // Runs under the loader lock, so it only copies; os::query runs after it returns.
         ::dl_iterate_phdr(
             [](dl_phdr_info *info, std::size_t /*size*/, void *data) -> int {
-                auto       &r = *static_cast<find_request *>(data);
+                auto       &r     = *static_cast<find_request *>(data);
+                const bool  first = r.index++ == 0;
                 module_view m {};
                 if (!describe(*info, r.page_mask, m)) {
                     return 0;
                 }
+                m.main = first;
                 for (std::size_t i = 0; i < m.segment_count; ++i) {
                     if (r.address >= m.segments.at(i).start && r.address < m.segments.at(i).end) {
                         *r.out  = m;
@@ -166,6 +171,8 @@ namespace shng::elf {
             std::size_t    syment {sizeof(ElfW(Sym))};
             std::uintptr_t strtab {};
             std::size_t    strsz {};
+            /// DT_BIND_NOW, DF_BIND_NOW or DF_1_NOW: every slot was bound at load.
+            bool bind_now {};
         };
 
         auto read_dynamic(const de::module_view &m) -> std::expected<dynamic_info, error> {
@@ -212,12 +219,22 @@ namespace shng::elf {
                     case DT_STRSZ:
                         d.strsz = v;
                         break;
+                    case DT_BIND_NOW:
+                        d.bind_now = true;
+                        break;
+                    case DT_FLAGS:
+                        d.bind_now = d.bind_now || (v & DF_BIND_NOW) != 0;
+                        break;
+                    case DT_FLAGS_1:
+                        d.bind_now = d.bind_now || (v & DF_1_NOW) != 0;
+                        break;
                     default:
                         break;
                 }
             }
             if (d.symtab == 0 || d.strtab == 0 || d.strsz == 0 || d.syment < sizeof(ElfW(Sym)) ||
-                d.relent != sizeof(reloc_t) ||
+                d.relent != sizeof(reloc_t) || (d.jmprel == 0 && d.pltrelsz != 0) ||
+                (d.rel == 0 && d.relsz != 0) ||
                 (d.jmprel != 0 && d.pltrel != static_cast<std::uintptr_t>(reloc_table))) {
                 return make_error(errc::invalid_argument, m.dynamic);
             }
@@ -253,8 +270,10 @@ namespace shng::elf {
         }
 
         /// Adds the slot at link-time address `offset` to `out` unless it is there already.
-        auto add_slot(const de::module_view &m, std::uintptr_t offset, got_slots &out)
-            -> std::expected<void, error> {
+        /// `resolved` is ORed into the slot's got_slots::resolved flag.
+        auto
+            add_slot(const de::module_view &m, std::uintptr_t offset, bool resolved, got_slots &out)
+                -> std::expected<void, error> {
             const std::uintptr_t slot = m.bias + offset;
             if (slot % alignof(void *) != 0 || !de::contains(m, slot, sizeof(void *), true)) {
                 return make_error(errc::invalid_argument, slot);
@@ -262,13 +281,15 @@ namespace shng::elf {
             auto *const p = reinterpret_cast<void **>(slot);
             for (std::size_t i = 0; i < out.count; ++i) {
                 if (out.slots.at(i) == p) {
+                    out.resolved.at(i) = out.resolved.at(i) || resolved;
                     return {};
                 }
             }
             if (out.count == max_got_slots) {
                 return make_error(errc::not_enough_space, slot);
             }
-            out.slots.at(out.count++) = p;
+            out.resolved.at(out.count) = resolved;
+            out.slots.at(out.count++)  = p;
             return {};
         }
 
@@ -301,7 +322,9 @@ namespace shng::elf {
                 if (*name == nullptr) {
                     continue;
                 }
-                if (auto added = add_slot(m, r.r_offset, out); !added) {
+                // A GLOB_DAT slot is always bound at load; a JUMP_SLOT may still be lazy.
+                const bool resolved = type == glob_dat || d.bind_now;
+                if (auto added = add_slot(m, r.r_offset, resolved, out); !added) {
                     return added;
                 }
                 out.name = *name;
@@ -317,13 +340,23 @@ namespace shng::elf {
     } // namespace
 
     auto module_base(const char *path_suffix) -> std::expected<std::uintptr_t, error> {
+        if (path_suffix != nullptr && *path_suffix == '\0') {
+            return make_error(errc::invalid_argument);
+        }
         base_request req {.suffix = path_suffix, .page_mask = de::page_mask(), .base = 0};
         ::dl_iterate_phdr(
             [](dl_phdr_info *info, std::size_t /*size*/, void *data) -> int {
                 auto &r = *static_cast<base_request *>(data);
                 if (r.suffix != nullptr) {
                     const std::string_view name {info->dlpi_name != nullptr ? info->dlpi_name : ""};
-                    if (!name.ends_with(r.suffix)) {
+                    const std::string_view suffix {r.suffix};
+                    if (!name.ends_with(suffix)) {
+                        return 0;
+                    }
+                    // Only whole path components match, so "b.so" does not find "libb.so".
+                    const std::size_t cut = name.size() - suffix.size();
+                    if (cut != 0 && !name.substr(0, cut).ends_with('/') &&
+                        !suffix.starts_with('/')) {
                         return 0;
                     }
                 }
@@ -373,21 +406,43 @@ namespace shng::elf {
 } // namespace shng::elf
 
 namespace shng::detail {
+    namespace {
+        /// Looks `name` up from the module's own handle, which also searches its dependencies,
+        /// so it finds what a module loaded with RTLD_LOCAL imports.
+        auto module_dlsym(const elf::module_view &m, const char *name) -> void * {
+            void *const handle = ::dlopen(m.main ? nullptr : m.name, RTLD_LAZY | RTLD_NOLOAD);
+            if (handle == nullptr) {
+                return nullptr;
+            }
+            void *const sym = ::dlsym(handle, name);
+            ::dlclose(handle);
+            return sym;
+        }
+    } // namespace
+
     auto got_original(std::uintptr_t                  module,
-                      const char                     *name,
+                      const shng::elf::got_slots     &found,
                       std::span<const std::uintptr_t> values)
         -> std::expected<std::uintptr_t, error> {
         const auto m = elf::find_module(module);
         if (!m) {
             return std::unexpected {m.error()};
         }
-        for (const auto v : values) {
-            if (v != 0 && !elf::contains(*m, v, 1, false)) {
+        std::size_t i = 0;
+        for (const auto v : values.first(std::min<std::size_t>(values.size(), found.count))) {
+            if (v != 0 && (found.resolved.at(i) || !elf::contains(*m, v, 1, false))) {
                 return v;
             }
+            ++i;
+        }
+        if (found.name == nullptr) {
+            return make_error(errc::invalid_argument, module);
         }
         // Only called from got_hook::create, never while threads are frozen.
-        void *const sym = name != nullptr ? ::dlsym(RTLD_DEFAULT, name) : nullptr;
+        void *sym = ::dlsym(RTLD_DEFAULT, found.name);
+        if (sym == nullptr) {
+            sym = module_dlsym(*m, found.name);
+        }
         if (sym == nullptr) {
             return make_error(errc::invalid_argument, module);
         }
