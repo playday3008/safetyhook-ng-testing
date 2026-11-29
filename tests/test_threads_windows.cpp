@@ -200,6 +200,45 @@ namespace {
             return default_policies::memory::write(address, bytes);
         }
     };
+
+    volatile int g_image_base = 40;
+
+    /// Lives in the test image, which holds this library and the memory policy, so win_trap
+    /// never traps its page.
+    __declspec(noinline) auto image_43() -> int {
+        return g_image_base + 3;
+    }
+
+    int (*volatile g_image_43)() = &image_43;
+
+    /// The default memory policy, except that every write first checks that a worker thread is
+    /// frozen and that the page holding `watch` is still executable, which it is not while
+    /// win_trap traps it.
+    struct observing_memory : default_policies::memory {
+        static inline std::uintptr_t                    watch       = 0;
+        static inline const std::atomic<std::uint64_t> *spins       = nullptr;
+        static inline bool                              frozen      = false;
+        static inline bool                              watch_execs = false;
+        static inline int                               writes      = 0;
+
+        static auto write(std::uintptr_t address, std::span<const std::uint8_t> bytes)
+            -> std::expected<void, error> {
+            ++writes;
+            const std::uint64_t before = spins->load();
+            const auto          until  = std::chrono::steady_clock::now() + 30ms;
+            while (std::chrono::steady_clock::now() < until) {
+                YieldProcessor();
+            }
+            frozen = spins->load() == before;
+            MEMORY_BASIC_INFORMATION mbi {};
+            constexpr DWORD k_exec = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                                     PAGE_EXECUTE_WRITECOPY;
+            watch_execs = VirtualQuery(reinterpret_cast<const void *>(watch), &mbi, sizeof(mbi)) !=
+                              0 &&
+                          (mbi.Protect & k_exec) != 0;
+            return default_policies::memory::write(address, bytes);
+        }
+    };
 } // namespace
 
 TEMPLATE_TEST_CASE("hooking a function other threads are spinning in",
@@ -484,6 +523,59 @@ TEST_CASE("win_trap fails cleanly when the freeze times out - threads", "[thread
     CHECK(hook.error().code == errc::thread_freeze_failed);
     CHECK(std::ranges::equal(std::span {code.as<const std::uint8_t>(), k_ret43.size()}, k_ret43));
     CHECK(target() == 43);
+}
+
+// Catch2's assertion macros count as branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("win_trap freezes everything when the target page cannot be trapped - threads",
+          "[threads]") {
+    std::atomic<std::uint64_t> spins {0};
+    std::atomic<bool>          stop {false};
+    std::thread                worker([&] -> void {
+        while (!stop.load(std::memory_order_relaxed)) {
+            spins.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    while (spins.load() == 0) {
+        std::this_thread::yield();
+    }
+    observing_memory::spins  = &spins;
+    observing_memory::writes = 0;
+
+    using policies =
+        with_threads<with_memory<default_policies, observing_memory>, threads::win_trap>;
+    options o;
+    o.start_disabled = true;
+    auto hook        = inline_hook<int(), policies>::create(&image_43, &seven, o);
+    REQUIRE(hook.has_value());
+    observing_memory::watch = reinterpret_cast<std::uintptr_t>(hook->original());
+
+    observing_memory::frozen      = false;
+    observing_memory::watch_execs = false;
+    const bool enabled            = hook->enable().has_value();
+    const bool enable_frozen      = observing_memory::frozen;
+    const bool enable_execs       = observing_memory::watch_execs;
+    const int  hooked             = g_image_43();
+
+    observing_memory::frozen      = false;
+    observing_memory::watch_execs = false;
+    const bool disabled           = hook->disable().has_value();
+    const bool disable_frozen     = observing_memory::frozen;
+    const bool disable_execs      = observing_memory::watch_execs;
+    const int  unhooked           = g_image_43();
+
+    stop.store(true);
+    worker.join();
+
+    CHECK(observing_memory::writes == 2);
+    CHECK(enabled);
+    CHECK(enable_frozen);
+    CHECK(enable_execs);
+    CHECK(hooked == 7);
+    CHECK(disabled);
+    CHECK(disable_frozen);
+    CHECK(disable_execs);
+    CHECK(unhooked == 43);
 }
 
 // Catch2's assertion macros count as branches.

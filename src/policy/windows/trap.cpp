@@ -643,9 +643,10 @@ namespace shng::detail {
                               module_of(reinterpret_cast<const void *>(&on_exception)),
                               module_of(reinterpret_cast<const void *>(restore))}};
         // A thread running through patched bytes on a page that cannot be trapped would never
-        // fault, so such an install freezes every thread instead.
+        // fault, so such a write freezes every thread instead. The patched bytes are at `from`
+        // when hooking and at `to` when unhooking, so both are checked.
         if (std::ranges::any_of(maps, [&](const threads::ip_map &m) -> bool {
-                return ex.contains(m.from & mask);
+                return ex.contains(m.from & mask) || ex.contains(m.to & mask);
             })) {
             return win_suspend_all_run(maps, fn, o, threads::enumerator::nt_get_next_thread);
         }

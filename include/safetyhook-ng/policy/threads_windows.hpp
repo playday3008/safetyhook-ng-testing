@@ -66,8 +66,8 @@ namespace shng::threads {
     /// the trap has ended, beyond a grace period sized from the dispatch delays seen so far, is
     /// retried without a remap, so that thread can run patched or freed bytes. Pages of ntdll,
     /// of the module holding this library and of the module holding the memory policy are never
-    /// trapped, since the fault path runs their code; an install with a `from` address on such
-    /// a page runs as win_suspend_all instead.
+    /// trapped, since the fault path runs their code; a write with a `from` or `to` address on
+    /// such a page (hooking or unhooking a function there) runs as win_suspend_all instead.
     ///
     /// Every wait of the installer is bounded: the one for the freeze lock by
     /// options::lock_timeout_ms, the others by options::freeze_timeout_ms. If the freeze lock
