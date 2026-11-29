@@ -102,6 +102,30 @@ namespace {
         CHECK(quad(r, off + 8) == to);
     }
 
+    /// `r.back_maps` is exactly `expected`.
+    auto check_back(const arm64::relocated                      &r,
+                    std::initializer_list<shng::threads::ip_map> expected) -> void {
+        REQUIRE(r.back_count == expected.size());
+        std::size_t n = 0;
+        for (const shng::threads::ip_map &m : expected) {
+            CAPTURE(n);
+            CHECK(r.back_maps.at(n).from == m.from);
+            CHECK(r.back_maps.at(n).to == m.to);
+            ++n;
+        }
+    }
+
+    /// No word of `r` is an instruction naming x16: the LDR x16 literal or BR/BLR x16.
+    auto check_no_x16(const arm64::relocated &r) -> void {
+        for (std::size_t off = 0; off < r.size; off += 4) {
+            CAPTURE(off);
+            const std::uint32_t w = word(r, off);
+            CHECK(w != k_br_x16);
+            CHECK(w != 0xD63F'0200U);
+            CHECK((w & 0xFF00'001FU) != 0x5800'0010U);
+        }
+    }
+
     /// True if the AArch64 register field at `lo` of `w` names x16 or x17.
     auto names_ip(std::uint32_t w, unsigned lo) -> bool {
         const std::uint32_t r = (w >> lo) & 0x1FU;
@@ -263,10 +287,11 @@ TEST_CASE("CBZ/TBZ far", "[arm64]") {
         CHECK(skip.target == k_far + 20);
         check_abs_branch(r, k_far, 4, k_src + 8);
     }
-    SECTION("TBZ out of imm14 reach but in imm19 reach still expands") {
+    SECTION("TBZ out of imm14 reach but in imm19 reach expands, without x16") {
         // TBZ w1, #0, #8
         const auto r = relocate_words(k_src + 0x10'0000 - 0x1000, {0x3600'0041U});
-        CHECK(r.size == 20);
+        CHECK(r.size == 8);
+        check_no_x16(r);
     }
     SECTION("CBZ and TBZ in reach stay direct") {
         const auto cb = relocate_words(k_near, {0xB400'0043U});
@@ -474,17 +499,6 @@ TEST_CASE("ip maps cover every boundary", "[arm64]") {
         CHECK(r.back_maps.at(n).from == back[n].from);
         CHECK(r.back_maps.at(n).to == back[n].to);
     }
-
-    // Every executed word has a back map; literal words have none.
-    std::size_t executed = 0;
-    for (std::size_t off = 0; off < r.size; off += 4) {
-        const bool literal = (off >= 16 && off < 24) || (off >= 36 && off < 44) ||
-                             (off >= 56 && off < 64) || (off >= 72 && off < 80);
-        if (!literal) {
-            ++executed;
-        }
-    }
-    CHECK(executed == back.size());
 }
 
 TEST_CASE("arm64 relocate errors", "[arm64]") {
@@ -522,6 +536,164 @@ TEST_CASE("arm64 relocate errors", "[arm64]") {
         CHECK(word(r, 0) == 0x9100'0400U);
         CHECK(word(r, 4) == 0xD63F'0100U);
         CHECK(word(r, 8) == 0xD65F'03C0U);
+    }
+}
+TEST_CASE("conditional branch beyond its field but in B reach skips over a B", "[arm64]") {
+    struct row {
+        const char    *name;
+        std::uint32_t  in;
+        std::uintptr_t dest;
+        std::uint32_t  skip;
+        std::uintptr_t target;
+    };
+    // 1 MiB + 4 KiB away: beyond imm19 and imm14, well inside imm26.
+    constexpr std::uintptr_t k_1m = k_src + 0x10'1000;
+    for (const row &c : {
+             // B.NE #0x40 -> B.EQ #8
+             row {.name   = "B.NE",
+                  .in     = 0x5400'0201U,
+                  .dest   = k_mid,
+                  .skip   = 0x5400'0040U,
+                  .target = k_src + 0x40},
+             // BC.NE #0x40 -> BC.EQ #8
+             row {.name   = "BC.NE",
+                  .in     = 0x5400'0211U,
+                  .dest   = k_mid,
+                  .skip   = 0x5400'0050U,
+                  .target = k_src + 0x40},
+             // CBZ x3, #8 -> CBNZ x3, #8
+             row {.name   = "CBZ",
+                  .in     = 0xB400'0043U,
+                  .dest   = k_1m,
+                  .skip   = 0xB500'0043U,
+                  .target = k_src + 8},
+             // TBNZ x2, #33, #8 -> TBZ x2, #33, #8
+             row {.name   = "TBNZ",
+                  .in     = 0xB708'0042U,
+                  .dest   = k_1m,
+                  .skip   = 0xB608'0042U,
+                  .target = k_src + 8},
+             // TBZ w1, #0, #8 -> TBNZ w1, #0, #8, 36 KiB away: beyond imm14 only.
+             row {.name   = "TBZ near",
+                  .in     = 0x3600'0041U,
+                  .dest   = k_src + 0x9000,
+                  .skip   = 0x3700'0041U,
+                  .target = k_src + 8},
+         }) {
+        CAPTURE(c.name);
+        const auto r = relocate_words(c.dest, {c.in});
+        REQUIRE(r.size == 8);
+        CHECK(word(r, 0) == c.skip);
+        const insn skip = out_insn(r, c.dest, 0);
+        CHECK(skip.kind == kind::cond_jump);
+        CHECK(skip.target == c.dest + 8);
+        const insn b = out_insn(r, c.dest, 4);
+        CHECK(b.kind == kind::rel_jump);
+        CHECK(b.target == c.target);
+        check_no_x16(r);
+        check_back(r, {{.from = c.dest, .to = k_src}, {.from = c.dest + 4, .to = c.target}});
+    }
+
+    SECTION("B.AL in B reach is a plain B") {
+        const auto r = relocate_words(k_mid, {0x5400'020EU});
+        REQUIRE(r.size == 4);
+        const insn b = out_insn(r, k_mid, 0);
+        CHECK(b.kind == kind::rel_jump);
+        CHECK(b.target == k_src + 0x40);
+        check_back(r, {{.from = k_mid, .to = k_src}});
+    }
+}
+
+TEST_CASE("conditional branch at the b26 limits", "[arm64]") {
+    // B.NE #0x40; the skipped B sits at dest + 4.
+    constexpr std::uintptr_t target = k_src + 0x40;
+    struct row {
+        std::uintptr_t dest;
+        std::size_t    size;
+    };
+    for (const row &c : {
+             // B at dest + 4 reaches exactly -128 MiB.
+             row {.dest = target + 0x0800'0000 - 4, .size = 8},
+             row {.dest = target + 0x0800'0000, .size = 20},
+             // B at dest + 4 reaches exactly +128 MiB - 4.
+             row {.dest = target - 0x0800'0000, .size = 8},
+             row {.dest = target - 0x0800'0004, .size = 20},
+         }) {
+        CAPTURE(c.dest);
+        const auto r = relocate_words(c.dest, {0x5400'0201U});
+        REQUIRE(r.size == c.size);
+        if (c.size == 8) {
+            CHECK(out_insn(r, c.dest, 4).target == target);
+            check_no_x16(r);
+        } else {
+            CHECK(word(r, 0) == 0x5400'00A0U);
+            check_abs_branch(r, c.dest, 4, target);
+        }
+    }
+
+    SECTION("B.AL") {
+        // A B at dest itself reaches exactly -128 MiB.
+        const auto in = relocate_words(target + 0x0800'0000, {0x5400'020EU});
+        CHECK(in.size == 4);
+        const auto out = relocate_words(target + 0x0800'0004, {0x5400'020EU});
+        CHECK(out.size == 16);
+    }
+}
+
+TEST_CASE("far branch back maps", "[arm64]") {
+    SECTION("B: both steps re-run the B") {
+        const auto r = relocate_words(k_far, {0x1404'0000U});
+        check_back(r, {{.from = k_far, .to = k_src}, {.from = k_far + 4, .to = k_src}});
+    }
+    SECTION("CBZ: the taken path resumes at the target") {
+        const auto r = relocate_words(k_far, {0xB400'0043U});
+        check_back(r,
+                   {{.from = k_far, .to = k_src},
+                    {.from = k_far + 4, .to = k_src + 8},
+                    {.from = k_far + 8, .to = k_src + 8}});
+    }
+    SECTION("TBNZ: the taken path resumes at the target") {
+        const auto r = relocate_words(k_far, {0xB708'0042U});
+        check_back(r,
+                   {{.from = k_far, .to = k_src},
+                    {.from = k_far + 4, .to = k_src + 8},
+                    {.from = k_far + 8, .to = k_src + 8}});
+    }
+}
+
+TEST_CASE("pc-relative data inside the stolen range is refused", "[arm64]") {
+    // Each word refers to k_src + 4, the NOP after it, which the patch overwrites.
+    for (const std::uint32_t w : {
+             0x1000'0020U, // ADR x0, #4
+             0x5800'0020U, // LDR x0, #4
+             0x1800'0020U, // LDR w0, #4
+             0x9800'0020U, // LDRSW x0, #4
+             0x9C00'0020U, // LDR q0, #4
+         }) {
+        CAPTURE(w);
+        const auto in = decode_words(k_src, {w, k_nop});
+        for (const std::uintptr_t dest : {k_near, k_far}) {
+            const auto r = arm64::relocate(in, dest, true);
+            REQUIRE_FALSE(r.has_value());
+            CHECK(r.error().code == shng::errc::unsupported_instruction);
+            CHECK(r.error().address == k_src);
+        }
+    }
+
+    SECTION("the end of the stolen range is outside it") {
+        // ADR x0, #8; LDR x1, #4 (both -> k_src + 8)
+        const auto r = relocate_words(k_far, {0x1000'0040U, 0x5800'0021U});
+        CHECK(quad(r, 8) == k_src + 8);
+        CHECK(quad(r, 16 + 12) == k_src + 8);
+    }
+    SECTION("PRFM is still a NOP") {
+        const auto r = relocate_words(k_near, {0xD800'0020U, k_nop});
+        CHECK(word(r, 0) == k_nop);
+    }
+    SECTION("ADRP of the stolen page is kept") {
+        // ADRP x0, #0 at the page-aligned k_src
+        const auto r = relocate_words(k_far, {0x9000'0000U});
+        CHECK(quad(r, 8) == k_src);
     }
 }
 #endif

@@ -18,8 +18,13 @@ namespace shng::detail::arm64 {
             /// LDR (literal) re-encoded for the new address.
             load,
             nop,
+            /// B.AL/B.NV as a plain B.
+            b_near,
             b_abs,
             bl_abs,
+            /// Inverted conditional branch over a plain B.
+            cond_b,
+            /// Inverted conditional branch over the x16 literal branch.
             cond_abs,
             adr_abs,
             /// GPR literal load through its own destination register.
@@ -55,8 +60,10 @@ namespace shng::detail::arm64 {
         constexpr std::uint32_t k_imm14_mask = 0x3FFFU << 5;
         // CBZ<->CBNZ, TBZ<->TBNZ.
         constexpr std::uint32_t k_cb_tb_op = 1U << 24;
-        // Words from a conditional branch to the instruction after its far expansion.
-        constexpr std::uint32_t k_cond_skip = 5;
+        // Words from an inverted conditional branch to the instruction after its expansion:
+        // over one B, or over the 16-byte literal branch.
+        constexpr std::uint32_t k_skip_b   = 2;
+        constexpr std::uint32_t k_skip_abs = 5;
 
         auto classify_branch(const insn &i) -> branch_class {
             const std::uint32_t w = i.raw;
@@ -117,16 +124,16 @@ namespace shng::detail::arm64 {
             return w;
         }
 
-        /// The inverse of conditional branch `w`, branching `k_cond_skip` words ahead. BC.cond
-        /// keeps its bit 4.
-        auto inverted_skip(branch_class c, std::uint32_t w) -> std::uint32_t {
+        /// The inverse of conditional branch `w`, branching `skip` words ahead. BC.cond keeps its
+        /// bit 4.
+        auto inverted_skip(branch_class c, std::uint32_t w, std::uint32_t skip) -> std::uint32_t {
             switch (c) {
                 case branch_class::bcond:
-                    return ((w & ~k_imm19_mask) ^ 1U) | (k_cond_skip << 5);
+                    return ((w & ~k_imm19_mask) ^ 1U) | (skip << 5);
                 case branch_class::cb:
-                    return ((w & ~k_imm19_mask) ^ k_cb_tb_op) | (k_cond_skip << 5);
+                    return ((w & ~k_imm19_mask) ^ k_cb_tb_op) | (skip << 5);
                 case branch_class::tb:
-                    return ((w & ~k_imm14_mask) ^ k_cb_tb_op) | (k_cond_skip << 5);
+                    return ((w & ~k_imm14_mask) ^ k_cb_tb_op) | (skip << 5);
                 default:
                     break;
             }
@@ -165,7 +172,10 @@ namespace shng::detail::arm64 {
                 case form::cond:
                 case form::load:
                 case form::nop:
+                case form::b_near:
                     return k_insn_size;
+                case form::cond_b:
+                    return 2 * k_insn_size;
                 case form::b_abs:
                 case form::adr_abs:
                     return 16;
@@ -267,18 +277,29 @@ namespace shng::detail::arm64 {
                         s.shape = form::cond;
                     } else if (s.branch == branch_class::bcond && (i.raw & 0xEU) == 0xEU) {
                         // AL and NV always branch.
-                        s.shape = form::b_abs;
+                        s.shape = fits_b26(here, i.target) ? form::b_near : form::b_abs;
                     } else {
-                        s.shape = form::cond_abs;
+                        // The skipped B sits one instruction after the inverted branch. Only a
+                        // target beyond B reach costs x16, which may be live inside the function.
+                        s.shape = fits_b26(here + k_insn_size, i.target) ? form::cond_b
+                                                                         : form::cond_abs;
                     }
                     break;
                 }
                 case kind::pc_rel_addr:
+                    // The stolen bytes hold the patch once the hook is enabled. ADRP is exempt:
+                    // its value is only a page base, and the address the code goes on to use
+                    // (page + lo12) is not visible here.
+                    if ((i.raw & 0x8000'0000U) == 0 && i.target >= begin && i.target < end) {
+                        return make_error(errc::unsupported_instruction, i.address);
+                    }
                     s.shape = form::adr_abs;
                     break;
                 case kind::pc_rel_load:
                     if (!literal_simd(i.raw) && literal_opc(i.raw) == k_opc_prfm) {
                         s.shape = form::nop;
+                    } else if (i.target >= begin && i.target < end) {
+                        return make_error(errc::unsupported_instruction, i.address);
                     } else if (fits_imm19(here, i.target)) {
                         s.shape = form::load;
                     } else if (literal_simd(i.raw)) {
@@ -339,6 +360,9 @@ namespace shng::detail::arm64 {
                 case form::nop:
                     w.u32(k_nop);
                     break;
+                case form::b_near:
+                    w.u32(b_words(imm_field(here, to, 26)));
+                    break;
                 case form::b_abs:
                     for (const std::uint32_t word : encode_abs_branch(to)) {
                         w.u32(word);
@@ -353,8 +377,14 @@ namespace shng::detail::arm64 {
                     // The B #12 runs once the call has returned.
                     back(8, i.address + i.length);
                     break;
+                case form::cond_b:
+                    w.u32(inverted_skip(s.branch, i.raw, k_skip_b));
+                    w.u32(b_words(imm_field(here + k_insn_size, to, 26)));
+                    // Reaching the B means the original branch is taken.
+                    back(4, to);
+                    break;
                 case form::cond_abs:
-                    w.u32(inverted_skip(s.branch, i.raw));
+                    w.u32(inverted_skip(s.branch, i.raw, k_skip_abs));
                     for (const std::uint32_t word : encode_abs_branch(to)) {
                         w.u32(word);
                     }
