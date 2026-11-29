@@ -38,6 +38,7 @@ set(SHNG_WARNING_OPTIONS
 )
 
 set(SHNG_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/decode/capstone.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/alloc.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/block_heap.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/error.cpp"

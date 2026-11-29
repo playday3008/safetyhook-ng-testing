@@ -1,6 +1,7 @@
 add_executable(safetyhook-ng.tests
     test_alloc.cpp
     test_config.cpp
+    test_decode.cpp
     test_error.cpp
     test_heap.cpp
     test_policy_concepts.cpp
@@ -42,3 +43,4 @@ catch_discover_tests(safetyhook-ng.tests DISCOVERY_MODE PRE_TEST)
 add_test(NAME isolated.set_heap COMMAND safetyhook-ng.tests "[isolated]")
 add_test(NAME isolated.set_heap_after_use COMMAND safetyhook-ng.tests "[isolated_mark]")
 add_test(NAME isolated.alloc_free_no_heap COMMAND safetyhook-ng.tests "[isolated_alloc]")
+add_test(NAME isolated.decoder_heap COMMAND safetyhook-ng.tests "[isolated_decode]")
