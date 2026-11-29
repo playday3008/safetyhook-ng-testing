@@ -16,6 +16,7 @@
 #include <safetyhook-ng/policy/default_policies.hpp>
 
 #include "support/code_buffer.hpp"
+#include "support/counting_threads.hpp"
 
 #if defined(_MSC_VER)
 #    define SHNG_TEST_NOINLINE __declspec(noinline)
@@ -394,6 +395,24 @@ TEST_CASE("observer sees patch and unpatch", "[inline]") {
     CHECK(recording_observer::patches == 1);
     CHECK(recording_observer::unpatches == 1);
     CHECK(recording_observer::restored == original);
+}
+
+TEST_CASE("disable maps cover the trampoline jump back", "[inline]") {
+    using hook_t =
+        inline_hook<int(), with_threads<patched<patch::rel32_only>, test::counting_threads>>;
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    auto h = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100);
+    REQUIRE(h.has_value());
+    const auto entry = reinterpret_cast<std::uintptr_t>(h->original());
+    // rel32 steals `mov eax, 42` alone, copied unchanged, so the jump back follows its copy.
+    const std::size_t stolen = h->original_bytes().size();
+    REQUIRE(stolen == 5);
+    CHECK(test::counting_threads::has_map(code.address(), entry));
+    REQUIRE(h->disable().has_value());
+    CHECK(test::counting_threads::has_map(entry, code.address()));
+    CHECK(test::counting_threads::has_map(entry + stolen, code.address() + stolen));
+    h->reset();
 }
 
 TEST_CASE("default policy pack satisfies policy_pack", "[inline]") {

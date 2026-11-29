@@ -298,6 +298,20 @@ TEST_CASE("ip maps cover every instruction start", "[x86]") {
     }
 }
 
+TEST_CASE("back maps reverse the ip maps for single-instruction forms", "[x86]") {
+    constexpr std::uintptr_t dest = k_a + 0x1000;
+    const std::uint8_t       in[] = {0x55, 0x74, 0x02, 0x90, 0x90, 0xEB, 0x00, 0xC3};
+    const auto               ins  = decode_all(k_a, in);
+    const auto               r    = x86::relocate(ins, dest);
+    REQUIRE(r.has_value());
+    REQUIRE(r->back_count == r->map_count);
+    for (std::size_t i = 0; i < r->map_count; ++i) {
+        CAPTURE(i);
+        CHECK(r->back_maps[i].from == r->maps[i].to);
+        CHECK(r->back_maps[i].to == r->maps[i].from);
+    }
+}
+
 TEST_CASE("relocate input limits", "[x86]") {
     SECTION("empty input") {
         const auto r = x86::relocate({}, k_a);
@@ -491,6 +505,32 @@ TEST_CASE("far jcc uses inverted short jcc over absolute jmp", "[x86]") {
         CHECK(out[0].target == dest + 16);
         CHECK(out[1].target == dest + 8);
     }
+}
+
+TEST_CASE("back maps cover every instruction boundary of far forms", "[x86]") {
+    constexpr std::uintptr_t a = 0x7FF0'0000'0000;
+    // jz far; call far; nop
+    const std::uint8_t in[] =
+        {0x0F, 0x84, 0x00, 0x00, 0x00, 0x10, 0xE8, 0x00, 0x00, 0x00, 0x10, 0x90};
+    const auto ins  = decode_all(a, in);
+    const auto dest = a + 0xC000'0000;
+    const auto r    = x86::relocate(ins, dest);
+    REQUIRE(r.has_value());
+    REQUIRE(r->size == 16 + 16 + 1);
+    const std::vector<std::pair<std::uintptr_t, std::uintptr_t>> expect {
+        // Inverted jcc; a thread past it took the branch.
+        {dest, ins[0].address},
+        {dest + 2, ins[0].target},
+        // call [rip+2]; past it the call has returned and resumes after the original call.
+        {dest + 16, ins[1].address},
+        {dest + 22, ins[1].address + ins[1].length},
+        {dest + 32, ins[2].address},
+    };
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> got;
+    for (std::size_t i = 0; i < r->back_count; ++i) {
+        got.emplace_back(r->back_maps[i].from, r->back_maps[i].to);
+    }
+    CHECK(got == expect);
 }
 
 TEST_CASE("far forms keep internal branches and ip maps consistent", "[x86]") {

@@ -21,6 +21,10 @@ namespace shng::detail::x86 {
         /// Original instruction start -> relocated start, one entry per input instruction.
         std::array<threads::ip_map, 16> maps {};
         std::uint8_t                    map_count {};
+        /// Every instruction boundary in the copy -> the original address a thread stopped
+        /// there resumes at. An expansion emits at most two instructions per input instruction.
+        std::array<threads::ip_map, 32> back_maps {};
+        std::uint8_t                    back_count {};
     };
 
     /// Relocates `insns`, the contiguous stolen range [first.address, end), so the copy runs at

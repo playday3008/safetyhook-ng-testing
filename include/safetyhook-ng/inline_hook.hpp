@@ -95,12 +95,8 @@ namespace shng {
                 if (!s_.enabled) {
                     return make_error(errc::not_enabled, s_.target);
                 }
-                // Threads inside the trampoline go back to the matching original instruction.
-                decltype(inline_plan::maps) back {};
-                for (std::size_t i = 0; i < s_.map_count; ++i) {
-                    back[i] = {.from = s_.maps[i].to, .to = s_.maps[i].from};
-                }
-                if (auto r = write_frozen({back.data(), s_.map_count}, original_bytes()); !r) {
+                if (auto r = write_frozen({s_.back_maps.data(), s_.back_count}, original_bytes());
+                    !r) {
                     return r;
                 }
                 s_.enabled = false;
@@ -123,19 +119,21 @@ namespace shng {
 
           private:
             struct state {
-                std::uintptr_t               target {};
-                std::uintptr_t               destination {};
-                std::uintptr_t               original_entry {};
-                std::uintptr_t               patch_address {};
-                alloc::allocation            trampoline {};
-                std::array<std::uint8_t, 32> patch {};
-                std::array<std::uint8_t, 32> original {};
-                std::size_t                  patch_size {};
-                decltype(inline_plan::maps)  maps {};
-                std::uint8_t                 map_count {};
-                jump_form                    form {};
-                bool                         enabled {};
-                options                      opts {};
+                std::uintptr_t                   target {};
+                std::uintptr_t                   destination {};
+                std::uintptr_t                   original_entry {};
+                std::uintptr_t                   patch_address {};
+                alloc::allocation                trampoline {};
+                std::array<std::uint8_t, 32>     patch {};
+                std::array<std::uint8_t, 32>     original {};
+                std::size_t                      patch_size {};
+                decltype(inline_plan::maps)      maps {};
+                std::uint8_t                     map_count {};
+                decltype(inline_plan::back_maps) back_maps {};
+                std::uint8_t                     back_count {};
+                jump_form                        form {};
+                bool                             enabled {};
+                options                          opts {};
             };
 
             static auto create_form(jump_form      form,
@@ -171,6 +169,8 @@ namespace shng {
                                  .patch_size     = plan->patch_size,
                                  .maps           = plan->maps,
                                  .map_count      = plan->map_count,
+                                 .back_maps      = plan->back_maps,
+                                 .back_count     = plan->back_count,
                                  .form           = form,
                                  .enabled        = false,
                                  .opts           = o};

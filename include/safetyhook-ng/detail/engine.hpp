@@ -41,9 +41,14 @@ namespace shng::detail {
         std::size_t                   trampoline_size {};
         /// Address in the trampoline that runs the original function.
         std::uintptr_t original_entry {};
-        /// Start of each stolen instruction -> its relocated copy.
+        /// Start of each stolen instruction -> its relocated copy, used on enable.
         std::array<threads::ip_map, 16> maps {};
         std::uint8_t                    map_count {};
+        /// Every instruction boundary in the trampoline -> the original address a thread stopped
+        /// there resumes at, used on disable: each emitted instruction of a relocated copy, the
+        /// jump back (-> end of the stolen bytes) and the x64 destination thunk (-> target).
+        std::array<threads::ip_map, 34> back_maps {};
+        std::uint8_t                    back_count {};
     };
 
     /// Decodes the instructions at `target` that `form` would overwrite. Fails with

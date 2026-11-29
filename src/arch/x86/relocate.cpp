@@ -48,9 +48,11 @@ namespace shng::detail::x86 {
         constexpr std::size_t k_jcc_size  = 6;
 #if defined(SHNG_ARCH_X64)
         // FF 15 02 00 00 00; EB 08; u64
-        constexpr std::size_t k_call_abs_size = 16;
+        constexpr std::size_t k_call_abs_size       = 16;
+        constexpr std::size_t k_call_abs_jmp_offset = 6;
         // 7x^1 0E; FF 25 00 00 00 00; u64
-        constexpr std::size_t k_jcc_abs_size = 16;
+        constexpr std::size_t k_jcc_abs_size       = 16;
+        constexpr std::size_t k_jcc_abs_jmp_offset = 2;
 #else
         // B8+r imm32
         constexpr std::size_t k_mov_imm32_size = 5;
@@ -291,7 +293,12 @@ namespace shng::detail::x86 {
                                                                   : i.target;
             writer               w {out.code.data() + s.offset};
 
-            out.maps[n] = threads::ip_map {.from = i.address, .to = here};
+            out.maps[n]     = threads::ip_map {.from = i.address, .to = here};
+            const auto back = [&](std::size_t at, std::uintptr_t original) -> void {
+                out.back_maps[out.back_count++] =
+                    threads::ip_map {.from = here + at, .to = original};
+            };
+            back(0, i.address);
 
             switch (s.shape) {
                 case form::copy:
@@ -329,6 +336,8 @@ namespace shng::detail::x86 {
                         w.u8(b);
                     }
                     w.u64(to);
+                    // The jmp runs once the call has returned, so the thread resumes after it.
+                    back(k_call_abs_jmp_offset, i.address + i.length);
                     break;
                 case form::jcc_abs: {
                     // Inverted short jcc skips the 14-byte absolute jmp when the branch is not
@@ -337,6 +346,8 @@ namespace shng::detail::x86 {
                     w.u8(static_cast<std::uint8_t>(k_abs_size));
                     const auto abs = encode_jmp_abs(to);
                     w.bytes(abs.data(), abs.size());
+                    // Reaching the absolute jmp means the original branch is taken.
+                    back(k_jcc_abs_jmp_offset, to);
                     break;
                 }
 #else

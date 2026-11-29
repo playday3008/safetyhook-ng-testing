@@ -240,7 +240,8 @@ namespace shng::detail {
         std::memcpy(p.trampoline.data() + off, rel->code.data(), rel->size);
         off += rel->size;
 
-        const std::uintptr_t resume = a.target + stolen;
+        const std::uintptr_t resume    = a.target + stolen;
+        const std::uintptr_t jump_back = trampoline.exec + off;
         if (const auto back = x86::encode_jmp_rel32(trampoline.exec + off, resume)) {
             std::ranges::copy(*back, p.trampoline.begin() + static_cast<std::ptrdiff_t>(off));
             off += back->size();
@@ -260,6 +261,18 @@ namespace shng::detail {
 
         std::ranges::copy(std::span {rel->maps}.first(rel->map_count), p.maps.begin());
         p.map_count = rel->map_count;
+
+        const auto back = [&](std::uintptr_t from, std::uintptr_t to) -> void {
+            p.back_maps[p.back_count++] = threads::ip_map {.from = from, .to = to};
+        };
+        // A thread on the destination thunk has not entered the hook yet.
+        if (p.original_entry != trampoline.exec) {
+            back(trampoline.exec, a.target);
+        }
+        for (const auto &m : std::span {rel->back_maps}.first(rel->back_count)) {
+            back(m.from, m.to);
+        }
+        back(jump_back, resume);
         return p;
     }
 } // namespace shng::detail
