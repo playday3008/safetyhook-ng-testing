@@ -17,6 +17,9 @@
 #    include "arch/x86/relocate.hpp"
 #    include "decode/decoder.hpp"
 #    include "engine/readable.hpp"
+#elifdef SHNG_ARCH_ARM64
+#    include "arch/arm64/inline_plan.hpp"
+#    include "engine/readable.hpp"
 #endif
 
 namespace shng::detail {
@@ -89,7 +92,7 @@ namespace shng::detail {
         }
     } // namespace
 
-    auto analyze_inline(std::uintptr_t target, jump_form form)
+    auto analyze_inline(std::uintptr_t target, jump_form form, const options &o)
         -> std::expected<inline_analysis, error> {
         const std::size_t need = patch_size_of(form);
         if (target == 0 || need == 0) {
@@ -111,7 +114,10 @@ namespace shng::detail {
             return std::unexpected {dec.error()};
         }
 
-        inline_analysis out {.target = target, .form = form, .patch_size = need};
+        inline_analysis out {.target                = target,
+                             .form                  = form,
+                             .patch_size            = need,
+                             .allow_scratch_clobber = o.allow_scratch_clobber};
         std::size_t     covered = 0;
         while (covered < need) {
             if (out.insn_count == out.insns.size()) {
@@ -273,19 +279,25 @@ namespace shng::detail {
         return p;
     }
 #elifdef SHNG_ARCH_ARM64
-    auto analyze_inline(std::uintptr_t target, jump_form /*form*/)
+    auto analyze_inline(std::uintptr_t target, jump_form form, const options &o)
         -> std::expected<inline_analysis, error> {
         if (target == 0) {
             return make_error(errc::invalid_argument, target);
         }
-        return make_error(errc::unsupported_instruction, target);
+        // The widest patch, abs_indirect, covers 4 instructions.
+        std::array<std::uint8_t, 16> window {};
+        const std::size_t            avail = readable(target, window.size());
+        std::memcpy(window.data(), reinterpret_cast<const void *>(target), avail);
+        return arm64::analyze(target,
+                              form,
+                              o.allow_scratch_clobber,
+                              std::span {window}.first(avail));
     }
 
-    auto plan_inline(const inline_analysis &a,
-                     std::uintptr_t /*destination*/,
-                     const alloc::allocation & /*trampoline*/)
-        -> std::expected<inline_plan, error> {
-        return make_error(errc::unsupported_instruction, a.target);
+    auto plan_inline(const inline_analysis   &a,
+                     std::uintptr_t           destination,
+                     const alloc::allocation &trampoline) -> std::expected<inline_plan, error> {
+        return arm64::plan(a, destination, trampoline);
     }
 #else
 #    error "safetyhook-ng: no inline hook engine for this architecture"

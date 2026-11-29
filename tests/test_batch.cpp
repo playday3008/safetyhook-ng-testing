@@ -22,14 +22,12 @@
 
 #include "support/code_buffer.hpp"
 #include "support/counting_threads.hpp"
+#include "support/sample_code.hpp"
 
 namespace {
     using namespace shng;
     using test::counting_threads;
-
-    /// mov eax, 42; mov ecx, 1; add eax, ecx; nop; nop; ret.
-    constexpr std::array<std::uint8_t, 15> k_ret43 {
-        0xB8, 0x2A, 0x00, 0x00, 0x00, 0xB9, 0x01, 0x00, 0x00, 0x00, 0x01, 0xC8, 0x90, 0x90, 0xC3};
+    using test::k_ret43;
 
     auto bytes_at(std::uintptr_t address, std::size_t size) -> std::vector<std::uint8_t> {
         std::vector<std::uint8_t> out(size);
@@ -44,6 +42,17 @@ namespace {
     template<class Hook>
     auto entry(const Hook &h) -> std::uintptr_t {
         return reinterpret_cast<std::uintptr_t>(h.original());
+    }
+
+    /// Where the relocated copy of the first stolen instruction starts: after the `BTI jc` that
+    /// begins original() on ARM64.
+    template<class Hook>
+    auto first_copy(const Hook &h) -> std::uintptr_t {
+#ifdef SHNG_ARCH_ARM64
+        return entry(h) + 4;
+#else
+        return entry(h);
+#endif
     }
 
     auto seven() -> int {
@@ -129,8 +138,8 @@ TEST_CASE("batch enables all with one freeze", "[batch]") {
     CHECK(c1.as<int()>()() == 7);
     CHECK(c2.as<int(int)>()(1) == 7);
     // The maps of every hook go into the one freeze.
-    CHECK(counting_threads::has_map(c0.address(), entry(*h0)));
-    CHECK(counting_threads::has_map(c2.address(), entry(*h2)));
+    CHECK(counting_threads::has_map(c0.address(), first_copy(*h0)));
+    CHECK(counting_threads::has_map(c2.address(), first_copy(*h2)));
 
     CHECK(b.enable().error().code == errc::already_enabled);
     CHECK(counting_threads::calls == 1);

@@ -10,6 +10,7 @@
 #include <safetyhook-ng/detail/freeze_lock.hpp>
 #include <safetyhook-ng/detail/insn.hpp>
 #include <safetyhook-ng/error.hpp>
+#include <safetyhook-ng/options.hpp>
 #include <safetyhook-ng/policy/alloc.hpp>
 #include <safetyhook-ng/policy/patch.hpp>
 #include <safetyhook-ng/policy/threads.hpp>
@@ -22,13 +23,17 @@ namespace shng::detail {
         jump_form                   form {};
         std::array<decode::insn, 8> insns {};
         std::uint8_t                insn_count {};
-        /// Bytes that must be covered by whole instructions at `target`: 5 for rel32, 14 for
-        /// abs_indirect, 2 for hot_patch (whose jump also uses the 5 bytes before `target`).
+        /// Bytes that must be covered by whole instructions at `target`. x86/x64: 5 for rel32,
+        /// 14 for abs_indirect, 2 for hot_patch (whose jump also uses the 5 bytes before
+        /// `target`). ARM64: 4 for rel32, 16 for abs_indirect.
         std::size_t patch_size {};
-        /// Where the trampoline must live so every rel32 field in it and in the patch reaches.
+        /// Where the trampoline must live so every rel32 (ARM64: imm26) field in it and in the
+        /// patch reaches.
         alloc::near_range trampoline_range {};
         /// Upper bound on the trampoline, whatever address it ends up at.
         std::size_t trampoline_size {};
+        /// options::allow_scratch_clobber, for the relocation of the stolen instructions.
+        bool allow_scratch_clobber {};
     };
 
     /// Everything needed to write, enable and disable one inline hook.
@@ -47,7 +52,8 @@ namespace shng::detail {
         std::uint8_t                    map_count {};
         /// Every instruction boundary in the trampoline -> the original address a thread stopped
         /// there resumes at, used on disable: each emitted instruction of a relocated copy, the
-        /// jump back (-> end of the stolen bytes) and the x64 destination thunk (-> target).
+        /// jump back (-> end of the stolen bytes), the x64/ARM64 destination thunk (-> target)
+        /// and the ARM64 `BTI jc` at original_entry (-> target).
         std::array<threads::ip_map, 34> back_maps {};
         std::uint8_t                    back_count {};
     };
@@ -56,13 +62,22 @@ namespace shng::detail {
     /// errc::not_enough_space if the function ends (ret, indirect branch or jmp) or needs more
     /// than 8 instructions before enough bytes are covered, or if hot_patch has no CC or 90
     /// padding or a first instruction shorter than 2 bytes; with errc::invalid_argument for a
-    /// null target or a form this architecture lacks. On ARM64 every non-null target fails with
-    /// errc::unsupported_instruction until the AArch64 engine is added later in step 3.
-    SHNG_API auto analyze_inline(std::uintptr_t target, jump_form form)
+    /// null target, a form this architecture lacks (hot_patch on ARM64, abs_indirect on x86) or,
+    /// on ARM64, a target that is not 4-byte aligned; with errc::ip_relative_out_of_range for
+    /// abs_indirect on ARM64 without `o.allow_scratch_clobber`, and on x64 when no address is in
+    /// reach of every rip-relative operand. Only `o.allow_scratch_clobber` is read.
+    SHNG_API auto analyze_inline(std::uintptr_t target, jump_form form, const options &o)
         -> std::expected<inline_analysis, error>;
 
     /// Lays out the trampoline at `trampoline.exec` and encodes the patch that jumps from the
     /// target to `destination`. Reads the original bytes at the target; writes nothing.
+    ///
+    /// ARM64 trampoline layout: `LDR x16, #8; BR x16; .quad destination` only when rel32 is used
+    /// and `destination` is beyond B reach of the target, then `BTI jc` (original_entry, since
+    /// original() is called through BLR), the relocated instructions, then `B target + stolen`
+    /// (with allow_scratch_clobber and the trampoline beyond B reach, `LDR x16, #8; BR x16;
+    /// .quad target + stolen`). The rel32 patch is `B destination` when that reaches, else
+    /// `B` to the thunk; abs_indirect is `LDR x16, #8; BR x16; .quad destination`.
     SHNG_API auto plan_inline(const inline_analysis   &a,
                               std::uintptr_t           destination,
                               const alloc::allocation &trampoline)

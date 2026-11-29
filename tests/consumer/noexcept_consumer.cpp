@@ -60,19 +60,18 @@ namespace {
         if (ph && (ph->original() == nullptr || !ph->disable() || !ph->enable())) {
             return false;
         }
-#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
-        auto mh = shng::mid_hook<custom_policies>::create(target, &mid_noop);
-        auto mc =
-            shng::mid_hook<>::create(target, [object](shng::context &) -> void { (void)object; });
         auto cs = shng::call_site_hook<int(int, int), custom_policies>::create(target, &add_hooked);
         if (cs && (cs->original() == nullptr || !cs->disable() || !cs->enable())) {
             return false;
         }
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+        auto mh = shng::mid_hook<custom_policies>::create(target, &mid_noop);
+        auto mc =
+            shng::mid_hook<>::create(target, [object](shng::context &) -> void { (void)object; });
         return vm.has_value() && mh.has_value() && mc.has_value() && ph.has_value() &&
                cs.has_value();
 #else
-        (void)target;
-        return vm.has_value() && ph.has_value();
+        return vm.has_value() && ph.has_value() && cs.has_value();
 #endif
     }
 } // namespace
@@ -85,11 +84,11 @@ template class shng::batch<>;
 template class shng::batch<custom_policies>;
 template class shng::pointer_hook<int(int, int)>;
 template class shng::pointer_hook<int(int, int), custom_policies>;
+template class shng::call_site_hook<int(int, int)>;
+template class shng::call_site_hook<int(int, int), custom_policies>;
 #if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
 template class shng::mid_hook<>;
 template class shng::mid_hook<custom_policies>;
-template class shng::call_site_hook<int(int, int)>;
-template class shng::call_site_hook<int(int, int), custom_policies>;
 #endif
 #ifdef SHNG_OS_LINUX
 template class shng::got_hook<int(int, int)>;
@@ -105,12 +104,6 @@ template class shng::eat_hook<int(int, int), custom_policies>;
 
 auto main() -> int {
     auto hook = shng::inline_hook<int(int, int), custom_policies>::create(&add, &add_hooked);
-#ifdef SHNG_ARCH_ARM64
-    // No ARM64 inline engine yet: the hook must fail cleanly and leave `add` working.
-    if (hook || hook.error().code != shng::errc::unsupported_instruction || g_add(2, 3) != 5) {
-        return 1;
-    }
-#else
     if (!hook) {
         return 1;
     }
@@ -124,6 +117,5 @@ auto main() -> int {
     if (!g_hook.disable() || g_add(2, 3) != 5) {
         return 4;
     }
-#endif
     return 0;
 }

@@ -10,12 +10,19 @@
 #include <safetyhook-ng/error.hpp>
 
 namespace shng {
+    /// How the target jumps away. The names are the x86 ones; each form also says what it is on
+    /// ARM64.
     enum class jump_form : std::uint8_t {
-        /// `E9 rel32` at the target; the trampoline must lie within +/-2 GiB.
+        /// The short direct branch. x86/x64: `E9 rel32` at the target; the trampoline must lie
+        /// within +/-2 GiB. ARM64: `B imm26`, 4 bytes; the trampoline must lie within +/-128 MiB.
         rel32,
-        /// x64 `FF 25` absolute jump, 14 bytes; the trampoline may lie anywhere.
+        /// x64: `FF 25` absolute jump, 14 bytes; the trampoline may lie anywhere. ARM64:
+        /// `LDR x16, #8; BR x16; .quad`, 16 bytes, only with options::allow_scratch_clobber
+        /// (errc::ip_relative_out_of_range otherwise); the trampoline may lie anywhere. Not on
+        /// x86.
         abs_indirect,
-        /// `EB F9` at the target and `E9 rel32` in the 5 bytes of CC or 90 padding before it.
+        /// x86/x64 only: `EB F9` at the target and `E9 rel32` in the 5 bytes of CC or 90 padding
+        /// before it.
         hot_patch,
     };
 
@@ -26,7 +33,8 @@ namespace shng {
             { P::forms } -> std::convertible_to<std::span<const jump_form>>;
         };
 
-        /// rel32, then (x64) the absolute form when no memory is in rel32 reach. The default.
+        /// rel32, then (x64) the absolute form when no memory is in rel32 reach. The default. On
+        /// ARM64 only rel32, since the absolute form clobbers x16 and needs an explicit opt-in.
         struct prefer_rel32 {
 #ifdef SHNG_ARCH_X64
             static constexpr std::array forms {jump_form::rel32, jump_form::abs_indirect};
@@ -39,19 +47,25 @@ namespace shng {
             static constexpr std::array forms {jump_form::rel32};
         };
 
-#ifdef SHNG_ARCH_X64
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
+        /// The absolute form only. On ARM64 it needs options::allow_scratch_clobber.
         struct abs_only {
             static constexpr std::array forms {jump_form::abs_indirect};
         };
 #endif
 
-        /// hot_patch where the target has padding before it, otherwise as prefer_rel32.
+        /// hot_patch where the target has padding before it, otherwise as prefer_rel32. ARM64
+        /// has no hot patch, so there it is rel32 alone.
         struct hot_patch_first {
 #ifdef SHNG_ARCH_X64
             static constexpr std::array forms {
                 jump_form::hot_patch, jump_form::rel32, jump_form::abs_indirect};
-#else
+#elifdef SHNG_ARCH_X86
             static constexpr std::array forms {jump_form::hot_patch, jump_form::rel32};
+#elifdef SHNG_ARCH_ARM64
+            static constexpr std::array forms {jump_form::rel32};
+#else
+#    error "safetyhook-ng: no hot_patch_first forms for this architecture"
 #endif
         };
 

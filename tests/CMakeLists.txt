@@ -8,11 +8,16 @@ endif()
 
 add_executable(safetyhook-ng.tests
     test_alloc.cpp
+    test_arm64_inline.cpp
     test_arm64_relocate.cpp
+    test_batch.cpp
+    test_call_site_hook.cpp
     test_config.cpp
     test_decode.cpp
+    test_easy.cpp
     test_error.cpp
     test_heap.cpp
+    test_inline_hook.cpp
     test_pointer_hook.cpp
     test_policy_concepts.cpp
     test_umbrella.cpp
@@ -28,10 +33,6 @@ set_source_files_properties(test_vmt_rtti.cpp PROPERTIES
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")
     target_sources(safetyhook-ng.tests PRIVATE
-        test_batch.cpp
-        test_call_site_hook.cpp
-        test_easy.cpp
-        test_inline_hook.cpp
         test_mid_hook.cpp
         test_x86_relocate.cpp
         test_x86_stubs.cpp

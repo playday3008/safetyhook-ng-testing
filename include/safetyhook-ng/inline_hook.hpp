@@ -155,7 +155,7 @@ namespace shng {
                                     std::uintptr_t target,
                                     std::uintptr_t destination,
                                     const options &o) -> std::expected<basic_inline_hook, error> {
-                const auto a = analyze_inline(target, form);
+                const auto a = analyze_inline(target, form, o);
                 if (!a) {
                     return std::unexpected {a.error()};
                 }
@@ -218,9 +218,18 @@ namespace shng {
             /// every form fails, the error of the last one is returned with every attempt
             /// recorded. Unless `o.start_disabled`, the hook of the first form that succeeds is
             /// then enabled once; if that fails, its error is returned as is, with no attempts
-            /// recorded, and no other form is tried. On ARM64 every form fails with
-            /// errc::unsupported_instruction, leaving the target untouched, until the AArch64
-            /// engine is added later in step 3.
+            /// recorded, and no other form is tried.
+            ///
+            /// On ARM64, rel32 patches the target with `B` straight to `destination` when that
+            /// is in reach, and otherwise to a `LDR x16, #8; BR x16` thunk at the start of the
+            /// trampoline, which clobbers x16 on entry to the destination as a linker veneer
+            /// would. The trampoline returns to the target with a direct `B`, so it must lie
+            /// within +/-128 MiB of it (errc::no_memory_in_range from alloc::nearby otherwise,
+            /// leaving the target untouched); original() starts with `BTI jc` and clobbers
+            /// nothing. abs_indirect (patch::abs_only) needs
+            /// `o.allow_scratch_clobber` and otherwise fails with
+            /// errc::ip_relative_out_of_range; see options::allow_scratch_clobber for what it
+            /// permits. A target that is not 4-byte aligned fails with errc::invalid_argument.
             [[nodiscard]] static auto
                 create(fn_type target, fn_type destination, const options &o = {})
                     -> std::expected<Derived, error> {

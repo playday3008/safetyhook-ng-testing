@@ -13,6 +13,7 @@ export namespace shng {
     using shng::arena;
     using shng::attempt;
     using shng::batch;
+    using shng::call_site_hook;
     using shng::current_heap;
     using shng::default_policies;
     using shng::errc;
@@ -38,7 +39,6 @@ export namespace shng {
 
 #if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
 export namespace shng {
-    using shng::call_site_hook;
     using shng::context;
     using shng::hook_mid;
     using shng::mid_fn;
@@ -141,7 +141,7 @@ export namespace shng::threads {
 } // namespace shng::threads
 
 export namespace shng::patch {
-#ifdef SHNG_ARCH_X64
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
     using shng::patch::abs_only;
 #endif
     using shng::patch::hot_patch_first;

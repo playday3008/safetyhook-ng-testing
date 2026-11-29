@@ -17,6 +17,10 @@
 #include <safetyhook-ng/os.hpp>
 #include <safetyhook-ng/policy/alloc.hpp>
 
+#ifdef SHNG_ARCH_ARM64
+#    include "arch/arm64/jumps.hpp"
+#endif
+
 namespace shng::detail::pe {
     namespace {
 #ifdef SHNG_ARCH_X64
@@ -319,9 +323,6 @@ namespace shng::detail {
         if (thunk.size < export_thunk_alloc) {
             return make_error(errc::not_enough_space, thunk.exec);
         }
-#ifdef SHNG_ARCH_ARM64
-        return make_error(errc::unsupported_instruction, thunk.exec);
-#else
         auto img = pe::open(module);
         if (!img) {
             return std::unexpected {img.error()};
@@ -330,11 +331,11 @@ namespace shng::detail {
         if (!dir) {
             return std::unexpected {dir.error()};
         }
-#    ifdef SHNG_ARCH_X64
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
         if (thunk.exec <= module || thunk.exec - module > 0xFFFF'FFFFU - export_thunk_alloc) {
             return make_error(errc::ip_relative_out_of_range, thunk.exec);
         }
-#    endif
+#endif
         // On x86 the RVA wraps modulo 2^32, which is how the loader adds it.
         const auto rva = static_cast<std::uint32_t>(thunk.exec - module);
         if (rva == 0 || (rva >= dir->rva && rva - dir->rva < dir->size)) {
@@ -342,6 +343,16 @@ namespace shng::detail {
         }
 
         export_thunk out {.rva = rva};
+#ifdef SHNG_ARCH_ARM64
+        // LDR x16, #8; BR x16, then the literal; AArch64 code is little-endian.
+        const auto words = arm64::encode_abs_branch(destination);
+        for (std::size_t i = 0; i < 2; ++i) {
+            for (std::size_t b = 0; b < arm64::k_insn_size; ++b) {
+                out.bytes.at((i * arm64::k_insn_size) + b) =
+                    static_cast<std::uint8_t>(words.at(i) >> (8 * b));
+            }
+        }
+#else
         out.bytes.fill(0xCC);
         constexpr std::array<std::uint8_t, 2> jmp_indirect {0xFF, 0x25};
         std::ranges::copy(jmp_indirect, out.bytes.begin());
@@ -355,8 +366,8 @@ namespace shng::detail {
 #        error "safetyhook-ng: no export thunk for this architecture"
 #    endif
         std::memcpy(out.bytes.data() + jmp_indirect.size(), &operand, sizeof(operand));
+#endif
         std::memcpy(out.bytes.data() + export_thunk_target, &destination, sizeof(destination));
         return out;
-#endif
     }
 } // namespace shng::detail

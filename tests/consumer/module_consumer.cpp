@@ -41,11 +41,11 @@ namespace {
     };
 
     static_assert(shng::threads::thread_policy<direct_threads>);
+    static_assert(std::is_nothrow_move_constructible_v<shng::call_site_hook<int(int, int)>>);
 #if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
     static_assert(sizeof(shng::x86::xmm) == 16);
-    static_assert(std::is_nothrow_move_constructible_v<shng::call_site_hook<int(int, int)>>);
 #endif
-#ifdef SHNG_ARCH_X64
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
     static_assert(shng::patch::patch_policy<shng::patch::abs_only>);
 #endif
 
@@ -62,12 +62,6 @@ namespace {
 
 auto main() -> int {
     auto hook = shng::hook(&add, &add_hooked);
-#ifdef SHNG_ARCH_ARM64
-    // No ARM64 inline engine yet: the hook must fail cleanly and leave `add` working.
-    if (hook || hook.error().code != shng::errc::unsupported_instruction || g_add(2, 3) != 5) {
-        return 1;
-    }
-#else
     if (!hook) {
         return 1;
     }
@@ -81,6 +75,5 @@ auto main() -> int {
     if (shng::to_string(g_hook.form()) != std::string_view {"rel32"}) {
         return 4;
     }
-#endif
     return 0;
 }

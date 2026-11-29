@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <expected>
+#include <iterator>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -25,6 +26,7 @@
 #include <safetyhook-ng/policy/threads.hpp>
 
 #include "support/code_buffer.hpp"
+#include "support/sample_code.hpp"
 
 namespace {
     using namespace shng;
@@ -127,52 +129,100 @@ namespace {
 
     using hook_t = call_site_hook<int(), test_policies>;
 
-    /// `mov eax, 1; ret`, `mov eax, 2; ret` and `mov eax, 3; ret`, placed after the caller in
-    /// every buffer.
-    constexpr std::size_t                 k_f_off = 16;
-    constexpr std::size_t                 k_g_off = 24;
-    constexpr std::size_t                 k_h_off = 32;
+    /// `mov eax, 1; ret`, `mov eax, 2; ret` and `mov eax, 3; ret` (ARM64: `mov w0, #n; ret`),
+    /// placed after the caller in every buffer.
+    constexpr std::size_t k_f_off = 16;
+    constexpr std::size_t k_g_off = 24;
+    constexpr std::size_t k_h_off = 32;
+#ifdef SHNG_ARCH_ARM64
+    constexpr auto k_ret1 = test::a64<2>({0x5280'0020, 0xD65F'03C0});
+    constexpr auto k_ret2 = test::a64<2>({0x5280'0040, 0xD65F'03C0});
+    constexpr auto k_ret3 = test::a64<2>({0x5280'0060, 0xD65F'03C0});
+
+    // The caller saves its frame and link register across the BL: stp x29, x30, [sp, #-16]!,
+    // then ldp x29, x30, [sp], #16; ret.
+    constexpr auto          k_prologue = test::a64<1>({0xA9BF'7BFD});
+    constexpr auto          k_tail     = test::a64<2>({0xA8C1'7BFD, 0xD65F'03C0});
+    constexpr std::uint32_t k_call_op  = 0x9400'0000; // BL
+    constexpr std::uint32_t k_jmp_op   = 0x1400'0000; // B
+    /// The whole instruction word is the displacement.
+    constexpr std::size_t k_branch_size = 4;
+    constexpr std::size_t k_disp_off    = 0;
+    /// brk #0
+    constexpr auto k_fill = test::a64<1>({0xD420'0000});
+#else
     constexpr std::array<std::uint8_t, 6> k_ret1 {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
     constexpr std::array<std::uint8_t, 6> k_ret2 {0xB8, 0x02, 0x00, 0x00, 0x00, 0xC3};
     constexpr std::array<std::uint8_t, 6> k_ret3 {0xB8, 0x03, 0x00, 0x00, 0x00, 0xC3};
 
     // The caller keeps the stack aligned across its call, as the ABI expects at f's entry.
-#ifdef SHNG_ARCH_X64
-    constexpr std::array<std::uint8_t, 4> k_prologue {0x48, 0x83, 0xEC, 0x08}; // sub rsp, 8
-    constexpr std::array<std::uint8_t, 4> k_epilogue {0x48, 0x83, 0xC4, 0x08}; // add rsp, 8
-#else
-    constexpr std::array<std::uint8_t, 3> k_prologue {0x83, 0xEC, 0x0C}; // sub esp, 12
-    constexpr std::array<std::uint8_t, 3> k_epilogue {0x83, 0xC4, 0x0C}; // add esp, 12
+#    ifdef SHNG_ARCH_X64
+    constexpr std::array<std::uint8_t, 4> k_prologue {0x48, 0x83, 0xEC, 0x08};   // sub rsp, 8
+    constexpr std::array<std::uint8_t, 5> k_tail {0x48, 0x83, 0xC4, 0x08, 0xC3}; // add rsp, 8; ret
+#    else
+    constexpr std::array<std::uint8_t, 3> k_prologue {0x83, 0xEC, 0x0C};   // sub esp, 12
+    constexpr std::array<std::uint8_t, 4> k_tail {0x83, 0xC4, 0x0C, 0xC3}; // add esp, 12; ret
+#    endif
+    constexpr std::uint32_t               k_call_op     = 0xE8;
+    constexpr std::uint32_t               k_jmp_op      = 0xE9;
+    constexpr std::size_t                 k_branch_size = 5;
+    constexpr std::size_t                 k_disp_off    = 1;
+    constexpr std::array<std::uint8_t, 1> k_fill {0xCC};
 #endif
 
-    /// Code buffer whose entry runs `opcode rel32` at `site_off` to f, followed by `tail`.
-    auto make_branch(std::uint8_t                  opcode,
+    /// Code buffer whose entry runs `head`, then `opcode rel32` (ARM64: B or BL imm26) to f,
+    /// then `tail`.
+    auto make_branch(std::uint32_t                 opcode,
                      std::span<const std::uint8_t> head,
                      std::span<const std::uint8_t> tail) -> test::code_buffer {
-        std::vector<std::uint8_t> code(40, 0xCC);
+        std::vector<std::uint8_t> code(40);
+        for (std::size_t i = 0; i < code.size(); ++i) {
+            code[i] = k_fill.at(i % k_fill.size());
+        }
         std::ranges::copy(head, code.begin());
         const std::size_t site = head.size();
-        code[site]             = opcode;
-        const auto rel         = static_cast<std::int32_t>(static_cast<std::ptrdiff_t>(k_f_off) -
-                                                           static_cast<std::ptrdiff_t>(site + 5));
+#ifdef SHNG_ARCH_ARM64
+        const std::uint32_t word = opcode | static_cast<std::uint32_t>((k_f_off - site) / 4);
+        std::ranges::copy(test::a64<1>({word}), code.begin() + static_cast<std::ptrdiff_t>(site));
+#else
+        code[site]     = static_cast<std::uint8_t>(opcode);
+        const auto rel = static_cast<std::int32_t>(static_cast<std::ptrdiff_t>(k_f_off) -
+                                                   static_cast<std::ptrdiff_t>(site + 5));
         std::memcpy(&code[site + 1], &rel, sizeof(rel));
-        std::ranges::copy(tail, code.begin() + static_cast<std::ptrdiff_t>(site + 5));
+#endif
+        std::ranges::copy(tail, code.begin() + static_cast<std::ptrdiff_t>(site + k_branch_size));
         std::ranges::copy(k_ret1, code.begin() + k_f_off);
         std::ranges::copy(k_ret2, code.begin() + k_g_off);
         std::ranges::copy(k_ret3, code.begin() + k_h_off);
         return test::make_code(code);
     }
 
-    /// `sub sp; call f; add sp; ret`, with the call at prologue size.
+    /// `sub sp; call f; add sp; ret` (ARM64: `stp; bl f; ldp; ret`), with the call at
+    /// prologue size.
     auto make_call() -> test::code_buffer {
-        std::vector<std::uint8_t> tail(k_epilogue.begin(), k_epilogue.end());
-        tail.push_back(0xC3);
-        return make_branch(0xE8, k_prologue, tail);
+        return make_branch(k_call_op, k_prologue, k_tail);
     }
 
-    /// `jmp f` at offset 0.
+    /// `jmp f` (ARM64: `b f`) at offset 0.
     auto make_jmp() -> test::code_buffer {
-        return make_branch(0xE9, {}, {});
+        return make_branch(k_jmp_op, {}, {});
+    }
+
+    /// Where the branch at `site` goes now.
+    auto branch_target(std::uintptr_t site) -> std::uintptr_t {
+#ifdef SHNG_ARCH_ARM64
+        std::uint32_t w {};
+        std::memcpy(&w, reinterpret_cast<const void *>(site), sizeof(w));
+        auto imm = static_cast<std::int64_t>(w & 0x03FF'FFFFU);
+        if ((imm & 0x0200'0000) != 0) {
+            imm -= 0x0400'0000;
+        }
+        return site + static_cast<std::uintptr_t>(imm * 4);
+#else
+        std::int32_t disp {};
+        std::memcpy(&disp, reinterpret_cast<const void *>(site + 1), sizeof(disp));
+        return site + 5 + static_cast<std::uintptr_t>(std::intptr_t {disp});
+#endif
     }
 
     /// True if `maps` holds exactly the given entries, in any order.
@@ -200,7 +250,7 @@ namespace {
         return 8;
     }
 
-#ifdef SHNG_ARCH_X64
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
     auto frees() -> std::ptrdiff_t {
         return std::ranges::count(record::events, event::free);
     }
@@ -242,7 +292,7 @@ TEST_CASE("call rel32 redirect") {
     const auto f      = at(buf, k_f_off);
     const auto g      = at(buf, k_g_off);
     const auto site   = buf.address() + k_prologue.size();
-    const auto before = bytes_at(site, 5);
+    const auto before = bytes_at(site, k_branch_size);
     REQUIRE(entry() == 1);
 
     record::clear();
@@ -257,22 +307,23 @@ TEST_CASE("call rel32 redirect") {
     CHECK(static_cast<bool>(*hook));
 
     // In reach: no thunk, one freeze mapping the site to itself (so trap policies cover its
-    // page), the 4 displacement bytes reported.
+    // page), the 4 displacement bytes (ARM64: the instruction word) reported.
     CHECK(record::events == std::vector {event::freeze, event::thaw});
     REQUIRE(record::maps.size() == 1);
     CHECK(maps_are(record::maps[0], {{.from = site, .to = site}}));
     CHECK(record::patches == 1);
     CHECK(record::kind == patch_kind::call_site);
-    CHECK(record::address == site + 1);
-    CHECK(record::original == std::vector(before.begin() + 1, before.end()));
-    CHECK(record::replacement == bytes_at(site + 1, 4));
+    CHECK(record::address == site + k_disp_off);
+    CHECK(record::original == std::vector(before.begin() + k_disp_off, before.end()));
+    CHECK(record::replacement == bytes_at(site + k_disp_off, 4));
+    CHECK(branch_target(site) == reinterpret_cast<std::uintptr_t>(g));
 
     hook->reset();
     CHECK_FALSE(static_cast<bool>(*hook));
     CHECK(entry() == 1);
-    CHECK(bytes_at(site, 5) == before);
+    CHECK(bytes_at(site, k_branch_size) == before);
     CHECK(record::unpatches == 1);
-    CHECK(record::restored == std::vector(before.begin() + 1, before.end()));
+    CHECK(record::restored == std::vector(before.begin() + k_disp_off, before.end()));
     CHECK(record::events == std::vector {event::freeze, event::thaw, event::freeze, event::thaw});
     REQUIRE(record::maps.size() == 2);
     CHECK(maps_are(record::maps[1], {{.from = site, .to = site}}));
@@ -284,7 +335,7 @@ TEST_CASE("jmp rel32 redirect") {
     const auto entry  = buf.as<int()>();
     const auto f      = at(buf, k_f_off);
     const auto g      = at(buf, k_g_off);
-    const auto before = bytes_at(buf.address(), 5);
+    const auto before = bytes_at(buf.address(), k_branch_size);
     REQUIRE(entry() == 1);
 
     record::clear();
@@ -309,10 +360,10 @@ TEST_CASE("jmp rel32 redirect") {
     CHECK(moved.enabled());
     moved.reset();
     CHECK(entry() == 1);
-    CHECK(bytes_at(buf.address(), 5) == before);
+    CHECK(bytes_at(buf.address(), k_branch_size) == before);
 }
 
-#ifdef SHNG_ARCH_X64
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
 TEST_CASE("far destination uses a thunk") {
     auto buf = make_call();
     REQUIRE(buf.address() != 0);
@@ -335,28 +386,44 @@ TEST_CASE("far destination uses a thunk") {
     CHECK(maps_are(record::maps[0], {{.from = site, .to = site}}));
 
     // The displacement lands on the thunk, an absolute jump to g.
-    std::int32_t disp {};
-    std::memcpy(&disp, reinterpret_cast<const void *>(site + 1), sizeof(disp));
-    const std::uintptr_t thunk = site + 5 + static_cast<std::uintptr_t>(std::intptr_t {disp});
+    const std::uintptr_t thunk = branch_target(site);
     CHECK(thunk == record::last_alloc.exec);
-    std::vector<std::uint8_t> expect {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};
-    for (std::size_t i = 0; i < sizeof(std::uint64_t); ++i) {
-        expect.push_back(static_cast<std::uint8_t>(far >> (i * 8)));
-    }
+    const auto quad = [](std::uintptr_t v) -> std::vector<std::uint8_t> {
+        std::vector<std::uint8_t> out;
+        for (std::size_t i = 0; i < sizeof(std::uint64_t); ++i) {
+            out.push_back(static_cast<std::uint8_t>(static_cast<std::uint64_t>(v) >> (i * 8)));
+        }
+        return out;
+    };
+#    ifdef SHNG_ARCH_ARM64
+    // ldr x16, #8; br x16
+    std::vector<std::uint8_t> head {0x50, 0x00, 0x00, 0x58, 0x00, 0x02, 0x1F, 0xD6};
+#    else
+    std::vector<std::uint8_t> head {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};
+#    endif
+    std::vector<std::uint8_t> expect = head;
+    std::ranges::copy(quad(far), std::back_inserter(expect));
     CHECK(bytes_at(thunk, expect.size()) == expect);
 
     // A thread stopped on the thunk while the hook is removed resumes at the old target. The
     // thunk has been published, so a later hook may have recorded it as its original: it is
-    // never freed and still jumps to g.
+    // never freed. On x64 it still jumps to g; on ARM64 it is retargeted to the old target.
     record::events.clear();
     record::maps.clear();
     hook->reset();
     CHECK(entry() == 1);
     CHECK(record::events == std::vector {event::freeze, event::thaw});
     REQUIRE(record::maps.size() == 1);
-    CHECK(maps_are(record::maps[0],
-                   {{.from = site, .to = site},
-                    {.from = thunk, .to = reinterpret_cast<std::uintptr_t>(f)}}));
+    const auto old = reinterpret_cast<std::uintptr_t>(f);
+#    ifdef SHNG_ARCH_ARM64
+    CHECK(maps_are(
+        record::maps[0],
+        {{.from = site, .to = site}, {.from = thunk, .to = old}, {.from = thunk + 4, .to = old}}));
+    expect = head;
+    std::ranges::copy(quad(old), std::back_inserter(expect));
+#    else
+    CHECK(maps_are(record::maps[0], {{.from = site, .to = site}, {.from = thunk, .to = old}}));
+#    endif
     CHECK(bytes_at(thunk, expect.size()) == expect);
 
     os::free(far, os::info().page_size);
@@ -421,16 +488,22 @@ TEST_CASE("stacked call-site hooks keep the earlier hook's thunk") {
         REQUIRE(b.has_value());
         CHECK(reinterpret_cast<std::uintptr_t>(b->original()) == thunk);
 
-        // A finds B's displacement at the site and leaves it; B still calls through A's thunk.
+        // A finds B's displacement at the site and leaves it; B still calls through A's thunk,
+        // which on ARM64 now forwards to the original.
+#    ifdef SHNG_ARCH_ARM64
+        constexpr int k_through_thunk = 1;
+#    else
+        constexpr int k_through_thunk = 2;
+#    endif
         record::unpatches = 0;
         a->reset();
         CHECK(entry() == 3);
         CHECK(record::unpatches == 0);
-        CHECK(b->original()() == 2);
+        CHECK(b->original()() == k_through_thunk);
 
         // B puts back what it found, A's thunk, which must still be there.
         b->reset();
-        CHECK(entry() == 2);
+        CHECK(entry() == k_through_thunk);
         CHECK(frees() == 0);
     }
 
@@ -447,7 +520,7 @@ TEST_CASE("stacked call-site hooks leave a site another hook replaced") {
     const auto g     = at(buf, k_g_off);
     const auto h3    = at(buf, k_h_off);
     const auto site  = buf.address() + k_prologue.size();
-    const auto clean = bytes_at(site, 5);
+    const auto clean = bytes_at(site, k_branch_size);
 
     SECTION("reverse order") {
         auto a = hook_t::create(reinterpret_cast<void *>(site), g);
@@ -460,7 +533,7 @@ TEST_CASE("stacked call-site hooks leave a site another hook replaced") {
         CHECK(entry() == 2);
         a->reset();
         CHECK(entry() == 1);
-        CHECK(bytes_at(site, 5) == clean);
+        CHECK(bytes_at(site, k_branch_size) == clean);
     }
 
     SECTION("creation order") {
@@ -512,8 +585,13 @@ TEST_CASE("call site hook takes noexcept and variadic signatures") {
 }
 
 TEST_CASE("non-branch site rejected") {
+#ifdef SHNG_ARCH_ARM64
+    // mov w0, #42; ret
+    constexpr auto code = test::a64<2>({0x5280'0540, 0xD65F'03C0});
+#else
     constexpr std::array<std::uint8_t, 6> code {0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3};
-    auto                                  buf = test::make_code(code);
+#endif
+    auto buf = test::make_code(code);
     REQUIRE(buf.address() != 0);
     record::clear();
     auto hook = hook_t::create(buf.as<void>(), at(buf, 0));
@@ -523,6 +601,22 @@ TEST_CASE("non-branch site rejected") {
     CHECK(record::events.empty());
 }
 
+#ifdef SHNG_ARCH_ARM64
+TEST_CASE("conditional branch and unaligned sites rejected") {
+    // b.eq #8; ret; ret
+    constexpr auto code = test::a64<3>({0x5400'0040, 0xD65F'03C0, 0xD65F'03C0});
+    auto           buf  = test::make_code(code);
+    REQUIRE(buf.address() != 0);
+    record::clear();
+    for (const std::size_t off : {std::size_t {0}, std::size_t {2}}) {
+        auto hook = hook_t::create(reinterpret_cast<void *>(buf.address() + off), at(buf, 8));
+        REQUIRE_FALSE(hook.has_value());
+        CHECK(hook.error().code == errc::invalid_argument);
+    }
+    CHECK(bytes_at(buf.address(), code.size()) == to_vector(code));
+    CHECK(record::events.empty());
+}
+#else
 TEST_CASE("short jmp rejected") {
     constexpr std::array<std::uint8_t, 3> code {0xEB, 0x00, 0xC3};
     auto                                  buf = test::make_code(code);
@@ -534,6 +628,7 @@ TEST_CASE("short jmp rejected") {
     CHECK(bytes_at(buf.address(), code.size()) == to_vector(code));
     CHECK(record::events.empty());
 }
+#endif
 
 TEST_CASE("unreadable or null call site rejected") {
     const auto page = os::info().page_size;

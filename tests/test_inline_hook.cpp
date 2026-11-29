@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include <algorithm>
 #include <array>
 #include <expected>
 #include <span>
@@ -16,12 +17,14 @@
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/inline_hook.hpp>
 #include <safetyhook-ng/options.hpp>
+#include <safetyhook-ng/policy/alloc.hpp>
 #include <safetyhook-ng/policy/default_policies.hpp>
 #include <safetyhook-ng/policy/memory.hpp>
 #include <safetyhook-ng/policy/threads.hpp>
 
 #include "support/code_buffer.hpp"
 #include "support/counting_threads.hpp"
+#include "support/sample_code.hpp"
 
 #if defined(_MSC_VER)
 #    define SHNG_TEST_NOINLINE __declspec(noinline)
@@ -57,10 +60,7 @@ namespace {
         return {s.begin(), s.end()};
     }
 
-    /// mov eax, 42; mov ecx, 1; add eax, ecx; nop; nop; ret. 14 bytes before the ret, so every
-    /// jump form fits, and the same bytes mean the same thing on x86 and x64.
-    constexpr std::array<std::uint8_t, 15> k_ret43 {
-        0xB8, 0x2A, 0x00, 0x00, 0x00, 0xB9, 0x01, 0x00, 0x00, 0x00, 0x01, 0xC8, 0x90, 0x90, 0xC3};
+    using test::k_ret43;
 
     /// One hook object per hook type, so a plain function can reach original().
     template<class Hook>
@@ -261,6 +261,7 @@ TEST_CASE("enable failure is reported once and not as a form attempt", "[inline]
     CHECK(bytes_at(code.address(), k_ret43.size()) == to_vector(k_ret43));
 }
 
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
 TEST_CASE("hot patch over CC padding", "[inline]") {
     using hook_t = inline_hook<int(), patched<patch::hot_patch_first>>;
     constexpr std::array<std::uint8_t, 12>
@@ -335,6 +336,7 @@ TEST_CASE("hook over an internal branch into the stolen range runs", "[inline]")
     slot<hook_t>::hook.reset();
     CHECK(code.as<int()>()() == 1);
 }
+#endif
 
 #if defined(SHNG_ARCH_X64)
 namespace {
@@ -400,6 +402,415 @@ TEST_CASE("rip-relative target relocates", "[inline]") {
     CHECK(slot<hook_t>::hook.original()() == static_cast<int>(k_word));
     CHECK(code.as<int()>()() == static_cast<int>(k_word) + 100);
     slot<hook_t>::hook.reset();
+}
+#endif
+
+#ifdef SHNG_ARCH_ARM64
+namespace {
+    using test::a64;
+
+    constexpr std::uint32_t k_bti_jc    = 0xD503'24DFU;
+    constexpr std::uint32_t k_ldr_x16_8 = 0x5800'0050U;
+    constexpr std::uint32_t k_br_x16    = 0xD61F'0200U;
+    constexpr std::uint32_t k_b_mask    = 0xFC00'0000U;
+    constexpr std::uint32_t k_b         = 0x1400'0000U;
+    /// Beyond imm19 (+/-1 MiB, LDR literal, CBZ) but inside imm26 (+/-128 MiB, B).
+    constexpr std::uintptr_t k_mid_distance = std::uintptr_t {4} << 20;
+    /// Beyond imm26.
+    constexpr std::uintptr_t k_far_distance = std::uintptr_t {512} << 20;
+
+    using user_policies = with_alloc<test_policies, alloc::user>;
+
+    struct hot_only {
+        static constexpr std::array forms {jump_form::hot_patch};
+    };
+
+    template<class P>
+    using user_patched = with_patch<user_policies, P>;
+
+    /// One hook object per hook type, for an `int(int)` original.
+    template<class Hook>
+    struct arg_slot {
+        static inline Hook hook;
+
+        static auto plus_100(int x) -> int { return hook.original()(x) + 100; }
+    };
+
+    auto word_at(std::uintptr_t address) -> std::uint32_t {
+        std::uint32_t w {};
+        std::memcpy(&w, reinterpret_cast<const void *>(address), sizeof(w));
+        return w;
+    }
+
+    auto quad_at(std::uintptr_t address) -> std::uint64_t {
+        std::uint64_t q {};
+        std::memcpy(&q, reinterpret_cast<const void *>(address), sizeof(q));
+        return q;
+    }
+
+    /// Where the `B` at `at` goes.
+    auto b_target(std::uintptr_t at) -> std::uintptr_t {
+        const std::uint32_t w   = word_at(at);
+        auto                imm = static_cast<std::int64_t>(w & 0x03FF'FFFFU);
+        if ((imm & 0x0200'0000) != 0) {
+            imm -= 0x0400'0000;
+        }
+        return at + static_cast<std::uintptr_t>(imm * 4);
+    }
+
+    /// An arena of arena::max_size bytes at least `distance` from `near`, for alloc::user.
+    struct placed_arena {
+        placed_arena(std::uintptr_t near, std::uintptr_t distance)
+            : mem(test::make_code_away(near, distance, {}, arena::max_size)) {}
+
+        [[nodiscard]] auto ok() const -> bool { return mem.address() != 0; }
+
+        test::code_buffer mem;
+        arena             region {mem.address(), mem.address(), mem.size()};
+    };
+
+    /// cbz w0, #16; mov w0, #7; nop; ret; mov w0, #9; ret: 9 for 0, else 7. The CBZ target is
+    /// just past the 16 bytes abs_indirect steals.
+    constexpr auto k_cbz =
+        a64<6>({0x3400'0080, 0x5280'00E0, 0xD503'201F, 0xD65F'03C0, 0x5280'0120, 0xD65F'03C0});
+
+    /// adrp x1, <this page>; add x1, x1, #0x40; ldr w0, [x1]; ldr w2, <0x48>; add w0, w0, w2;
+    /// ret; then 1000 at 0x40 and 234 at 0x48: 1234 when the buffer is page aligned.
+    auto make_adrp_literal() -> test::code_buffer {
+        std::array<std::uint8_t, 0x4C> bytes {};
+        const auto                     code =
+            a64<6>({0x9000'0001, 0x9101'0021, 0xB940'0020, 0x1800'01E2, 0x0B02'0000, 0xD65F'03C0});
+        std::ranges::copy(code, bytes.begin());
+        const std::uint32_t a = 1000;
+        const std::uint32_t b = 234;
+        std::memcpy(bytes.data() + 0x40, &a, sizeof(a));
+        std::memcpy(bytes.data() + 0x48, &b, sizeof(b));
+        return test::make_code(bytes);
+    }
+} // namespace
+
+TEST_CASE("ARM64 rel32 patch is a B and original() starts with BTI jc", "[inline]") {
+    using hook_t = inline_hook<int(), patched<patch::rel32_only>>;
+    auto code    = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    auto h = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100);
+    REQUIRE(h.has_value());
+    slot<hook_t>::hook = std::move(*h);
+    auto &hook         = slot<hook_t>::hook;
+    CHECK(hook.original_bytes().size() == 4);
+    CHECK((word_at(code.address()) & k_b_mask) == k_b);
+    const auto entry = reinterpret_cast<std::uintptr_t>(hook.original());
+    CHECK(word_at(entry) == k_bti_jc);
+    // The copied `mov w0, #42`, then the B back to the `mov w1, #1` after it.
+    CHECK(word_at(entry + 4) == 0x5280'0540U);
+    CHECK(b_target(entry + 8) == code.address() + 4);
+    CHECK(code.as<int()>()() == 143);
+    CHECK(hook.original()() == 43);
+    hook.reset();
+    CHECK(bytes_at(code.address(), k_ret43.size()) == to_vector(k_ret43));
+}
+
+TEST_CASE("ARM64 destination beyond B reach goes through a thunk", "[inline]") {
+    using hook_t = inline_hook<int(), patched<patch::rel32_only>>;
+    auto code    = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    // mov w0, #7; ret
+    const auto far =
+        test::make_code_away(code.address(), k_far_distance, a64<2>({0x5280'00E0, 0xD65F'03C0}));
+    if (far.address() == 0) {
+        SKIP("no page could be mapped 512 MiB or more from the target");
+    }
+    auto h = hook_t::create(code.as<int()>(), far.as<int()>());
+    REQUIRE(h.has_value());
+    CHECK(code.as<int()>()() == 7);
+    CHECK(h->original()() == 43);
+
+    const std::uintptr_t thunk = b_target(code.address());
+    const auto           entry = reinterpret_cast<std::uintptr_t>(h->original());
+    CHECK(entry == thunk + 16);
+    CHECK(word_at(thunk) == k_ldr_x16_8);
+    CHECK(word_at(thunk + 4) == k_br_x16);
+    CHECK(quad_at(thunk + 8) == far.address());
+    CHECK(word_at(entry) == k_bti_jc);
+    h->reset();
+    CHECK(code.as<int()>()() == 43);
+}
+
+TEST_CASE("ARM64 trampoline out of B reach fails and leaves the target unchanged", "[inline]") {
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    placed_arena far {code.address(), k_far_distance};
+    if (!far.ok()) {
+        SKIP("no page could be mapped 512 MiB or more from the target");
+    }
+    const options o {.user_arena = &far.region};
+
+    SECTION("rel32") {
+        using hook_t = inline_hook<int(), user_patched<patch::rel32_only>>;
+        const auto h = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100, o);
+        REQUIRE_FALSE(h.has_value());
+        CHECK(h.error().code == errc::no_memory_in_range);
+        REQUIRE(h.error().attempt_count == 1);
+        CHECK(h.error().attempts[0].form == jump_form::rel32);
+    }
+    SECTION("the default forms never fall back to the absolute form") {
+        using hook_t = inline_hook<int(), user_policies>;
+        const auto h = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100, o);
+        REQUIRE_FALSE(h.has_value());
+        CHECK(h.error().code == errc::no_memory_in_range);
+        CHECK(h.error().attempt_count == 1);
+    }
+    SECTION("abs_indirect without allow_scratch_clobber") {
+        using hook_t = inline_hook<int(), user_patched<patch::abs_only>>;
+        const auto h = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100, o);
+        REQUIRE_FALSE(h.has_value());
+        CHECK(h.error().code == errc::ip_relative_out_of_range);
+        REQUIRE(h.error().attempt_count == 1);
+        CHECK(h.error().attempts[0].form == jump_form::abs_indirect);
+    }
+    CHECK(bytes_at(code.address(), k_ret43.size()) == to_vector(k_ret43));
+    CHECK(code.as<int()>()() == 43);
+}
+
+TEST_CASE("ARM64 abs form installs with allow_scratch_clobber", "[inline]") {
+    using hook_t = inline_hook<int(), patched<patch::abs_only>>;
+    auto code    = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    auto h = hook_t::create(code.as<int()>(),
+                            &slot<hook_t>::plus_100,
+                            options {.allow_scratch_clobber = true});
+    REQUIRE(h.has_value());
+    slot<hook_t>::hook = std::move(*h);
+    auto &hook         = slot<hook_t>::hook;
+    CHECK(hook.form() == jump_form::abs_indirect);
+    CHECK(hook.original_bytes().size() == 16);
+    CHECK(word_at(code.address()) == k_ldr_x16_8);
+    CHECK(word_at(code.address() + 4) == k_br_x16);
+    CHECK(quad_at(code.address() + 8) == reinterpret_cast<std::uintptr_t>(&slot<hook_t>::plus_100));
+    CHECK(code.as<int()>()() == 143);
+    CHECK(hook.original()() == 43);
+    hook.reset();
+    CHECK(bytes_at(code.address(), k_ret43.size()) == to_vector(k_ret43));
+}
+
+TEST_CASE("ARM64 abs form with a far trampoline returns through x16", "[inline]") {
+    using hook_t = inline_hook<int(), user_patched<patch::abs_only>>;
+    auto code    = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    placed_arena far {code.address(), k_far_distance};
+    if (!far.ok()) {
+        SKIP("no page could be mapped 512 MiB or more from the target");
+    }
+    auto h = hook_t::create(code.as<int()>(),
+                            &slot<hook_t>::plus_100,
+                            options {.user_arena = &far.region, .allow_scratch_clobber = true});
+    REQUIRE(h.has_value());
+    slot<hook_t>::hook = std::move(*h);
+    auto      &hook    = slot<hook_t>::hook;
+    const auto entry   = reinterpret_cast<std::uintptr_t>(hook.original());
+    CHECK(entry >= far.mem.address());
+    CHECK(entry < far.mem.address() + far.mem.size());
+    // BTI jc, the four stolen plain instructions, then the x16 jump back past them.
+    CHECK(word_at(entry) == k_bti_jc);
+    CHECK(word_at(entry + 20) == k_ldr_x16_8);
+    CHECK(word_at(entry + 24) == k_br_x16);
+    CHECK(quad_at(entry + 28) == code.address() + 16);
+    CHECK(code.as<int()>()() == 143);
+    CHECK(hook.original()() == 43);
+    hook.reset();
+    CHECK(code.as<int()>()() == 43);
+}
+
+// Catch2's assertion macros count as branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("ARM64 conditional branch in the stolen bytes", "[inline]") {
+    auto code = test::make_code(k_cbz);
+    REQUIRE(code.address() != 0);
+    const auto fn = code.as<int(int)>();
+    REQUIRE(fn(0) == 9);
+    REQUIRE(fn(1) == 7);
+
+    const auto check = [&](auto &hook) -> void {
+        CHECK(fn(0) == 109);
+        CHECK(fn(1) == 107);
+        CHECK(hook.original()(0) == 9);
+        CHECK(hook.original()(1) == 7);
+        hook.reset();
+        CHECK(bytes_at(code.address(), k_cbz.size()) == to_vector(k_cbz));
+    };
+
+    SECTION("near trampoline") {
+        using hook_t = inline_hook<int(int), patched<patch::rel32_only>>;
+        auto h       = hook_t::create(fn, &arg_slot<hook_t>::plus_100);
+        REQUIRE(h.has_value());
+        arg_slot<hook_t>::hook = std::move(*h);
+        check(arg_slot<hook_t>::hook);
+    }
+    SECTION("trampoline beyond CBZ reach: inverted CBNZ over a B") {
+        using hook_t = inline_hook<int(int), user_patched<patch::rel32_only>>;
+        placed_arena mid {code.address(), k_mid_distance};
+        if (!mid.ok()) {
+            SKIP("no page could be mapped 4 MiB or more from the target");
+        }
+        auto h =
+            hook_t::create(fn, &arg_slot<hook_t>::plus_100, options {.user_arena = &mid.region});
+        REQUIRE(h.has_value());
+        const auto entry = reinterpret_cast<std::uintptr_t>(h->original());
+        // cbnz w0, #8; b <code + 16>
+        CHECK(word_at(entry + 4) == 0x3500'0040U);
+        CHECK(b_target(entry + 8) == code.address() + 16);
+        arg_slot<hook_t>::hook = std::move(*h);
+        check(arg_slot<hook_t>::hook);
+    }
+    SECTION("trampoline beyond B reach: inverted CBNZ over the x16 branch") {
+        using hook_t = inline_hook<int(int), user_patched<patch::abs_only>>;
+        placed_arena far {code.address(), k_far_distance};
+        if (!far.ok()) {
+            SKIP("no page could be mapped 512 MiB or more from the target");
+        }
+        auto h = hook_t::create(fn,
+                                &arg_slot<hook_t>::plus_100,
+                                options {.user_arena = &far.region, .allow_scratch_clobber = true});
+        REQUIRE(h.has_value());
+        const auto entry = reinterpret_cast<std::uintptr_t>(h->original());
+        // cbnz w0, #20; ldr x16, #8; br x16; .quad <code + 16>
+        CHECK(word_at(entry + 4) == 0x3500'00A0U);
+        CHECK(word_at(entry + 8) == k_ldr_x16_8);
+        CHECK(quad_at(entry + 16) == code.address() + 16);
+        arg_slot<hook_t>::hook = std::move(*h);
+        check(arg_slot<hook_t>::hook);
+    }
+}
+
+// Catch2's assertion macros count as branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("ARM64 ADRP + ADD and LDR literal in the stolen bytes", "[inline]") {
+    auto code = make_adrp_literal();
+    REQUIRE(code.address() != 0);
+    const auto clean = bytes_at(code.address(), 24);
+    REQUIRE(code.as<int()>()() == 1234);
+
+    const auto check = [&](auto &hook) -> void {
+        CHECK(code.as<int()>()() == 1334);
+        CHECK(hook.original()() == 1234);
+        hook.reset();
+        CHECK(bytes_at(code.address(), 24) == clean);
+        CHECK(code.as<int()>()() == 1234);
+    };
+
+    SECTION("rel32 steals the ADRP, near trampoline") {
+        using hook_t = inline_hook<int(), patched<patch::rel32_only>>;
+        auto h       = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100);
+        REQUIRE(h.has_value());
+        slot<hook_t>::hook = std::move(*h);
+        check(slot<hook_t>::hook);
+    }
+    SECTION("abs steals ADRP, ADD, LDR and LDR literal, trampoline beyond LDR literal reach") {
+        using hook_t = inline_hook<int(), user_patched<patch::abs_only>>;
+        placed_arena mid {code.address(), k_mid_distance};
+        if (!mid.ok()) {
+            SKIP("no page could be mapped 4 MiB or more from the target");
+        }
+        auto h = hook_t::create(code.as<int()>(),
+                                &slot<hook_t>::plus_100,
+                                options {.user_arena = &mid.region, .allow_scratch_clobber = true});
+        REQUIRE(h.has_value());
+        const auto entry = reinterpret_cast<std::uintptr_t>(h->original());
+        // ADRP x1 -> ldr x1, #8; b #12; .quad <page>.
+        CHECK(word_at(entry + 4) == 0x5800'0041U);
+        CHECK(quad_at(entry + 12) == code.address());
+        slot<hook_t>::hook = std::move(*h);
+        check(slot<hook_t>::hook);
+    }
+    SECTION("abs, trampoline beyond B reach") {
+        using hook_t = inline_hook<int(), user_patched<patch::abs_only>>;
+        placed_arena far {code.address(), k_far_distance};
+        if (!far.ok()) {
+            SKIP("no page could be mapped 512 MiB or more from the target");
+        }
+        auto h = hook_t::create(code.as<int()>(),
+                                &slot<hook_t>::plus_100,
+                                options {.user_arena = &far.region, .allow_scratch_clobber = true});
+        REQUIRE(h.has_value());
+        slot<hook_t>::hook = std::move(*h);
+        check(slot<hook_t>::hook);
+    }
+}
+
+TEST_CASE("ARM64 LDR literal as the stolen instruction", "[inline]") {
+    using hook_t = inline_hook<int(), user_patched<patch::rel32_only>>;
+    // ldr w0, #8; ret; .word 0x1234567
+    const auto bytes = a64<3>({0x1800'0040, 0xD65F'03C0, 0x0123'4567});
+    auto       code  = test::make_code(bytes);
+    REQUIRE(code.address() != 0);
+    REQUIRE(code.as<int()>()() == 0x123'4567);
+    placed_arena mid {code.address(), k_mid_distance};
+    if (!mid.ok()) {
+        SKIP("no page could be mapped 4 MiB or more from the target");
+    }
+    auto h = hook_t::create(code.as<int()>(),
+                            &slot<hook_t>::plus_100,
+                            options {.user_arena = &mid.region});
+    REQUIRE(h.has_value());
+    slot<hook_t>::hook = std::move(*h);
+    CHECK(slot<hook_t>::hook.original()() == 0x123'4567);
+    CHECK(code.as<int()>()() == 0x123'4567 + 100);
+    slot<hook_t>::hook.reset();
+    CHECK(bytes_at(code.address(), bytes.size()) == to_vector(bytes));
+}
+
+TEST_CASE("ARM64 hook over an internal branch into the stolen range runs", "[inline]") {
+    using hook_t = inline_hook<int(), patched<patch::abs_only>>;
+    // mov w0, #0; cbz w0, #8; mov w0, #5; add w0, w0, #1; ret. The CBZ lands on the ADD, inside
+    // the 16 stolen bytes, so it must be retargeted to the relocated copy.
+    const auto bytes = a64<5>({0x5280'0000, 0x3400'0040, 0x5280'00A0, 0x1100'0400, 0xD65F'03C0});
+    auto       code  = test::make_code(bytes);
+    REQUIRE(code.address() != 0);
+    REQUIRE(code.as<int()>()() == 1);
+    auto h = hook_t::create(code.as<int()>(),
+                            &slot<hook_t>::plus_100,
+                            options {.allow_scratch_clobber = true});
+    REQUIRE(h.has_value());
+    slot<hook_t>::hook = std::move(*h);
+    CHECK(code.as<int()>()() == 101);
+    CHECK(slot<hook_t>::hook.original()() == 1);
+    slot<hook_t>::hook.reset();
+    CHECK(code.as<int()>()() == 1);
+}
+
+TEST_CASE("ARM64 function shorter than the abs patch fails", "[inline]") {
+    using hook_t = inline_hook<int(), patched<patch::abs_only>>;
+    // ret; brk #0; brk #0; brk #0
+    const auto bytes = a64<4>({0xD65F'03C0, 0xD420'0000, 0xD420'0000, 0xD420'0000});
+    auto       code  = test::make_code(bytes);
+    REQUIRE(code.address() != 0);
+    const auto h = hook_t::create(code.as<int()>(),
+                                  &slot<hook_t>::plus_100,
+                                  options {.allow_scratch_clobber = true});
+    REQUIRE_FALSE(h.has_value());
+    CHECK(h.error().code == errc::not_enough_space);
+    CHECK(bytes_at(code.address(), bytes.size()) == to_vector(bytes));
+}
+
+TEST_CASE("ARM64 has no hot patch and needs aligned targets", "[inline]") {
+    STATIC_REQUIRE(patch::hot_patch_first::forms.size() == 1);
+    STATIC_REQUIRE(patch::hot_patch_first::forms[0] == jump_form::rel32);
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    {
+        using hook_t = inline_hook<int(), patched<hot_only>>;
+        const auto h = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100);
+        REQUIRE_FALSE(h.has_value());
+        CHECK(h.error().code == errc::invalid_argument);
+    }
+    {
+        using hook_t = inline_hook<int(), patched<patch::rel32_only>>;
+        const auto h =
+            hook_t::create(reinterpret_cast<void *>(code.address() + 2), &slot<hook_t>::plus_100);
+        REQUIRE_FALSE(h.has_value());
+        CHECK(h.error().code == errc::invalid_argument);
+    }
+    CHECK(bytes_at(code.address(), k_ret43.size()) == to_vector(k_ret43));
 }
 #endif
 
@@ -482,13 +893,23 @@ TEST_CASE("disable maps cover the trampoline jump back", "[inline]") {
     auto h = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100);
     REQUIRE(h.has_value());
     const auto entry = reinterpret_cast<std::uintptr_t>(h->original());
-    // rel32 steals `mov eax, 42` alone, copied unchanged, so the jump back follows its copy.
+    // rel32 steals `mov eax, 42` (ARM64: `mov w0, #42`) alone, copied unchanged, so the jump
+    // back follows its copy. On ARM64 the copy comes after the `BTI jc` at the entry.
+#ifdef SHNG_ARCH_ARM64
+    constexpr std::size_t k_stolen = 4;
+    constexpr std::size_t k_bti    = 4;
+#else
+    constexpr std::size_t k_stolen = 5;
+    constexpr std::size_t k_bti    = 0;
+#endif
     const std::size_t stolen = h->original_bytes().size();
-    REQUIRE(stolen == 5);
-    CHECK(test::counting_threads::has_map(code.address(), entry));
+    REQUIRE(stolen == k_stolen);
+    const std::uintptr_t copy = entry + k_bti;
+    CHECK(test::counting_threads::has_map(code.address(), copy));
     REQUIRE(h->disable().has_value());
     CHECK(test::counting_threads::has_map(entry, code.address()));
-    CHECK(test::counting_threads::has_map(entry + stolen, code.address() + stolen));
+    CHECK(test::counting_threads::has_map(copy, code.address()));
+    CHECK(test::counting_threads::has_map(copy + stolen, code.address() + stolen));
     h->reset();
 }
 

@@ -233,7 +233,7 @@ namespace shng {
                      mid_user_fn    fn,
                      void          *user,
                      const options &o) -> std::expected<void, error> {
-            const auto a = detail::analyze_inline(target, form);
+            const auto a = detail::analyze_inline(target, form, o);
             if (!a) {
                 return std::unexpected {a.error()};
             }

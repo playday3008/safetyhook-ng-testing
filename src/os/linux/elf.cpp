@@ -129,13 +129,18 @@ namespace shng::elf {
     namespace {
         namespace de = detail::elf;
 
-#ifdef SHNG_ARCH_X64
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
         using reloc_t                      = ElfW(Rela);
         constexpr ElfW(Sxword) reloc_table = DT_RELA;
         constexpr ElfW(Sxword) reloc_size  = DT_RELASZ;
         constexpr ElfW(Sxword) reloc_entry = DT_RELAENT;
-        constexpr std::uint32_t jump_slot  = R_X86_64_JUMP_SLOT;
-        constexpr std::uint32_t glob_dat   = R_X86_64_GLOB_DAT;
+#    ifdef SHNG_ARCH_X64
+        constexpr std::uint32_t jump_slot = R_X86_64_JUMP_SLOT;
+        constexpr std::uint32_t glob_dat  = R_X86_64_GLOB_DAT;
+#    else
+        constexpr std::uint32_t jump_slot = R_AARCH64_JUMP_SLOT;
+        constexpr std::uint32_t glob_dat  = R_AARCH64_GLOB_DAT;
+#    endif
 
         constexpr auto reloc_type(ElfW(Xword) info) -> std::uint32_t {
             return static_cast<std::uint32_t>(ELF64_R_TYPE(info));
@@ -157,11 +162,9 @@ namespace shng::elf {
         constexpr auto reloc_sym(ElfW(Word) info) -> std::size_t {
             return static_cast<std::size_t>(ELF32_R_SYM(info));
         }
-#elifndef SHNG_ARCH_ARM64
+#else
 #    error "safetyhook-ng: no ELF relocation types for this architecture"
 #endif
-
-#ifndef SHNG_ARCH_ARM64
 
         /// The d_val and d_ptr entries find_got needs, as read from PT_DYNAMIC.
         struct dynamic_info {
@@ -335,7 +338,6 @@ namespace shng::elf {
             }
             return {};
         }
-#endif
 
         struct base_request {
             const char    *suffix;
@@ -388,9 +390,6 @@ namespace shng::elf {
         if (module == 0 || symbol.empty()) {
             return make_error(errc::invalid_argument, module);
         }
-#ifdef SHNG_ARCH_ARM64
-        return make_error(errc::unsupported_instruction, module);
-#else
         const auto m = de::find_module(module);
         if (!m) {
             return std::unexpected {m.error()};
@@ -410,7 +409,6 @@ namespace shng::elf {
             return make_error(errc::invalid_argument, module);
         }
         return out;
-#endif
     }
 } // namespace shng::elf
 

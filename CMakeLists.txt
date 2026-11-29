@@ -47,6 +47,7 @@ set(SHNG_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/decode/capstone.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/alloc.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/block_heap.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/call_site_engine.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/error.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/freeze_lock.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/heap.cpp"
@@ -58,14 +59,14 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)
     list(APPEND SHNG_SOURCES
         "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/x86/jumps.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/x86/relocate.cpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/call_site_engine.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/mid_engine.cpp"
     )
 endif()
-# The AArch64 encoders and relocator are pure computation, so test builds compile them on every
-# host and the relocator tests run there too.
+# The AArch64 encoders, relocator and trampoline layout are pure computation, so test builds
+# compile them on every host and their tests run there too.
 if(SHNG_BUILD_TESTS OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|AARCH64|arm64|ARM64)$")
     list(APPEND SHNG_SOURCES
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/arm64/inline_plan.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/arm64/jumps.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/arm64/relocate.cpp"
     )

@@ -54,8 +54,9 @@ namespace shng::elf {
     /// with errc::invalid_argument for a null module or empty symbol, an address in no loaded
     /// module, a dynamic section or relocation table that is missing pieces or points outside
     /// the module, or a symbol no such relocation names, and with errc::not_enough_space if
-    /// more than max_got_slots slots name it. On ARM64 it always fails with
-    /// errc::unsupported_instruction: the AArch64 relocation types are added later in step 3.
+    /// more than max_got_slots slots name it. The relocation types are R_X86_64_JUMP_SLOT and
+    /// GLOB_DAT (RELA) on x64, R_386_JMP_SLOT and GLOB_DAT (REL) on x86, and
+    /// R_AARCH64_JUMP_SLOT and GLOB_DAT (RELA) on ARM64.
     SHNG_API auto find_got(std::uintptr_t module, std::string_view symbol)
         -> std::expected<got_slots, error>;
 } // namespace shng::elf

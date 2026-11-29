@@ -37,9 +37,11 @@ namespace shng {
 
         /// The thunk an export address table entry is pointed at, and the RVA that reaches it.
         /// x64: `FF 25 02 00 00 00` (jmp [rip+2]), `CC CC`, then the u64 target at +8. x86:
-        /// `FF 25 <thunk + 8>` (jmp [abs32]), `CC CC`, then the u32 target at +8. The target
-        /// is a separate aligned word, so the thunk can be retargeted with one atomic store
-        /// while other threads run it.
+        /// `FF 25 <thunk + 8>` (jmp [abs32]), `CC CC`, then the u32 target at +8. ARM64:
+        /// `LDR x16, #8; BR x16`, then the u64 target at +8; x16 is clobbered on the way into the
+        /// destination, as by a linker veneer. The target is a separate aligned word, so the
+        /// thunk can be retargeted with one atomic store while other threads run it; on ARM64
+        /// the LDR reads it as data, so no instruction-cache flush is needed for that store.
         struct export_thunk {
             std::array<std::uint8_t, export_thunk_alloc> bytes {};
             /// `thunk.exec - module`, modulo 2^32 on x86.
@@ -69,8 +71,7 @@ namespace shng {
         /// not pointer-aligned; with errc::ip_relative_out_of_range if the RVA would be 0, would
         /// not fit in 32 bits, or would fall inside the export directory (where it would read
         /// as a forwarder); and with errc::not_enough_space if `thunk` is smaller than
-        /// export_thunk_alloc. Writes nothing. On ARM64 it always fails with
-        /// errc::unsupported_instruction: the AArch64 thunk is added later in step 3.
+        /// export_thunk_alloc. Writes nothing.
         SHNG_API auto plan_export_thunk(std::uintptr_t           module,
                                         const alloc::allocation &thunk,
                                         std::uintptr_t           destination)
@@ -311,9 +312,7 @@ namespace shng {
         /// allocator's error if no thunk fits within 4 GiB above the module; with
         /// errc::thread_freeze_failed if the freeze lock is not free within `o.lock_timeout_ms`;
         /// and with the memory policy's error if the export table's page cannot be made writable. A
-        /// failed create leaves the entry unchanged and nothing allocated. On ARM64 a create that
-        /// finds the export fails with errc::unsupported_instruction until the AArch64 thunk is
-        /// added later in step 3.
+        /// failed create leaves the entry unchanged and nothing allocated.
         [[nodiscard]] static auto create(std::uintptr_t   module,
                                          std::string_view symbol,
                                          fn_type          destination,

@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include <array>
 #include <expected>
 #include <span>
 #include <vector>
@@ -47,13 +48,11 @@ namespace {
         return {s.begin(), s.end()};
     }
 
-#ifndef SHNG_ARCH_ARM64
     auto word_bytes(std::uint32_t w) -> std::vector<std::uint8_t> {
         std::vector<std::uint8_t> out(sizeof(w));
         std::memcpy(out.data(), &w, sizeof(w));
         return out;
     }
-#endif
 
     struct recording_observer {
         static inline int                       patches {};
@@ -222,24 +221,6 @@ TEST_CASE("iat by ordinal", "[pe][iat]") {
     CHECK(call(21) == 42);
 }
 
-#ifdef SHNG_ARCH_ARM64
-TEST_CASE("eat hook fails with unsupported_instruction on ARM64 and changes nothing", "[pe][eat]") {
-    const std::uintptr_t dll    = load(k_export_dll);
-    const std::uintptr_t before = proc(dll, "shng_test_export");
-    const auto           entry  = pe::find_export_rva(dll, "shng_test_export");
-    REQUIRE(entry.has_value());
-    const std::uint32_t old_rva = read_rva(*entry);
-    counting_alloc::allocs      = 0;
-    counting_alloc::frees       = 0;
-
-    auto h = eat_hook<export_fn, counted>::create(dll, "shng_test_export", &hooked_export);
-    REQUIRE_FALSE(h.has_value());
-    CHECK(h.error().code == errc::unsupported_instruction);
-    CHECK(read_rva(*entry) == old_rva);
-    CHECK(proc(dll, "shng_test_export") == before);
-    CHECK(counting_alloc::allocs == counting_alloc::frees);
-}
-#else
 TEST_CASE("eat hook changes GetProcAddress result", "[pe][eat]") {
     const std::uintptr_t dll    = load(k_export_dll);
     const std::uintptr_t before = proc(dll, "shng_test_export");
@@ -258,6 +239,16 @@ TEST_CASE("eat hook changes GetProcAddress result", "[pe][eat]") {
     const std::uintptr_t now = proc(dll, "shng_test_export");
     CHECK(now == h->thunk());
     CHECK(now != before);
+#ifdef SHNG_ARCH_ARM64
+    // ldr x16, #8; br x16; .quad hooked_export
+    std::array<std::uint32_t, 2> words {};
+    std::memcpy(words.data(), reinterpret_cast<const void *>(now), sizeof(words));
+    CHECK(words[0] == 0x5800'0050U);
+    CHECK(words[1] == 0xD61F'0200U);
+    std::uint64_t literal {};
+    std::memcpy(&literal, reinterpret_cast<const void *>(now + 8), sizeof(literal));
+    CHECK(literal == reinterpret_cast<std::uintptr_t>(&hooked_export));
+#endif
     CHECK(reinterpret_cast<export_fn *>(now)(3) == 300);
     CHECK(h->original() == reinterpret_cast<export_fn *>(before));
     CHECK(h->original()(3) == 4);
@@ -315,7 +306,6 @@ TEST_CASE("eat thunk is freed only if it was never published", "[pe][eat]") {
     CHECK(stale(5) == 6);
     CHECK(proc(dll, "shng_test_export") == before);
 }
-#endif
 
 TEST_CASE("forwarded export rejected", "[pe][eat]") {
     const std::uintptr_t dll    = load(k_export_dll);

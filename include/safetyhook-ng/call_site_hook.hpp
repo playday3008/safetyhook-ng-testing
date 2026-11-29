@@ -1,34 +1,33 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+#include <array>
+#include <atomic>
+#include <expected>
+#include <span>
+#include <type_traits>
+#include <utility>
+
 #include <safetyhook-ng/config.hpp>
-
-#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
-
-#    include <cstddef>
-#    include <cstdint>
-#    include <cstring>
-
-#    include <array>
-#    include <expected>
-#    include <span>
-#    include <type_traits>
-#    include <utility>
-
-#    include <safetyhook-ng/detail/insn.hpp>
-#    include <safetyhook-ng/error.hpp>
-#    include <safetyhook-ng/options.hpp>
-#    include <safetyhook-ng/os.hpp>
-#    include <safetyhook-ng/policy/alloc.hpp>
-#    include <safetyhook-ng/policy/default_policies.hpp>
-#    include <safetyhook-ng/policy/threads.hpp>
+#include <safetyhook-ng/detail/insn.hpp>
+#include <safetyhook-ng/error.hpp>
+#include <safetyhook-ng/options.hpp>
+#include <safetyhook-ng/os.hpp>
+#include <safetyhook-ng/policy/alloc.hpp>
+#include <safetyhook-ng/policy/default_policies.hpp>
+#include <safetyhook-ng/policy/threads.hpp>
 
 namespace shng {
     namespace detail {
         /// Everything needed to enable and disable one call-site hook.
         struct call_site_plan {
-            /// Address of the `call rel32` or `jmp rel32`.
+            /// Address of the `call rel32` or `jmp rel32` (ARM64: `BL` or `B`).
             std::uintptr_t site {};
-            /// Address of its 4 displacement bytes.
+            /// Address of its 4 displacement bytes. On ARM64 the whole instruction word is
+            /// rewritten, so this is `site` and the displacements are instruction words.
             std::uintptr_t disp_address {};
             std::uint32_t  old_disp {};
             std::uint32_t  new_disp {};
@@ -41,22 +40,31 @@ namespace shng {
         };
 
         /// Thunk allocations stay this far from the site, so a rel32 from the end of the
-        /// branch reaches every byte of them.
+        /// branch (ARM64: an imm26 from the branch itself) reaches every byte of them.
+#ifdef SHNG_ARCH_ARM64
+        inline constexpr std::uintptr_t call_site_reach = (std::uintptr_t {1} << 27) - 16;
+        /// Offset of the 8-byte jump target in the ARM64 thunk `LDR x16, #8; BR x16; .quad`.
+        inline constexpr std::size_t call_site_thunk_target = 8;
+#else
         inline constexpr std::uintptr_t call_site_reach = (std::uintptr_t {1} << 31) - 16;
+#endif
 
         /// Decodes the instruction at `site`. Fails with errc::invalid_argument for a null
         /// site, one that is not mapped and readable, or an instruction other than a `call` or
-        /// `jmp` with a 4-byte relative displacement (so `jmp rel8` is rejected), and with the
-        /// decoder's error if the bytes do not decode.
+        /// `jmp` with a 4-byte relative displacement (so `jmp rel8` is rejected; on ARM64 anything
+        /// but `B`/`BL` imm26, or a site that is not 4-byte aligned), and with the decoder's
+        /// error if the bytes do not decode.
         SHNG_API auto analyze_call_site(std::uintptr_t site) -> std::expected<decode::insn, error>;
 
         /// Computes the displacement that sends the branch `i` to `destination`. If the
-        /// destination is out of rel32 reach (x64 only), the displacement targets `thunk`, which
-        /// must be within reach and at least 14 bytes, and the plan carries the absolute jump to
-        /// write there. Fails with errc::invalid_argument for a null destination or an
-        /// instruction analyze_call_site would reject, with errc::ip_relative_out_of_range if a
-        /// thunk is needed and `thunk` is null or out of reach, and with errc::not_enough_space if
-        /// it is too small. Reads and writes nothing.
+        /// destination is out of rel32 reach (x64) or B reach (ARM64), the displacement targets
+        /// `thunk`, which must be within reach and at least 14 bytes (ARM64: 16, 8-byte aligned
+        /// at both its exec and write address), and the plan carries the absolute jump to write
+        /// there: `jmp [rip+0]; .quad` on x64, `LDR x16, #8; BR x16; .quad` on ARM64. Fails with
+        /// errc::invalid_argument for a null destination (on ARM64 also one that is not 4-byte
+        /// aligned, or a misaligned thunk) or an instruction analyze_call_site would reject, with
+        /// errc::ip_relative_out_of_range if a thunk is needed and `thunk` is null or out of
+        /// reach, and with errc::not_enough_space if it is too small. Reads and writes nothing.
         SHNG_API auto plan_call_site(const decode::insn      &i,
                                      std::uintptr_t           destination,
                                      const alloc::allocation *thunk)
@@ -93,7 +101,7 @@ namespace shng {
                     return std::unexpected {i.error()};
                 }
                 alloc::allocation thunk {};
-                if (out_of_reach(i->address + i->length, destination)) {
+                if (out_of_reach(*i, destination)) {
                     const auto mem =
                         P::alloc::allocate(std::tuple_size_v<decltype(call_site_plan::thunk)>,
                                            alloc::range_around(site, site, call_site_reach),
@@ -180,10 +188,18 @@ namespace shng {
                 // The site maps to itself, as on enable. A thread stopped on the thunk has
                 // already taken the branch, so it continues at the old target as if the hook
                 // were never there.
+#ifdef SHNG_ARCH_ARM64
+                // The ARM64 thunk is two instructions, LDR x16 and BR x16.
+                const std::array<threads::ip_map, 3> maps {
+                    threads::ip_map {.from = s_.site, .to = s_.site},
+                    threads::ip_map {.from = s_.thunk.exec, .to = s_.old_target},
+                    threads::ip_map {.from = s_.thunk.exec + 4, .to = s_.old_target}};
+#else
                 const std::array<threads::ip_map, 2> maps {
                     threads::ip_map {.from = s_.site, .to = s_.site},
                     threads::ip_map {.from = s_.thunk.exec, .to = s_.old_target}};
-                const std::size_t count = s_.thunk.exec != 0 ? 2 : 1;
+#endif
+                const std::size_t count = s_.thunk.exec != 0 ? maps.size() : 1;
                 const auto        wrote =
                     write_frozen(std::span {maps}.first(count), s_.new_disp, s_.old_disp);
                 if (!wrote) {
@@ -210,6 +226,15 @@ namespace shng {
                 if (s_.thunk.exec != 0 && !s_.published) {
                     P::alloc::free(s_.thunk);
                 }
+#ifdef SHNG_ARCH_ARM64
+                // A published thunk forwards to the old target from now on, so a later hook
+                // chained to it no longer reaches this hook's destination.
+                if (s_.thunk.exec != 0 && s_.published) {
+                    std::atomic_ref<std::uint64_t> {
+                        *reinterpret_cast<std::uint64_t *>(s_.thunk.write + call_site_thunk_target)}
+                        .store(s_.old_target, std::memory_order_release);
+                }
+#endif
                 s_ = {};
             }
 
@@ -232,15 +257,20 @@ namespace shng {
                 return {reinterpret_cast<const std::uint8_t *>(&disp), sizeof(disp)};
             }
 
-            static auto out_of_reach([[maybe_unused]] std::uintptr_t next,
-                                     [[maybe_unused]] std::uintptr_t destination) -> bool {
-#    ifdef SHNG_ARCH_X64
-                const auto delta = static_cast<std::intptr_t>(destination - next);
+            static auto out_of_reach([[maybe_unused]] const decode::insn &i,
+                                     [[maybe_unused]] std::uintptr_t      destination) -> bool {
+#ifdef SHNG_ARCH_X64
+                const auto delta = static_cast<std::intptr_t>(destination - (i.address + i.length));
                 return delta < INT32_MIN || delta > INT32_MAX;
-#    else
+#elifdef SHNG_ARCH_ARM64
+                // B/BL imm26 counts from the branch itself and reaches [-128 MiB, +128 MiB).
+                constexpr std::intptr_t reach = std::intptr_t {1} << 27;
+                const auto              delta = static_cast<std::intptr_t>(destination - i.address);
+                return delta % 4 != 0 || delta < -reach || delta >= reach;
+#else
                 // Address arithmetic wraps at 32 bits, so every destination is in reach.
                 return false;
-#    endif
+#endif
             }
 
             /// Writes `to` over the displacement if it still holds `from`, with threads frozen.
@@ -278,32 +308,40 @@ namespace shng {
     /// signature by rewriting its 4-byte displacement; the rest of the code is untouched.
     /// `Sig` is any function type, variadic and noexcept ones included, with a calling
     /// convention where the function has one. original() is the old branch target, so the
-    /// destination can call it. x86 and x64 only.
+    /// destination can call it. On ARM64 the site is a `BL` or `B` imm26 (+/-128 MiB), and the
+    /// whole 4-byte instruction word is rewritten.
     ///
     /// Lifetime: move-only; destroying or resetting the hook disables it. The code at the site
     /// must stay mapped while the hook is enabled. A thread already running the destination
     /// when the hook is disabled keeps running it, so keep the destination callable until such
-    /// calls are done. Once the site has branched to a thunk (x64, far destination), a later
-    /// hook may have recorded the thunk as its original, so its 16-byte allocation is never
-    /// freed and it keeps jumping to the destination. A thunk that was never published (a failed
-    /// create, or start_disabled without an enable) is freed on reset.
+    /// calls are done. Once the site has branched to a thunk (x64 or ARM64, far destination), a
+    /// later hook may have recorded the thunk as its original, so its 16-byte allocation is
+    /// never freed. On x64 it keeps jumping to the destination. On ARM64 reset retargets it to
+    /// the old target with one aligned atomic store of its literal, so a later hook chained to
+    /// it then reaches the original instead; disable alone leaves it at the destination. A
+    /// thunk that was never published (a failed create, or start_disabled without an enable) is
+    /// freed on reset.
     ///
     /// Stacking: a later hook on the same site records the earlier hook's destination (or
     /// thunk) as its original. Hooks on one site must be reset or destroyed in reverse order of
     /// creation. Disabling writes the old displacement back only if the site still holds this
     /// hook's, so resetting an earlier hook first leaves the later one in place, but the later
-    /// hook's reset then writes back the earlier hook's destination (or thunk). An enable fails
-    /// once the site no longer holds the displacement found at create.
+    /// hook's reset then writes back the earlier hook's destination (or thunk, which on ARM64
+    /// forwards to the original once the earlier hook is reset). An enable fails once the site
+    /// no longer holds the displacement found at create.
     ///
     /// Threading: the displacement is written inside P::threads::run_frozen, since it sits
-    /// inside an instruction another thread may be about to execute, and it is neither aligned
-    /// nor guaranteed to stay within one cache line. No instruction is moved, so both enable
+    /// inside an instruction another thread may be about to execute, and on x86 it is neither
+    /// aligned nor guaranteed to stay within one cache line (the ARM64 word is aligned, and a
+    /// B/BL may be replaced by another while other threads run, but the freeze is kept for
+    /// uniform semantics and ip remapping). No instruction is moved, so both enable
     /// and disable pass the site mapped to itself: a no-op for policies that suspend every
     /// thread, and the page a trap policy (threads::win_trap) must trap, or fall back to
     /// suspending everything if it cannot. The displacement is compared with the expected one
     /// inside run_frozen, right before the write. Disabling also remaps a thread stopped on the
-    /// thunk to the old target. The observer sees on_unpatch only when disable actually writes the
-    /// old displacement back. A hook object itself is not thread-safe.
+    /// thunk (either ARM64 thunk instruction) to the old target. The observer sees on_unpatch only
+    /// when disable actually writes the old displacement back. A hook object itself is not
+    /// thread-safe.
     template<class Sig, policy_pack P = default_policies>
         requires std::is_function_v<Sig>
     class call_site_hook {
@@ -313,11 +351,15 @@ namespace shng {
         /// Redirects the `call rel32` or `jmp rel32` at `site` to `destination`, recording
         /// its old target as original(). On x64, a destination out of rel32 reach of the
         /// site gets a 14-byte absolute-jump thunk from P::alloc within reach, which the
-        /// displacement then targets; nothing is allocated otherwise. Unless
-        /// `o.start_disabled`, the hook is then enabled. Fails with errc::invalid_argument
-        /// for a null site or destination, a site that is not mapped and readable, or one
-        /// that is not a `call`/`jmp` with a 4-byte displacement (`jmp rel8`, `jcc`, indirect
-        /// branches and other instructions are rejected); with the allocator's error if no
+        /// displacement then targets; on ARM64, a destination out of B reach gets a 16-byte
+        /// `LDR x16, #8; BR x16; .quad` thunk within B reach, which clobbers x16 on the way
+        /// into the destination as a linker veneer would. Nothing is allocated otherwise.
+        /// Unless `o.start_disabled`, the hook is then enabled. Fails with
+        /// errc::invalid_argument for a null site or destination, a site that is not mapped and
+        /// readable, or one that is not a `call`/`jmp` with a 4-byte displacement (`jmp rel8`,
+        /// `jcc`, indirect branches and other instructions are rejected; on ARM64 anything but
+        /// `B`/`BL` imm26, and a site or destination that is not 4-byte aligned); with the
+        /// allocator's error if no
         /// thunk fits within reach; and with the memory or thread policy's error from enable.
         /// A failed create leaves the site unchanged and nothing allocated.
         [[nodiscard]] static auto create(void *site, fn_type destination, const options &o = {})
@@ -356,7 +398,8 @@ namespace shng {
         [[nodiscard]] auto disable() -> std::expected<void, error> { return hook_.disable(); }
         [[nodiscard]] auto enabled() const -> bool { return hook_.enabled(); }
         /// Disables, leaving an empty hook. A thunk the site has ever branched to stays
-        /// allocated; one that never was (start_disabled without an enable) is freed.
+        /// allocated (on ARM64, retargeted to the old target); one that never was
+        /// (start_disabled without an enable) is freed.
         void reset() { hook_.reset(); }
         /// True unless the hook is empty (default-constructed, moved from or reset).
         explicit operator bool() const { return static_cast<bool>(hook_); }
@@ -365,5 +408,3 @@ namespace shng {
         detail::basic_call_site_hook<P> hook_;
     };
 } // namespace shng
-
-#endif

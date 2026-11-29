@@ -28,6 +28,7 @@ namespace shng::test {
         ~code_buffer() { reset(); }
 
         [[nodiscard]] auto address() const -> std::uintptr_t { return address_; }
+        [[nodiscard]] auto size() const -> std::size_t { return size_; }
 
         template<class Fn>
         [[nodiscard]] auto as() const -> Fn * {
@@ -43,4 +44,12 @@ namespace shng::test {
 
     /// Returns an empty buffer if allocation fails.
     auto make_code(std::span<const std::uint8_t> bytes) -> code_buffer;
+
+    /// Like make_code, but at least `distance` and at most about `distance` + 64 MiB away
+    /// from `from`, trying above and below in 1 MiB steps; an empty buffer if nothing could be
+    /// mapped there. `size` bytes (rounded up to the page) are mapped, at least enough for `bytes`.
+    auto make_code_away(std::uintptr_t                from,
+                        std::uintptr_t                distance,
+                        std::span<const std::uint8_t> bytes,
+                        std::size_t                   size = 0) -> code_buffer;
 } // namespace shng::test
