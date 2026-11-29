@@ -19,3 +19,16 @@ set_target_properties(safetyhook-ng.trap_unload PROPERTIES
 )
 add_dependencies(safetyhook-ng.tests safetyhook-ng.trap_unload)
 
+# 120 s TIMEOUT on every thread test, so a deadlocked freeze fails instead of hanging ctest. The
+# tests are discovered at test time; this include has to run after the one catch_discover_tests
+# adds later in tests/CMakeLists.txt, which sets safetyhook-ng.tests_TESTS, so it is appended
+# when the directory is done.
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/threads_timeout.cmake" [=[
+foreach(test IN LISTS safetyhook-ng.tests_TESTS)
+    if(test MATCHES "threads")
+        set_tests_properties("${test}" PROPERTIES TIMEOUT 120)
+    endif()
+endforeach()
+]=])
+cmake_language(DEFER CALL set_property DIRECTORY APPEND PROPERTY
+    TEST_INCLUDE_FILES "${CMAKE_CURRENT_BINARY_DIR}/threads_timeout.cmake")
