@@ -54,7 +54,7 @@ Build-order step 4 from `2026-11-28-safetyhook-ng-design.md`. It adds FreeBSD as
 - **Memory policies on FreeBSD.**
   - `memory::posix_mprotect` is the default, the same policy as on Linux.
   - `memory::freebsd_raw_syscall` issues mprotect (`SYS_mprotect`, 74) through an inline trap, so an interposed `mprotect` or `syscall()` never sees it. FreeBSD reports a failed call with the carry flag set and a positive errno in the result register, not a -errno return. Per architecture:
-    - x64: `syscall`, rax = 74, arguments in rdi/rsi/rdx, rcx and r11 clobbered.
+    - x64: `syscall`, rax = 74, arguments in rdi/rsi/rdx. The kernel returns a second value in rdx, and its sysret path zeroes r8, r9 and r10, so rdx is an in/out operand and rcx, r8, r9, r10 and r11 are clobbered.
     - x86: `int $0x80`, eax = 74, the three arguments pushed on the stack above a dummy return-address word, as the libc stub leaves them.
     - ARM64: `svc #0`, x8 = 74, arguments in x0-x2.
 
