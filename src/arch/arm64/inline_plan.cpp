@@ -20,8 +20,6 @@ namespace shng::detail::arm64 {
         /// Widest relocation of one instruction (BL, a conditional branch or a GPR literal load
         /// through the x16 or Xt literal form).
         constexpr std::size_t k_max_insn_reloc = k_max_reloc / k_max_reloc_insns;
-        /// `B` reaches [-128 MiB, +128 MiB).
-        constexpr std::uintptr_t k_b26_reach = std::uintptr_t {1} << 27;
 
         constexpr std::size_t k_max_insns = std::tuple_size_v<decltype(inline_analysis::insns)>;
 

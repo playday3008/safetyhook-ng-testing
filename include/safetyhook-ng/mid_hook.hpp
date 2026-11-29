@@ -70,13 +70,14 @@ namespace shng {
     /// and alloc::pool) is returned and the target is left untouched. jump_form::abs_indirect
     /// fails with errc::ip_relative_out_of_range, even with options::allow_scratch_clobber. The
     /// trampoline is kept within B reach of both the target and the stub. The stub starts with
-    /// `BTI j` and builds its 16-byte aligned frame directly below the entry sp (AAPCS64 has no
-    /// red zone). It saves and restores x0-x30, nzcv, fpsr, fpcr and q0-q31. It does not save
-    /// the SVE or SME state, and restoring q0-q31 zeroes the bits of each SVE Z register above
-    /// 128. With ctx.pc unchanged, every register is restored and a direct `B` resumes at the
-    /// trampoline, so nothing is clobbered; if the callback changed ctx.pc, x16 is clobbered (it
-    /// holds the new pc, reached through `BR x16`). ctx.sp is the entry sp and writing it has no
-    /// effect; x18 is passed through untouched. See arm64::context.
+    /// `BTI j` and builds its frame directly below the entry sp (AAPCS64 has no red zone), which
+    /// must be 16-byte aligned at the hooked instruction: a target where code has sp
+    /// temporarily misaligned is not supported. It saves and restores x0-x30, nzcv, fpsr, fpcr and
+    /// q0-q31. It does not save the SVE or SME state, and restoring q0-q31 zeroes the bits of each
+    /// SVE Z register above 128. With ctx.pc unchanged, every register is restored and a direct `B`
+    /// resumes at the trampoline, so nothing is clobbered; if the callback changed ctx.pc, x16 is
+    /// clobbered (it holds the new pc, reached through `BR x16`). ctx.sp is the entry sp and
+    /// writing it has no effect; x18 is passed through like any other register. See arm64::context.
     ///
     /// The Win64 and Windows ARM64 stubs have no unwind information: stack walks through the
     /// callback stop at the stub, and an exception (SEH or C++) must not propagate out of the

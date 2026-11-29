@@ -26,7 +26,7 @@ namespace shng::arm64 {
     /// Resume rules:
     /// - `pc` left unchanged: execution continues at the relocated original instructions with
     ///   every register, x16 and x17 included, as the context holds them. `pc` starts as the
-    ///   address of those instructions.
+    ///   trampoline entry: its `BTI jc`, then those instructions.
     /// - `pc` changed: execution continues at `pc` through `BR x16`, so x16 holds `pc` there
     ///   and the value in `x16` is lost. If `pc` lies in a page mapped with PROT_BTI, it needs a
     ///   landing pad that accepts BR x16 (`BTI j`, `BTI jc` or `BTI c`).

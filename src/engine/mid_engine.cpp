@@ -35,6 +35,10 @@ namespace shng::detail {
 #endif
 
         static_assert(k_native.bytes.size() <= k_mid_stub_alloc);
+#ifdef SHNG_ARCH_ARM64
+        // mid_hook.hpp places the trampoline by this reach without the encoder headers.
+        static_assert(k_mid_b_reach == arm64::k_b26_reach);
+#endif
 #if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
         static_assert(x86::stubs::k_win64.bytes.size() <= k_mid_stub_alloc);
         static_assert(x86::stubs::k_sysv64.bytes.size() <= k_mid_stub_alloc);

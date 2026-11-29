@@ -20,6 +20,9 @@ namespace shng::detail::arm64 {
 
     inline constexpr std::uint32_t k_nop = 0xD503'201FU;
 
+    /// `B` and `BL` reach [-128 MiB, +128 MiB).
+    inline constexpr std::uintptr_t k_b26_reach = std::uintptr_t {1} << 27;
+
     /// `to - from` as a signed displacement, wrapping at the width of std::uintptr_t.
     constexpr auto pc_delta(std::uintptr_t from, std::uintptr_t to) -> std::int64_t {
         return static_cast<std::intptr_t>(to - from);
