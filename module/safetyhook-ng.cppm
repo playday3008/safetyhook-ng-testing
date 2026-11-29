@@ -63,7 +63,7 @@ export namespace shng::arm64 {
 } // namespace shng::arm64
 #endif
 
-#ifdef SHNG_OS_LINUX
+#if defined(SHNG_OS_LINUX) || defined(SHNG_OS_FREEBSD)
 export namespace shng {
     using shng::got_hook;
 } // namespace shng
@@ -126,9 +126,13 @@ export namespace shng::memory {
     using shng::memory::win_nt_write;
     using shng::memory::win_virtual;
     using shng::memory::win_write_process_memory;
-#else
+#elifdef SHNG_OS_LINUX
     using shng::memory::linux_proc_self_mem;
     using shng::memory::linux_raw_syscall;
+    using shng::memory::posix_mprotect;
+#elifdef SHNG_OS_FREEBSD
+    using shng::memory::freebsd_procfs_mem;
+    using shng::memory::freebsd_raw_syscall;
     using shng::memory::posix_mprotect;
 #endif
 } // namespace shng::memory
@@ -142,8 +146,10 @@ export namespace shng::threads {
     using shng::threads::enumerator;
     using shng::threads::win_suspend_all;
     using shng::threads::win_trap;
-#else
+#elifdef SHNG_OS_LINUX
     using shng::threads::linux_signal_stop;
+#elifdef SHNG_OS_FREEBSD
+    using shng::threads::freebsd_signal_stop;
 #endif
 } // namespace shng::threads
 

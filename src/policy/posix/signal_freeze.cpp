@@ -23,6 +23,8 @@
 #include <safetyhook-ng/options.hpp>
 #include <safetyhook-ng/policy/threads.hpp>
 
+#include "os/posix/pid.hpp"
+
 namespace shng::detail::freeze {
     namespace {
         // A slot index must fit the low 16 bits of the signal value.
@@ -81,7 +83,7 @@ namespace shng::detail::freeze {
         /// Async-signal-safe: atomics and raw syscalls only.
         void on_signal(int /*sig*/, siginfo_t *info, void *context) {
             const int saved_errno = errno;
-            if (info->si_code != SI_QUEUE || info->si_pid != getpid()) {
+            if (info->si_code != SI_QUEUE || info->si_pid != posix::self_pid()) {
                 return;
             }
             const auto value = static_cast<std::uint32_t>(info->si_value.sival_int);
@@ -380,7 +382,7 @@ namespace shng::detail::freeze {
 
         session f {.sig   = sig,
                    .gen   = ((g_state.load(std::memory_order_relaxed) >> 16) + 1) & 0xFFFFU,
-                   .pid   = getpid(),
+                   .pid   = posix::self_pid(),
                    .self  = self(),
                    .uid   = getuid(),
                    .count = 0};

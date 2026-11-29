@@ -20,7 +20,7 @@
 #include <safetyhook-ng/policy/threads.hpp>
 #include <safetyhook-ng/vmt_hook.hpp>
 
-#ifdef SHNG_OS_LINUX
+#if defined(SHNG_OS_LINUX) || defined(SHNG_OS_FREEBSD)
 #    include <safetyhook-ng/got_hook.hpp>
 #endif
 

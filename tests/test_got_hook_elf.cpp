@@ -4,8 +4,10 @@
 #include <array>
 #include <atomic>
 #include <dlfcn.h>
+#include <expected>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <thread>
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -13,7 +15,9 @@
 #include <safetyhook-ng/config.hpp>
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/got_hook.hpp>
+#include <safetyhook-ng/options.hpp>
 #include <safetyhook-ng/os.hpp>
+#include <safetyhook-ng/policy/default_policies.hpp>
 
 namespace {
     using namespace shng;
@@ -235,5 +239,44 @@ TEST_CASE("destination equal to the original is rejected", "[got]") {
     for (std::size_t i = 0; i < found->count; ++i) {
         CHECK(load(found->slots.at(i)) == before.at(i));
     }
+    CHECK(::getpid() == real_pid());
+}
+
+TEST_CASE("threads freeze while getpid is hooked", "[got]") {
+    const auto exe = elf::module_base(nullptr);
+    REQUIRE(exe);
+    std::atomic<bool> stop {false};
+    std::thread       worker {[&stop]() -> void {
+        while (!stop.load(std::memory_order_relaxed)) {
+            std::this_thread::yield();
+        }
+    }};
+    // Joins on every exit, so a failed REQUIRE does not leave the thread running.
+    struct joiner {
+        std::atomic<bool> &stop;
+        std::thread       &thread;
+        ~joiner() {
+            stop.store(true, std::memory_order_relaxed);
+            thread.join();
+        }
+    } const join {.stop = stop, .thread = worker};
+
+    // A statically linked library imports getpid through the test exe's own GOT, so the hook
+    // also redirects any pid the library asks libc for.
+    auto hook = got_hook<pid_t()>::create(*exe, "getpid", &fake_getpid);
+    REQUIRE(hook);
+    REQUIRE(::getpid() == 4242);
+
+    bool       ran    = false;
+    const auto frozen = default_policies::threads::run_frozen<default_policies::memory>(
+        {},
+        [&ran]() -> std::expected<void, error> {
+            ran = true;
+            return {};
+        },
+        options {});
+    CHECK(frozen);
+    CHECK(ran);
+    CHECK(hook->disable());
     CHECK(::getpid() == real_pid());
 }

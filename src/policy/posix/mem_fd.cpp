@@ -20,11 +20,13 @@
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/os.hpp>
 
+#include "os/posix/pid.hpp"
+
 namespace shng::detail::mem_fd {
     static_assert(sizeof(off_t) >= sizeof(std::uintptr_t));
 
     auto cache::get(std::span<const char *const> paths) -> std::expected<int, error> {
-        const auto pid  = static_cast<std::uint32_t>(::getpid());
+        const auto pid  = static_cast<std::uint32_t>(posix::self_pid());
         auto       cur  = state_.load(std::memory_order_acquire);
         auto       mine = [&](std::uint64_t v) -> bool {
             return v != 0 && static_cast<std::uint32_t>(v >> 32) == pid;

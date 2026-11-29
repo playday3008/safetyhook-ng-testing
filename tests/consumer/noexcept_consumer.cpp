@@ -94,9 +94,21 @@ template class shng::call_site_hook<int(int, int)>;
 template class shng::call_site_hook<int(int, int), custom_policies>;
 template class shng::mid_hook<>;
 template class shng::mid_hook<custom_policies>;
-#ifdef SHNG_OS_LINUX
+#if defined(SHNG_OS_LINUX) || defined(SHNG_OS_FREEBSD)
 template class shng::got_hook<int(int, int)>;
 template class shng::got_hook<int(int, int), custom_policies>;
+#endif
+
+#ifdef SHNG_OS_FREEBSD
+using freebsd_raw_policies =
+    shng::with_threads<shng::with_memory<shng::default_policies, shng::memory::freebsd_raw_syscall>,
+                       shng::threads::freebsd_signal_stop<>>;
+using freebsd_procfs_policies =
+    shng::with_memory<shng::default_policies, shng::memory::freebsd_procfs_mem>;
+template class shng::inline_hook<int(int, int), freebsd_raw_policies>;
+template class shng::inline_hook<int(int, int), freebsd_procfs_policies>;
+template class shng::mid_hook<freebsd_raw_policies>;
+template class shng::got_hook<int(int, int), freebsd_procfs_policies>;
 #endif
 
 #ifdef SHNG_OS_WINDOWS

@@ -2,7 +2,7 @@
 
 #include <safetyhook-ng/config.hpp>
 
-#ifdef SHNG_OS_LINUX
+#if defined(SHNG_OS_LINUX) || defined(SHNG_OS_FREEBSD)
 
 #    include <cstddef>
 #    include <cstdint>

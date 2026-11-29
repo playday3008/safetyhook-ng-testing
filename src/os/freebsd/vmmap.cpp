@@ -16,6 +16,7 @@
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/os.hpp>
 
+#include "os/posix/pid.hpp"
 #include "os/posix/regions.hpp"
 
 namespace shng::detail::vmmap {
@@ -94,7 +95,7 @@ namespace shng::detail::vmmap {
 
     auto for_each_mapping(regions::mapping_fn fn, function_ref<void()> after_probe, unsigned &reads)
         -> std::expected<void, error> {
-        const std::array<int, 4> mib {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, ::getpid()};
+        const std::array<int, 4> mib {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, posix::self_pid()};
         const auto               namelen = static_cast<u_int>(mib.size());
         std::size_t              probe   = 0;
         if (::sysctl(mib.data(), namelen, nullptr, &probe, nullptr, 0) != 0) {

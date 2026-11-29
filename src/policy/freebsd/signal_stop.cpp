@@ -27,6 +27,7 @@
 #include <safetyhook-ng/os.hpp>
 #include <safetyhook-ng/policy/threads.hpp>
 
+#include "os/posix/pid.hpp"
 #include "policy/posix/signal_freeze.hpp"
 
 namespace shng::detail::freeze {
@@ -140,7 +141,7 @@ namespace shng::detail::freeze {
         /// Maps the listing buffer, sized from a probe of the listing plus headroom, and starts
         /// the send deadline. Returns 0 or an errno value.
         auto open_listing(std::uint32_t freeze_timeout_ms) -> int {
-            g_pid           = ::getpid();
+            g_pid           = posix::self_pid();
             const auto  mib = listing_mib();
             std::size_t len = 0;
             if (::sysctl(mib.data(), mib.size(), nullptr, &len, nullptr, 0) != 0) {

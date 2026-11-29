@@ -1,5 +1,7 @@
 // Uses the library only through `import shng;`: installs an inline hook, checks it diverts the
 // call, then disables it, and checks that the names a custom thread policy needs are exported.
+#include <cstdint>
+
 #include <expected>
 #include <span>
 #include <string_view>
@@ -60,6 +62,23 @@ namespace {
     auto add_hooked(int a, int b) -> int {
         return g_hook.original()(a, b) * 10;
     }
+
+#ifdef SHNG_OS_FREEBSD
+    using freebsd_policies = shng::with_threads<
+        shng::with_memory<shng::default_policies, shng::memory::freebsd_raw_syscall>,
+        shng::threads::freebsd_signal_stop<>>;
+    static_assert(shng::memory::memory_policy<shng::memory::freebsd_procfs_mem>);
+    static_assert(
+        std::is_same_v<shng::threads::platform_default, shng::threads::freebsd_signal_stop<>>);
+
+    // Never called: instantiates a hook and a GOT hook through the FreeBSD policies.
+    [[maybe_unused]] auto instantiate_freebsd(std::uintptr_t module) -> bool {
+        auto ih = shng::inline_hook<int(int, int), freebsd_policies>::create(&add, &add_hooked);
+        auto gh =
+            shng::got_hook<int(int, int), freebsd_policies>::create(module, "add", &add_hooked);
+        return ih.has_value() && gh.has_value();
+    }
+#endif
 } // namespace
 
 auto main() -> int {

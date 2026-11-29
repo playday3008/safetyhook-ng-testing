@@ -129,14 +129,26 @@ namespace shng::elf {
     namespace {
         namespace de = detail::elf;
 
+#ifdef SHNG_OS_FREEBSD
+        // FreeBSD's <sys/elf_common.h> names DF_1_NOW DF_1_BIND_NOW.
+        constexpr std::uintptr_t df_1_now = DF_1_BIND_NOW;
+#else
+        constexpr std::uintptr_t df_1_now = DF_1_NOW;
+#endif
+
 #if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
         using reloc_t                      = ElfW(Rela);
         constexpr ElfW(Sxword) reloc_table = DT_RELA;
         constexpr ElfW(Sxword) reloc_size  = DT_RELASZ;
         constexpr ElfW(Sxword) reloc_entry = DT_RELAENT;
 #    ifdef SHNG_ARCH_X64
+#        ifdef SHNG_OS_FREEBSD
+        // FreeBSD's <sys/elf_common.h> names it R_X86_64_JMP_SLOT.
+        constexpr std::uint32_t jump_slot = R_X86_64_JMP_SLOT;
+#        else
         constexpr std::uint32_t jump_slot = R_X86_64_JUMP_SLOT;
-        constexpr std::uint32_t glob_dat  = R_X86_64_GLOB_DAT;
+#        endif
+        constexpr std::uint32_t glob_dat = R_X86_64_GLOB_DAT;
 #    else
         constexpr std::uint32_t jump_slot = R_AARCH64_JUMP_SLOT;
         constexpr std::uint32_t glob_dat  = R_AARCH64_GLOB_DAT;
@@ -233,7 +245,7 @@ namespace shng::elf {
                         d.bind_now = d.bind_now || (v & DF_BIND_NOW) != 0;
                         break;
                     case DT_FLAGS_1:
-                        d.bind_now = d.bind_now || (v & DF_1_NOW) != 0;
+                        d.bind_now = d.bind_now || (v & df_1_now) != 0;
                         break;
                     default:
                         break;
