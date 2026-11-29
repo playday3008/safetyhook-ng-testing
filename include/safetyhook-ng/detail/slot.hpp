@@ -24,11 +24,15 @@ namespace shng::detail {
 
     /// Reads the `width`-byte word at `slot`, 4 or the size of a pointer, with an acquire load.
     /// On x86 and x64 a 4-byte word may be at any alignment (lld-link can leave an export
-    /// address table unaligned); it is read without tearing, by one load within a cache line
-    /// and by bracketing aligned loads across one. A pointer-sized word must be naturally
-    /// aligned; on x86, where both are 4 bytes, the caller checks pointer alignment. Fails with
-    /// errc::invalid_argument for a null slot, another width, a misaligned slot that is not
-    /// allowed, or one with a byte outside a mapped, readable region, and with the query error
+    /// address table unaligned); within a cache line it is read with one load, which x86 does
+    /// atomically. Across a line it is read as the two aligned words it straddles, re-reading
+    /// the first until it is unchanged around the read of the second; a writer that changed
+    /// the first word and changed it back (A-B-A) within those loads would go unnoticed and
+    /// could yield a torn value. Slot words change only through hook install and reset, so
+    /// this needs two such writes to one word racing the load. A pointer-sized word must be
+    /// naturally aligned; on x86, where both are 4 bytes, the caller checks pointer alignment.
+    /// Fails with errc::invalid_argument for a null slot, another width, a misaligned slot that is
+    /// not allowed, or one with a byte outside a mapped, readable region, and with the query error
     /// if the region cannot be queried.
     SHNG_API auto slot_load(std::uintptr_t slot, std::size_t width)
         -> std::expected<std::uintptr_t, error>;

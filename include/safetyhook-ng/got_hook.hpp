@@ -40,7 +40,8 @@ namespace shng::elf {
     /// Start of the lowest loaded segment, rounded down to a page, of the first loaded module
     /// whose path ends with `path_suffix` on a component boundary ("b.so" matches "/x/b.so"
     /// but not "/x/libb.so"), or of the main executable for nullptr. For a PIE or a shared
-    /// object that is where its ELF header is mapped. Walks the loader's module list with
+    /// object that is where its ELF header is mapped; find_got and got_hook take this or any
+    /// other address in the module's loaded segments. Walks the loader's module list with
     /// dl_iterate_phdr, so it must not be called while threads are frozen. Fails with
     /// errc::invalid_argument for an empty suffix or if no loaded module matches.
     SHNG_API auto module_base(const char *path_suffix = nullptr)
@@ -236,7 +237,8 @@ namespace shng {
         }
 
         /// Swaps each enabled slot back if it still holds the destination, leaving a slot that
-        /// something else replaced alone. Every slot is tried; the first failure is returned.
+        /// something else replaced alone, with no P::observer::on_unpatch for it. Every slot is
+        /// tried; the first failure is returned.
         /// errc::not_enabled if no slot is swapped, errc::invalid_argument for an empty hook.
         [[nodiscard]] auto disable() -> std::expected<void, error> {
             if (count_ == 0) {

@@ -349,7 +349,8 @@ namespace shng {
         /// create.
         [[nodiscard]] auto enable() -> std::expected<void, error> { return hook_.enable(); }
         /// Writes the old displacement back if the site still holds this hook's; if
-        /// something else replaced it since, leaves it alone and still succeeds. The thunk,
+        /// something else replaced it since, leaves it alone, calls no
+        /// P::observer::on_unpatch, and still succeeds. The thunk,
         /// if any, is kept and still jumps to the destination. errc::not_enabled if the hook
         /// is not enabled.
         [[nodiscard]] auto disable() -> std::expected<void, error> { return hook_.disable(); }

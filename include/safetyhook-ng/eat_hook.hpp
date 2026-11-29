@@ -301,13 +301,13 @@ namespace shng {
 
         static_assert(sizeof(fn_type) == sizeof(std::uintptr_t));
 
-        /// Hooks `module`'s export named `symbol`. Unless `o.start_disabled`, the hook is then
-        /// enabled. Fails with errc::invalid_argument for a null module or destination, an
-        /// invalid image, a missing or forwarded export; with the allocator's error if no thunk
-        /// fits within 4 GiB above the module; with errc::thread_freeze_failed if the freeze lock
-        /// is not free within `o.lock_timeout_ms`; and with the memory policy's error if the
-        /// export table's page cannot be made writable. A failed create leaves the entry
-        /// unchanged and nothing allocated.
+        /// Hooks the export named `symbol` of the module whose image base is `module`. Unless
+        /// `o.start_disabled`, the hook is then enabled. Fails with errc::invalid_argument for a
+        /// null module or destination, an invalid image, a missing or forwarded export; with the
+        /// allocator's error if no thunk fits within 4 GiB above the module; with
+        /// errc::thread_freeze_failed if the freeze lock is not free within `o.lock_timeout_ms`;
+        /// and with the memory policy's error if the export table's page cannot be made writable. A
+        /// failed create leaves the entry unchanged and nothing allocated.
         [[nodiscard]] static auto create(std::uintptr_t   module,
                                          std::string_view symbol,
                                          fn_type          destination,
@@ -341,9 +341,9 @@ namespace shng {
         /// the hook is enabled, errc::invalid_argument if the entry no longer holds the old RVA.
         [[nodiscard]] auto enable() -> std::expected<void, error> { return hook_.enable(); }
         /// Puts the old RVA back if the entry still holds the thunk's; otherwise leaves it
-        /// alone and still succeeds. Either way the thunk then jumps to original(), until a
-        /// later enable points it back at the destination. errc::not_enabled if the hook is not
-        /// enabled.
+        /// alone, calls no P::observer::on_unpatch, and still succeeds. Either way the thunk then
+        /// jumps to original(), until a later enable points it back at the destination.
+        /// errc::not_enabled if the hook is not enabled.
         [[nodiscard]] auto disable() -> std::expected<void, error> { return hook_.disable(); }
         [[nodiscard]] auto enabled() const -> bool { return hook_.enabled(); }
         /// Disables, leaving an empty hook. A thunk that was ever published stays allocated and

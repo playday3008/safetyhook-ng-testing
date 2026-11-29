@@ -220,8 +220,9 @@ namespace shng {
         /// enabled, errc::invalid_argument if the slot no longer holds original().
         [[nodiscard]] auto enable() -> std::expected<void, error> { return hook_.enable(); }
         /// Swaps the destination back for original() if the slot still holds it; if
-        /// something else replaced the slot since, leaves it alone and still succeeds.
-        /// errc::not_enabled if the hook is not enabled.
+        /// something else replaced the slot since, leaves it alone, calls no
+        /// P::observer::on_unpatch, and still succeeds. errc::not_enabled if the hook is not
+        /// enabled.
         [[nodiscard]] auto disable() -> std::expected<void, error> { return hook_.disable(); }
         [[nodiscard]] auto enabled() const -> bool { return hook_.enabled(); }
         /// Disables, leaving an empty hook. If the slot's page cannot be made writable the

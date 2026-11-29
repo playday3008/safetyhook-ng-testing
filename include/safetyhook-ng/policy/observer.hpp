@@ -20,7 +20,10 @@ namespace shng {
         /// Receives the bytes before and after every patch, and the bytes restored on unpatch.
         /// Both run on the thread that enables or disables the hook, after the write, once the
         /// other threads are running again and the freeze lock is released, so an observer may
-        /// allocate and take locks.
+        /// allocate and take locks. on_unpatch reports only bytes actually written back: a
+        /// pointer, IAT, GOT, EAT or call-site hook whose disable finds its slot or site
+        /// replaced by something else leaves it alone and calls no on_unpatch, so an on_patch
+        /// is not always followed by an on_unpatch for the same address.
         template<class O>
         concept observer_policy =
             requires(std::uintptr_t a, std::span<const std::uint8_t> b, patch_kind k) {

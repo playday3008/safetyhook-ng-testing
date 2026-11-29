@@ -22,13 +22,19 @@
 /// is not an image gives errc::invalid_argument rather than a fault.
 namespace shng::pe {
     /// Base address of the loaded module `module_name` (as for GetModuleHandleA), or of the
-    /// main executable for nullptr. The module's reference count is not changed. Fails with
+    /// main executable for nullptr. The module's reference count is not changed. find_import,
+    /// find_export_rva, iat_hook and eat_hook take exactly this base; any other address in the
+    /// module is not a valid image and fails with errc::invalid_argument. Fails with
     /// errc::invalid_argument, carrying GetLastError, if no such module is loaded.
-    SHNG_API auto module_base(const char *module_name) -> std::expected<std::uintptr_t, error>;
+    SHNG_API auto module_base(const char *module_name = nullptr)
+        -> std::expected<std::uintptr_t, error>;
 
-    /// The IAT slot through which `module` calls `dll!symbol`, imported by name. `dll` is
-    /// compared case-insensitively with the import descriptor's name, extension included
-    /// ("kernel32.dll"); `symbol` is compared exactly. Names are read through the
+    /// The IAT slot through which `module`, an image base as module_base returns, calls
+    /// `dll!symbol`, imported by name. `dll` is compared case-insensitively with the import
+    /// descriptor's name, extension included ("kernel32.dll"), and must be that name exactly:
+    /// no API set or forwarder is resolved, so an executable that imports through an API set
+    /// has descriptors named for it ("api-ms-win-core-synch-l1-2-0.dll"), which
+    /// "kernel32.dll" does not match. `symbol` is compared exactly. Names are read through the
     /// OriginalFirstThunk array, so a descriptor without one is skipped. Delay-load imports
     /// are not searched; the BOUND_IMPORT directory is ignored, but a bound import is still
     /// found through the import directory like any other. Fails with errc::invalid_argument if
@@ -41,7 +47,8 @@ namespace shng::pe {
     SHNG_API auto find_import(std::uintptr_t module, std::string_view dll, std::uint16_t ordinal)
         -> std::expected<void **, error>;
 
-    /// The export address table entry (an RVA from `module`) for the export named `symbol`.
+    /// The export address table entry (an RVA from `module`, an image base as module_base
+    /// returns) for the export named `symbol`.
     /// lld-link can lay the table out unaligned, so the pointer may not be 4-byte aligned:
     /// read it with std::memcpy or detail::slot_load, not by dereferencing. Fails with
     /// errc::invalid_argument if `module` is not a valid image, has no such export, or the export
@@ -82,9 +89,10 @@ namespace shng {
         static_assert(sizeof(fn_type) == sizeof(std::uintptr_t));
 
         /// Hooks `module`'s import of `dll!symbol` by name; see pe::find_import for how the
-        /// import is matched. Unless `o.start_disabled`, the hook is then enabled. Fails with
-        /// errc::invalid_argument for a null destination, an invalid image or a missing import,
-        /// with errc::thread_freeze_failed if the freeze lock is not free within
+        /// import is matched (`dll` is the import descriptor's exact name, so an API set
+        /// import is not found under "kernel32.dll"). Unless `o.start_disabled`, the hook is then
+        /// enabled. Fails with errc::invalid_argument for a null destination, an invalid image or a
+        /// missing import, with errc::thread_freeze_failed if the freeze lock is not free within
         /// `o.lock_timeout_ms`, and with the memory policy's error if the IAT page cannot be made
         /// writable. A failed create leaves the slot unchanged.
         [[nodiscard]] static auto create(std::uintptr_t   module,
@@ -117,8 +125,8 @@ namespace shng {
         /// errc::invalid_argument if the slot no longer holds original().
         [[nodiscard]] auto enable() -> std::expected<void, error> { return hook_.enable(); }
         /// Swaps the destination back for original() if the slot still holds it; if something
-        /// else replaced the slot since, leaves it alone and still succeeds. errc::not_enabled
-        /// if the hook is not enabled.
+        /// else replaced the slot since, leaves it alone, calls no P::observer::on_unpatch, and
+        /// still succeeds. errc::not_enabled if the hook is not enabled.
         [[nodiscard]] auto disable() -> std::expected<void, error> { return hook_.disable(); }
         [[nodiscard]] auto enabled() const -> bool { return hook_.enabled(); }
         /// Disables, leaving an empty hook. If the IAT page cannot be made writable the slot
