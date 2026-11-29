@@ -24,9 +24,11 @@
 #include <safetyhook-ng/options.hpp>
 #include <safetyhook-ng/policy/default_policies.hpp>
 #include <safetyhook-ng/policy/memory.hpp>
+#include <safetyhook-ng/policy/patch.hpp>
 #include <safetyhook-ng/policy/threads.hpp>
 
 #include "support/code_buffer.hpp"
+#include "support/sample_code.hpp"
 
 #ifdef SHNG_ARCH_X86
 #    define SHNG_TEST_FASTCALL __fastcall
@@ -41,15 +43,31 @@ namespace {
     template<class T>
     using with = with_threads<default_policies, T>;
 
-    /// mov eax, 42; mov ecx, 1; add eax, ecx; nop; nop; ret.
-    constexpr std::array<std::uint8_t, 15> k_ret43 {
-        0xB8, 0x2A, 0x00, 0x00, 0x00, 0xB9, 0x01, 0x00, 0x00, 0x00, 0x01, 0xC8, 0x90, 0x90, 0xC3};
+    using test::k_ret43;
 
+#ifdef SHNG_ARCH_ARM64
+    /// mov w0, #0; yield; yield; add w0, w0, #43; ret. The absolute patch covers the first four
+    /// instructions, so a worker caught at offsets 4 to 12 crashes unless it is moved to the
+    /// trampoline. x16 is dead at the target.
+    constexpr auto k_split43 =
+        test::a64<5>({0x5280'0000, 0xD503'203F, 0xD503'203F, 0x1100'AC00, 0xD65F'03C0});
+
+    /// The patch that covers the whole body of k_split43 and of k_spin_until_flag's loop: B
+    /// would steal only the first instruction.
+    template<class T>
+    using stolen_policies = with_patch<with<T>, patch::abs_only>;
+    inline constexpr options k_stolen_options {.allow_scratch_clobber = true};
+#else
     /// xor eax, eax; pause; add eax, 43; ret. The patch covers all three instructions and the
     /// slow pause keeps the workers at offsets 2 and 4, so a worker caught there crashes unless
     /// it is moved to the trampoline.
     constexpr std::array<std::uint8_t, 8> k_split43 {
         0x31, 0xC0, 0xF3, 0x90, 0x83, 0xC0, 0x2B, 0xC3};
+
+    template<class T>
+    using stolen_policies = with<T>;
+    inline constexpr options k_stolen_options {};
+#endif
 
     auto seven() -> int {
         return 7;
@@ -152,6 +170,8 @@ namespace {
         if (GetThreadContext(t, &ctx) != 0) {
 #ifdef SHNG_ARCH_X64
             ip = ctx.Rip;
+#elifdef SHNG_ARCH_ARM64
+            ip = ctx.Pc;
 #else
             ip = ctx.Eip;
 #endif
@@ -166,6 +186,24 @@ namespace {
         return 7;
     }
 
+#ifdef SHNG_ARCH_ARM64
+    /// Spins while `*flag` (first argument, x0) is zero, then returns 42:
+    ///   0: nop
+    ///   4: ldrb w9, [x0]
+    ///   8: cbz w9, 4
+    ///  12: mov w0, #42
+    ///  16: ret
+    /// The whole loop lies inside the 16 bytes the absolute patch steals (stolen_policies), so
+    /// a thread spinning in it only survives the patch if its CONTEXT.Pc is moved into the
+    /// trampoline copy, whose relocated cbz loops on the same flag.
+    constexpr auto k_spin_until_flag =
+        test::a64<5>({0xD503'201F, 0x3940'0009, 0x34FF'FFE9, 0x5280'0540, 0xD65F'03C0});
+    constexpr std::uintptr_t k_spin_loop_lo = 4;
+    constexpr std::uintptr_t k_spin_loop_hi = 12;
+
+    /// mov w0, #5; ret. Placed on the target's page and called from inside the freeze.
+    constexpr auto k_ret5 = test::a64<2>({0x5280'00A0, 0xD65F'03C0});
+#else
     /// Spins while `*flag` (first argument, ecx/rcx) is zero, then returns 42:
     ///   0: xor eax, eax
     ///   2: cmp byte [ecx/rcx], al
@@ -177,19 +215,12 @@ namespace {
     /// loops on the same flag.
     constexpr std::array<std::uint8_t, 12> k_spin_until_flag {
         0x31, 0xC0, 0x38, 0x01, 0x74, 0xFC, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3};
+    constexpr std::uintptr_t k_spin_loop_lo = 2;
+    constexpr std::uintptr_t k_spin_loop_hi = 6;
 
     /// Returns 5. Placed on the target's page and called from inside the freeze.
     constexpr std::array<std::uint8_t, 6> k_ret5 {0xB8, 0x05, 0x00, 0x00, 0x00, 0xC3};
-
-    /// True if an exception raised now reaches the frame that raised it.
-    auto raise_is_handled() -> bool {
-        __try {
-            RaiseException(0xE0000001U, 0, 0, nullptr);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            return true;
-        }
-        return false;
-    }
+#endif
 
     /// The default memory policy, except that every write first calls `helper`.
     struct helper_calling_memory : default_policies::memory {
@@ -202,6 +233,19 @@ namespace {
             return default_policies::memory::write(address, bytes);
         }
     };
+
+    // The rest drives win_trap's own fault handling and sweep, which ARM64 does not have (there
+    // win_trap is win_suspend_all<>), or hooks x86 call sites.
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+    /// True if an exception raised now reaches the frame that raised it.
+    auto raise_is_handled() -> bool {
+        __try {
+            RaiseException(0xE0000001U, 0, 0, nullptr);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return true;
+        }
+        return false;
+    }
 
     volatile int g_image_base = 40;
 
@@ -283,13 +327,13 @@ namespace {
     /// `mov eax, 2; ret` at 24 as the hook destination. Returns the offset of the call.
     auto make_call_site(std::array<std::uint8_t, 32> &code) -> std::size_t {
         code.fill(0xCC);
-#ifdef SHNG_ARCH_X64
+#    ifdef SHNG_ARCH_X64
         constexpr std::array<std::uint8_t, 4> pro {0x48, 0x83, 0xEC, 0x08};
         constexpr std::array<std::uint8_t, 4> epi {0x48, 0x83, 0xC4, 0x08};
-#else
+#    else
         constexpr std::array<std::uint8_t, 3> pro {0x83, 0xEC, 0x0C};
         constexpr std::array<std::uint8_t, 3> epi {0x83, 0xC4, 0x0C};
-#endif
+#    endif
         const std::size_t site = pro.size();
         std::ranges::copy(pro, code.begin());
         code.at(site)     = 0xE8;
@@ -306,6 +350,7 @@ namespace {
         std::ranges::copy(ret2, code.begin() + 24);
         return site;
     }
+#endif
 } // namespace
 
 TEMPLATE_TEST_CASE("hooking a function other threads are spinning in",
@@ -320,7 +365,8 @@ TEMPLATE_TEST_CASE("hooking a function other threads are spinning in",
     spin_workers workers {4, target, 43, 7};
     std::size_t  failures = 0;
     for (int i = 0; i < 200; ++i) {
-        auto hook = inline_hook<int(), with<TestType>>::create(target, &seven);
+        auto hook =
+            inline_hook<int(), stolen_policies<TestType>>::create(target, &seven, k_stolen_options);
         if (!hook) {
             ++failures;
             continue;
@@ -352,8 +398,8 @@ TEMPLATE_TEST_CASE("ip inside stolen bytes is moved to trampoline",
     std::thread           worker([&] -> void { result.store(target(&flag)); });
 
     // Hooking before the worker reaches the loop would send it to the destination instead.
-    const auto loop_lo  = code.address() + 2;
-    const auto loop_hi  = code.address() + 6;
+    const auto loop_lo  = code.address() + k_spin_loop_lo;
+    const auto loop_hi  = code.address() + k_spin_loop_hi;
     bool       spinning = false;
     for (int i = 0; i < 1000 && !spinning; ++i) {
         const auto ip = ip_of(worker.native_handle());
@@ -368,7 +414,9 @@ TEMPLATE_TEST_CASE("ip inside stolen bytes is moved to trampoline",
     }
     REQUIRE(spinning);
 
-    auto hook = inline_hook<spin_fn, with<TestType>>::create(target, &spin_seven);
+    auto hook = inline_hook<spin_fn, stolen_policies<TestType>>::create(target,
+                                                                        &spin_seven,
+                                                                        k_stolen_options);
     // Unhooking would move the worker back, so only the enable path is exercised here.
     REQUIRE(hook.has_value());
     flag = 1;
@@ -496,6 +544,7 @@ TEMPLATE_TEST_CASE("concurrent installs from two threads",
     CHECK(std::get<1>(ok).load() == 100);
 }
 
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
 TEST_CASE("unloading a module that used win_trap removes its handler - threads", "[threads]") {
     HMODULE dll = LoadLibraryW(L"safetyhook-ng.trap_unload.dll");
     REQUIRE(dll != nullptr);
@@ -529,11 +578,11 @@ TEST_CASE("win_trap moves a descheduled thread out of stolen bytes - threads", "
         CONTEXT ctx {};
         ctx.ContextFlags = CONTEXT_CONTROL;
         REQUIRE(GetThreadContext(h, &ctx) != 0);
-#ifdef SHNG_ARCH_X64
+#    ifdef SHNG_ARCH_X64
         const std::uintptr_t ip = ctx.Rip;
-#else
+#    else
         const std::uintptr_t ip = ctx.Eip;
-#endif
+#    endif
         parked = ip >= code.address() + 2 && ip < code.address() + 6;
         if (!parked) {
             ResumeThread(h);
@@ -555,11 +604,11 @@ TEST_CASE("win_trap moves a descheduled thread out of stolen bytes - threads", "
     flag = 1;
     worker.join();
     REQUIRE(read);
-#ifdef SHNG_ARCH_X64
+#    ifdef SHNG_ARCH_X64
     const std::uintptr_t moved = after.Rip;
-#else
+#    else
     const std::uintptr_t moved = after.Eip;
-#endif
+#    endif
     CHECK((moved < code.address() || moved >= code.address() + k_spin_until_flag.size()));
 
     REQUIRE(hook.has_value());
@@ -644,6 +693,7 @@ TEST_CASE("win_trap freezes everything when the target page cannot be trapped - 
     CHECK(disable_execs);
     CHECK(unhooked == 43);
 }
+#endif
 
 // Catch2's assertion macros count as branches.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -688,6 +738,7 @@ TEMPLATE_TEST_CASE("install times out on a freeze lock held by another thread",
     CHECK(target() == 43);
 }
 
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
 // Catch2's assertion macros count as branches.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_CASE("call_site_hook under win_trap traps the site page while workers call through it - "
@@ -738,3 +789,4 @@ TEST_CASE("call_site_hook under win_trap traps the site page while workers call 
                                   });
                               }));
 }
+#endif

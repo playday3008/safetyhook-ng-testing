@@ -5,12 +5,11 @@ target_sources(safetyhook-ng.tests PRIVATE
     test_memory_policy_windows.cpp
     support/code_buffer.cpp
 )
-# Hooks x86 code with inline hooks; skipped elsewhere, see test_arm64_pending.cpp.
+target_sources(safetyhook-ng.tests PRIVATE test_threads_windows.cpp)
+# Only the x86 and x64 win_trap has a vectored handler to remove, so only there does
+# test_threads_windows.cpp load and unload this DLL.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")
-    target_sources(safetyhook-ng.tests PRIVATE test_threads_windows.cpp)
-
-    # Loaded and unloaded by test_threads_windows.cpp; next to the test executable so
-    # LoadLibrary finds it in the application directory.
+    # Next to the test executable so LoadLibrary finds it in the application directory.
     add_library(safetyhook-ng.trap_unload SHARED support/trap_unload_dll.cpp)
     target_link_libraries(safetyhook-ng.trap_unload PRIVATE ${SHNG_INTERNAL_LIBRARY})
     target_compile_options(safetyhook-ng.trap_unload PRIVATE ${SHNG_WARNING_OPTIONS})

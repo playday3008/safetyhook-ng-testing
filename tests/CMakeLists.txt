@@ -38,9 +38,6 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)
         test_x86_relocate.cpp
         test_x86_stubs.cpp
     )
-else()
-    # Skipped placeholders for the files above that test features this architecture lacks.
-    target_sources(safetyhook-ng.tests PRIVATE test_arm64_pending.cpp)
 endif()
 
 if(WIN32)
