@@ -359,9 +359,9 @@ namespace shng {
         /// readable, or one that is not a `call`/`jmp` with a 4-byte displacement (`jmp rel8`,
         /// `jcc`, indirect branches and other instructions are rejected; on ARM64 anything but
         /// `B`/`BL` imm26, and a site or destination that is not 4-byte aligned); with the
-        /// allocator's error if no
-        /// thunk fits within reach; and with the memory or thread policy's error from enable.
-        /// A failed create leaves the site unchanged and nothing allocated.
+        /// allocator's error if no thunk fits within reach; and with the memory or thread
+        /// policy's error from enable. A failed create leaves the site unchanged and nothing
+        /// allocated.
         [[nodiscard]] static auto create(void *site, fn_type destination, const options &o = {})
             -> std::expected<call_site_hook, error> {
             auto hook = detail::basic_call_site_hook<P>::create(
