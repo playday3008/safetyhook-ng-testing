@@ -154,7 +154,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        preset: [linux-arm64-gcc, linux-arm64-clang]
+        preset: [linux-arm64-gcc, linux-arm64-clang, linux-arm64-clang-module]
     defaults:
       run:
         shell: bash
@@ -162,9 +162,16 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install toolchain
+        if: matrix.preset != 'linux-arm64-clang-module'
         run: |
           sudo apt-get update
           sudo apt-get install -y ninja-build clang
+
+      - uses: ./.github/actions/setup-llvm
+        if: matrix.preset == 'linux-arm64-clang-module'
+        with:
+          llvm-version: ${{ env.LLVM_VERSION }}
+          extra-tools: clang clang++ clang-scan-deps
 
       - name: Configure
         run: cmake --preset ${{ matrix.preset }}
@@ -180,6 +187,15 @@ jobs:
 
       - name: Test Debug
         run: ctest --preset ${{ matrix.preset }}-debug
+
+      - name: Build the library without tests, exceptions or RTTI
+        if: matrix.preset != 'linux-arm64-clang-module'
+        run: |
+          cmake -S . -B build/lib-only -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSHNG_BUILD_TESTS=OFF -DSHNG_WERROR=ON \
+            -DCMAKE_CXX_COMPILER=${{ matrix.preset == 'linux-arm64-gcc' && 'g++' || 'clang++' }} \
+            -DCMAKE_CXX_FLAGS="-fno-exceptions -fno-rtti"
+          cmake --build build/lib-only
 
   module:
     name: Linux (linux-x64-clang-module)
