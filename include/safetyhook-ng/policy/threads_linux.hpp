@@ -52,13 +52,15 @@ namespace shng::threads {
     /// that was blocked when found and stays blocked past the grace: it is not stopped, so if it
     /// runs the code being patched meanwhile, it can execute a partly written patch, and any thread
     /// it creates after the last pass is never sent the signal and runs freely. That includes a
-    /// thread caught inside pthread_create past the grace and the thread it is creating, and
-    /// threads that block every signal (some runtimes' helper threads, the RCU thread of
-    /// qemu-user). A thread that waits for real-time signals with sigwaitinfo or a signalfd while
-    /// blocking them can receive the stop signal. Under qemu-user the status file shows the
-    /// emulator's host mask, in which the guest's real-time signals have other numbers, so a guest
-    /// thread that blocks the signal is not seen as blocked and fails the freeze by timeout as
-    /// below.
+    /// thread caught inside pthread_create past the grace and the thread it is creating, a
+    /// thread running a signal handler whose sa_mask includes the stop signal (it reads blocked
+    /// when found and is left behind once the grace ends, though it may run any code from the
+    /// handler meanwhile), and threads that block every signal (some runtimes' helper threads,
+    /// the RCU thread of qemu-user). A thread that waits for real-time signals with sigwaitinfo or
+    /// a signalfd while blocking them can receive the stop signal. Under qemu-user the status file
+    /// shows the emulator's host mask, in which the guest's real-time signals have other numbers,
+    /// so a guest thread that blocks the signal is not seen as blocked and fails the freeze by
+    /// timeout as below.
     ///
     /// Fails with errc::thread_freeze_failed, without calling `fn` and after releasing every
     /// parked thread, if no signal in the range is free, if some thread has not reached the

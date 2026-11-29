@@ -53,9 +53,9 @@ namespace shng::detail {
         constinit std::array<pid_t, k_max_threads> g_tids {};
         /// slot_state of each slot; the handler of that slot's thread stores `arrived`.
         constinit std::array<std::atomic<slot_state>, k_max_threads> g_states {};
-        /// Whether each slot's thread has had the signal blocked since before it was sent it, so
-        /// it cannot have taken it yet. Only such a slot may become `blocked`; cleared once the
-        /// thread is seen unblocked.
+        /// Whether each slot's thread read blocked when found, before it was sent the signal, and
+        /// at every poll since, which is taken to mean it has not received the signal yet. Only
+        /// such a slot may become `blocked`; cleared once the thread is seen unblocked.
         constinit std::array<bool, k_max_threads> g_blocked_before {};
         /// Generation in the high 16 bits, number of handlers inside the freeze in the low 16.
         /// A handler joins only while the generation matches the one in its signal value, so a
@@ -438,8 +438,8 @@ namespace shng::detail {
         }
 
         /// Waits until no slot is pending; false if `deadline` passes first. Once every pending
-        /// slot has had the signal blocked since before it was sent it (g_blocked_before), it
-        /// waits k_block_grace_ms more (no longer than `deadline`), then moves those slots to
+        /// slot read blocked when found and at every poll (g_blocked_before), it waits
+        /// k_block_grace_ms more (no longer than `deadline`), then moves those slots to
         /// `blocked` and returns true. Their signal stays queued, so each parks once it
         /// unblocks the signal while the freeze is open; the final SIG_IGN discards it
         /// otherwise. A slot that blocks the signal only after it was sent it stays pending: a
