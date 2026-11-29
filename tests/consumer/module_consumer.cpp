@@ -1,6 +1,11 @@
 // Uses the library only through `import shng;`: installs an inline hook, checks it diverts the
-// call, then disables it.
+// call, then disables it, and checks that the names a custom thread policy needs are exported.
+#include <expected>
+#include <span>
+#include <string_view>
 #include <utility>
+
+#include <safetyhook-ng/config.hpp>
 
 import shng;
 
@@ -24,6 +29,26 @@ namespace {
 
     shng::inline_hook<int(int, int)> g_hook;
 
+    /// Freezes nothing; written against the exported names only.
+    struct direct_threads {
+        template<shng::memory::memory_policy M>
+        static auto run_frozen(std::span<const shng::threads::ip_map> /*maps*/,
+                               shng::detail::function_ref<std::expected<void, shng::error>()> fn,
+                               const shng::options & /*opts*/) -> std::expected<void, shng::error> {
+            return fn();
+        }
+    };
+
+    static_assert(shng::threads::thread_policy<direct_threads>);
+    static_assert(sizeof(shng::x86::xmm) == 16);
+#ifdef SHNG_ARCH_X64
+    static_assert(shng::patch::patch_policy<shng::patch::abs_only>);
+#endif
+
+    void SHNG_MID_CC on_mid(shng::context & /*ctx*/, void * /*user*/) {}
+
+    [[maybe_unused]] constexpr shng::mid_user_fn k_mid = &on_mid;
+
     auto add_hooked(int a, int b) -> int {
         return g_hook.original()(a, b) * 10;
     }
@@ -40,6 +65,9 @@ auto main() -> int {
     }
     if (!g_hook.disable() || g_add(2, 3) != 5) {
         return 3;
+    }
+    if (shng::to_string(g_hook.form()) != std::string_view {"rel32"}) {
+        return 4;
     }
     return 0;
 }

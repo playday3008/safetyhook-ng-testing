@@ -42,3 +42,15 @@
 #else
 #    define SHNG_API
 #endif
+
+/// Calling convention the mid-hook stub calls its callback with: cdecl on x86, so a build whose
+/// default convention differs (/Gz, /Gr, /Gv, -mregparm) still matches the stub. Empty on x64.
+#ifdef SHNG_ARCH_X86
+#    ifdef _MSC_VER
+#        define SHNG_MID_CC __cdecl
+#    else
+#        define SHNG_MID_CC __attribute__((cdecl))
+#    endif
+#else
+#    define SHNG_MID_CC
+#endif

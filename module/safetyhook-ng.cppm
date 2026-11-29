@@ -1,7 +1,8 @@
 // C++ module interface for safetyhook-ng. The headers stay the single source of truth: they are
 // included in the global module fragment and every public name is re-exported below. Macros
-// (SHNG_API, SHNG_ARCH_*, SHNG_OS_*) do not cross a module boundary; include
-// <safetyhook-ng/config.hpp> alongside `import shng;` where they are needed.
+// (SHNG_API, SHNG_ARCH_*, SHNG_OS_*, and SHNG_MID_CC for mid_user_fn callbacks) do not cross a
+// module boundary; include <safetyhook-ng/config.hpp> alongside `import shng;` where they are
+// needed.
 module;
 
 #include <safetyhook-ng.hpp>
@@ -40,6 +41,7 @@ export namespace shng {
 } // namespace shng
 
 export namespace shng::x86 {
+    using shng::x86::xmm;
 #ifdef SHNG_ARCH_X64
     using shng::x86::context64;
 #else
@@ -106,7 +108,9 @@ export namespace shng::threads {
 } // namespace shng::threads
 
 export namespace shng::patch {
+#ifdef SHNG_ARCH_X64
     using shng::patch::abs_only;
+#endif
     using shng::patch::hot_patch_first;
     using shng::patch::patch_policy;
     using shng::patch::prefer_rel32;
@@ -117,3 +121,8 @@ export namespace shng::observer {
     using shng::observer::none;
     using shng::observer::observer_policy;
 } // namespace shng::observer
+
+// Custom thread policies take their callback as a function_ref.
+export namespace shng::detail {
+    using shng::detail::function_ref;
+} // namespace shng::detail
