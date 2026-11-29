@@ -616,6 +616,26 @@ TEST_CASE("conditional branch and unaligned sites rejected") {
     CHECK(bytes_at(buf.address(), code.size()) == to_vector(code));
     CHECK(record::events.empty());
 }
+
+TEST_CASE("misaligned destination rejected without allocating") {
+    auto buf = make_call();
+    REQUIRE(buf.address() != 0);
+    const auto site   = buf.address() + k_prologue.size();
+    const auto before = bytes_at(site, k_branch_size);
+    // In reach of the site and misaligned: no B can encode it.
+    const auto near_odd = reinterpret_cast<fn_t>(buf.address() + k_g_off + 2);
+    // Out of reach and misaligned: would otherwise take a thunk.
+    const auto far_odd = reinterpret_cast<fn_t>(buf.address() + (std::uintptr_t {1} << 30) + 2);
+    for (const fn_t dest : {near_odd, far_odd}) {
+        record::clear();
+        auto hook = hook_t::create(reinterpret_cast<void *>(site), dest);
+        REQUIRE_FALSE(hook.has_value());
+        CHECK(hook.error().code == errc::invalid_argument);
+        CHECK(record::events.empty());
+    }
+    CHECK(bytes_at(site, k_branch_size) == before);
+    CHECK(buf.as<int()>()() == 1);
+}
 #else
 TEST_CASE("short jmp rejected") {
     constexpr std::array<std::uint8_t, 3> code {0xEB, 0x00, 0xC3};

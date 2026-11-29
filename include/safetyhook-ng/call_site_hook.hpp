@@ -100,6 +100,12 @@ namespace shng {
                 if (!i) {
                     return std::unexpected {i.error()};
                 }
+#ifdef SHNG_ARCH_ARM64
+                // Checked before out_of_reach, so a misaligned destination allocates no thunk.
+                if (destination % 4 != 0) {
+                    return make_error(errc::invalid_argument, site);
+                }
+#endif
                 alloc::allocation thunk {};
                 if (out_of_reach(*i, destination)) {
                     const auto mem =
@@ -264,9 +270,10 @@ namespace shng {
                 return delta < INT32_MIN || delta > INT32_MAX;
 #elifdef SHNG_ARCH_ARM64
                 // B/BL imm26 counts from the branch itself and reaches [-128 MiB, +128 MiB).
+                // Site and destination are both 4-byte aligned by now.
                 constexpr std::intptr_t reach = std::intptr_t {1} << 27;
                 const auto              delta = static_cast<std::intptr_t>(destination - i.address);
-                return delta % 4 != 0 || delta < -reach || delta >= reach;
+                return delta < -reach || delta >= reach;
 #else
                 // Address arithmetic wraps at 32 bits, so every destination is in reach.
                 return false;
