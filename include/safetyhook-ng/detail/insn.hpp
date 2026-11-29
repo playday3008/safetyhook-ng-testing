@@ -36,10 +36,13 @@ namespace shng::detail::decode {
         std::uint8_t   imm_offset {};
         std::uint8_t   imm_size {};
         /// Condition code 0..15 (the AArch64 cc field for B.cond), meaningful for cond_jump only.
-        /// CBZ/CBNZ and TBZ/TBNZ leave it 0; re-encode those from `raw`.
+        /// CBZ/CBNZ and TBZ/TBNZ leave it 0; re-encode those from `raw`. On AArch64 cond_jump also
+        /// covers BC.cond (raw bit 4 set), whose bit 4 a relocator must preserve.
         std::uint8_t cond {};
         /// Inline analysis stops here: set for ret, for unconditional jumps of every operand
-        /// form (rel, register, memory and RIP-relative memory) and for indirect calls.
+        /// form (rel, register, memory and RIP-relative memory). x86: also indirect calls.
+        /// AArch64: B, BR and the BRAA family, RET and the RETAA family; never BL or BLR*. The
+        /// pc-relative RETAASPPC/RETABSPPC are kind::unsupported with ends_flow set.
         bool                         ends_flow {};
         std::array<std::uint8_t, 15> bytes {};
         /// AArch64 only: the instruction word, little-endian. 0 on x86.

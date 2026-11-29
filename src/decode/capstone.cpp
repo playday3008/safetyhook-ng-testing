@@ -97,6 +97,10 @@ namespace shng::detail::decode {
             }
         }
 
+#if defined(SHNG_ARCH_ARM64) && !defined(SHNG_CAPSTONE_AARCH64)
+#    error "an ARM64 build needs a Capstone with the AArch64 module"
+#endif
+
 #ifdef SHNG_CAPSTONE_AARCH64
         /// Sign-extends the low `bits` of `v`.
         constexpr auto sext(std::uint32_t v, unsigned bits) -> std::int64_t {
@@ -154,7 +158,17 @@ namespace shng::detail::decode {
                 out.ends_flow = true;
             } else if ((w & 0xFFFF'FC1FU) == 0xD63F'0000U || (w & 0xFEFF'F800U) == 0xD63F'0800U) {
                 out.kind = kind::indirect_branch;
-            } else if ((w & 0xFFFF'FC1FU) == 0xD65F'0000U || (w & 0xFFFF'FBFFU) == 0xD65F'0BFFU) {
+            } else if ((w & 0xFFDF'001FU) == 0x5500'001FU || (w & 0xFFDF'001FU) == 0xF380'001FU) {
+                // RETAASPPC/RETABSPPC and AUTIASPPC/AUTIBSPPC take a backward pc-relative imm16.
+                // The first is also a return, but it still counts as pc-relative: a relocator
+                // must refuse to move it.
+                out.kind      = kind::unsupported;
+                out.target    = add_offset(pc, -sext(field(w, 5, 16), 16) * 4);
+                out.ends_flow = (w & 0xFF00'0000U) == 0x5500'0000U;
+            } else if ((w & 0xFFFF'FBFFU) == 0xDAC1'A3FEU) {
+                // PACIASPPC/PACIBSPPC sign with the instruction's own address.
+                out.kind = kind::unsupported;
+            } else if ((w & 0xFFFF'FC1FU) == 0xD65F'0000U || (w & 0xFFFF'FBE0U) == 0xD65F'0BE0U) {
                 out.kind      = kind::ret;
                 out.ends_flow = true;
             }

@@ -1,8 +1,7 @@
 include_guard(GLOBAL)
 
-# Set when the Capstone in use carries the AArch64 module. A system Capstone is assumed not to,
-# unless the caller passes -DSHNG_CAPSTONE_AARCH64=ON for a 6.x install.
-option(SHNG_CAPSTONE_AARCH64 "Capstone provides the AArch64 module" OFF)
+# SHNG_CAPSTONE_AARCH64 is set when the Capstone in use carries the AArch64 module.
+set(SHNG_CAPSTONE_AARCH64 OFF)
 
 if(SHNG_SYSTEM_CAPSTONE)
     find_package(capstone CONFIG REQUIRED)
@@ -13,6 +12,21 @@ if(SHNG_SYSTEM_CAPSTONE)
         else()
             target_link_libraries(shng::capstone INTERFACE capstone)
         endif()
+    endif()
+
+    include(CheckCXXSourceCompiles)
+    set(CMAKE_REQUIRED_LIBRARIES shng::capstone)
+    check_cxx_source_compiles("
+        #include <capstone/capstone.h>
+        int main() { return static_cast<int>(CS_ARCH_AARCH64); }"
+        SHNG_SYSTEM_CAPSTONE_HAS_AARCH64)
+    unset(CMAKE_REQUIRED_LIBRARIES)
+    if(SHNG_SYSTEM_CAPSTONE_HAS_AARCH64)
+        set(SHNG_CAPSTONE_AARCH64 ON)
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|AARCH64|arm64|ARM64)$")
+        message(FATAL_ERROR
+            "The system Capstone has no AArch64 module (CS_ARCH_AARCH64); Capstone 6 is required "
+            "for an ARM64 target.")
     endif()
     return()
 endif()
