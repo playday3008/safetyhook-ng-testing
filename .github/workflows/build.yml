@@ -87,7 +87,7 @@ jobs:
         run: |
           dir=build/linux-x64-clang
           jq -r '.[].file' "$dir/compile_commands.json" \
-            | grep -E "^$PWD/src/.*\\.cpp$" | sort -u \
+            | grep -E "^$PWD/(src|tests/consumer)/.*\\.cpp$" | sort -u \
             | xargs -P "$(nproc)" -n 1 clang-tidy -p "$dir" --warnings-as-errors='*'
 
   linux:

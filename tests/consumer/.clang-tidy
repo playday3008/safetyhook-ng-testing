@@ -1,0 +1,9 @@
+InheritParentConfig: true
+
+# Hooking code reinterprets code and data addresses, walks raw memory and reads decoder
+# unions. Every such use is deliberate, so the checks that only flag the operation itself are
+# off here. The root config stays strict for everything else.
+Checks: >
+  -cppcoreguidelines-pro-type-reinterpret-cast,
+  -cppcoreguidelines-pro-bounds-pointer-arithmetic,
+  -cppcoreguidelines-pro-type-union-access,
