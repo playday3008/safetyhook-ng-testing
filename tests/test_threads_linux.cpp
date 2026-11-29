@@ -585,10 +585,10 @@ TEST_CASE("install times out on a freeze lock held by another thread - threads",
     }
 
     options o;
-    o.freeze_timeout_ms = 100;
-    const auto start    = std::chrono::steady_clock::now();
-    auto       hook     = ret43_hook::create(target, &seven, o);
-    const auto elapsed  = std::chrono::steady_clock::now() - start;
+    o.lock_timeout_ms  = 100;
+    const auto start   = std::chrono::steady_clock::now();
+    auto       hook    = ret43_hook::create(target, &seven, o);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
     release.store(true);
     holder.join();
 

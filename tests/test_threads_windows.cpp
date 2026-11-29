@@ -359,16 +359,9 @@ TEMPLATE_TEST_CASE("concurrent installs from two threads",
     REQUIRE(std::get<0>(code).address() != 0);
     REQUIRE(std::get<1>(code).address() != 0);
 
-    // Each thread waits for the other's install on the freeze lock. Under parallel test load on
-    // wine one install can hold it past the default 1 s, so the waits get a generous bound: this
-    // test is about both installs succeeding without interleaving, and the freeze-lock timeout
-    // test covers giving up.
-    options o;
-    o.freeze_timeout_ms = 30'000;
-
     std::array<std::atomic<int>, 2> ok {};
     std::atomic<int>                ready {0};
-    watchdog                        dog {60s};
+    watchdog                        dog {30s};
     auto                            run = [&](std::size_t k) -> void {
         auto *target = code.at(k).as<int()>();
         ready.fetch_add(1);
@@ -376,7 +369,7 @@ TEMPLATE_TEST_CASE("concurrent installs from two threads",
             std::this_thread::yield();
         }
         for (int i = 0; i < 100; ++i) {
-            auto hook = inline_hook<int(), with<TestType>>::create(target, &seven, o);
+            auto hook = inline_hook<int(), with<TestType>>::create(target, &seven);
             if (hook && target() == 7) {
                 hook->reset();
                 if (target() == 43) {
@@ -522,10 +515,10 @@ TEMPLATE_TEST_CASE("install times out on a freeze lock held by another thread",
     }
 
     options o;
-    o.freeze_timeout_ms = 100;
-    const auto start    = std::chrono::steady_clock::now();
-    auto       hook     = inline_hook<int(), with<TestType>>::create(target, &seven, o);
-    const auto elapsed  = std::chrono::steady_clock::now() - start;
+    o.lock_timeout_ms  = 100;
+    const auto start   = std::chrono::steady_clock::now();
+    auto       hook    = inline_hook<int(), with<TestType>>::create(target, &seven, o);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
     release.store(true);
     holder.join();
 

@@ -119,7 +119,7 @@ namespace shng::detail {
             g_state.fetch_sub(1, std::memory_order_release);
         }
 
-        /// Holds the freeze lock if it could be taken within the freeze timeout.
+        /// Holds the freeze lock if it could be taken within options::lock_timeout_ms.
         class freeze_guard {
           public:
             explicit freeze_guard(std::uint32_t timeout_ms)
@@ -365,7 +365,7 @@ namespace shng::detail {
                          std::span<const threads::ip_map>                   maps,
                          detail::function_ref<std::expected<void, error>()> fn,
                          const options &o) -> std::expected<void, error> {
-        const freeze_guard guard {o.freeze_timeout_ms};
+        const freeze_guard guard {o.lock_timeout_ms};
         if (!guard.owned()) {
             return make_error(errc::thread_freeze_failed);
         }

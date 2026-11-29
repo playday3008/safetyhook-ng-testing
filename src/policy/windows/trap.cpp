@@ -110,7 +110,7 @@ namespace shng::detail {
         constexpr LONGLONG k_min_grace_us = 1000;
         constexpr LONGLONG k_max_grace_us = 10'000;
 
-        /// Holds the freeze lock if it could be taken within the freeze timeout.
+        /// Holds the freeze lock if it could be taken within options::lock_timeout_ms.
         class freeze_guard {
           public:
             explicit freeze_guard(std::uint32_t timeout_ms)
@@ -650,7 +650,7 @@ namespace shng::detail {
             return win_suspend_all_run(maps, fn, o, threads::enumerator::nt_get_next_thread);
         }
 
-        const freeze_guard guard {o.freeze_timeout_ms};
+        const freeze_guard guard {o.lock_timeout_ms};
         if (!guard.owned()) {
             return make_error(errc::thread_freeze_failed);
         }

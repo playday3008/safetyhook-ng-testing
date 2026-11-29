@@ -40,7 +40,7 @@ namespace shng::detail {
             return reinterpret_cast<nt_get_next_thread_fn>(p);
         }
 
-        /// Holds the freeze lock if it could be taken within the freeze timeout.
+        /// Holds the freeze lock if it could be taken within options::lock_timeout_ms.
         class freeze_guard {
           public:
             explicit freeze_guard(std::uint32_t timeout_ms)
@@ -323,7 +323,7 @@ namespace shng::detail {
             }
         }
 
-        const freeze_guard guard {o.freeze_timeout_ms};
+        const freeze_guard guard {o.lock_timeout_ms};
         if (!guard.owned()) {
             return make_error(errc::thread_freeze_failed);
         }
