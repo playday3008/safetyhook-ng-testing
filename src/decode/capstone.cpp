@@ -119,6 +119,10 @@ namespace shng::detail::decode {
 
         // The word is already known to be a valid encoding (Capstone accepted it); this only
         // sorts it into relocation classes, from the bits rather than from operand values.
+        // FEAT_CMPBR's CB<cc>, CBB<cc> and CBH<cc> (0x74xxxxxx/0x75xxxxxx, sf at bit 31, a
+        // pc-relative imm9) are not handled: Capstone 6.0.0-Alpha11 does not decode them, so
+        // they fail as failed_to_decode before reaching here. A Capstone that decodes them
+        // needs a case here returning kind::unsupported (tests/test_decode.cpp checks that).
         // NOLINTNEXTLINE(readability-function-cognitive-complexity)
         auto classify_aarch64(std::uint32_t w, std::uintptr_t pc, insn &out) -> void {
             const auto rt = static_cast<std::uint8_t>(field(w, 0, 5));

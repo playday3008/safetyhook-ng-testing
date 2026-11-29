@@ -402,5 +402,15 @@ TEST_CASE("decode aarch64 errors", "[decode]") {
     SECTION("empty input") {
         CHECK_FALSE(d->decode(0x3000, {}).has_value());
     }
+    SECTION("FEAT_CMPBR compare and branch is never a plain instruction") {
+        // CBGT w0, w1 / x0, x1 (register), CBBGT w0, w1 (byte) and CBGT w0, #1 (immediate),
+        // each to pc + 4: a pc-relative imm9 that must not be copied as is.
+        for (const std::uint32_t w : {0x7401'0020U, 0xF401'0020U, 0x7401'8020U, 0x7500'8020U}) {
+            CAPTURE(w);
+            const auto b = a64_bytes(w);
+            const auto r = d->decode(0x4000, b);
+            CHECK((!r.has_value() || r->kind == kind::unsupported));
+        }
+    }
 }
 #endif
