@@ -22,8 +22,12 @@ namespace shng::detail::decode {
         pc_rel_mem,
         ret,
         indirect_branch,
+        /// pc-relative instruction the relocator cannot rewrite (xbegin, EIP-based memory).
+        unsupported,
     };
 
+    /// `kind` says nothing about the immediate width: a 66-prefixed rel16 branch keeps its
+    /// rel_* kind with imm_size 2.
     struct insn {
         std::uintptr_t address {};
         std::uint8_t   length {};

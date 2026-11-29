@@ -31,8 +31,10 @@ namespace shng::detail::decode {
 
             for (std::uint8_t i = 0; i < x86.op_count; ++i) {
                 const cs_x86_op &op = x86.operands[i];
-                if (op.type == X86_OP_MEM && op.mem.base == X86_REG_RIP) {
-                    out.kind   = kind::pc_rel_mem;
+                if (op.type == X86_OP_MEM &&
+                    (op.mem.base == X86_REG_RIP || op.mem.base == X86_REG_EIP)) {
+                    // A 67-prefixed EIP base wraps at 32 bits, which the relocator cannot rewrite.
+                    out.kind   = op.mem.base == X86_REG_RIP ? kind::pc_rel_mem : kind::unsupported;
                     out.target = static_cast<std::uintptr_t>(
                         static_cast<std::int64_t>(ci.address + ci.size) + op.mem.disp);
                     return;
@@ -72,9 +74,15 @@ namespace shng::detail::decode {
                 out.target = target();
                 if (is_loop_like(id)) {
                     out.kind = kind::loop_like;
-                } else {
+                    return;
+                }
+                const std::uint8_t op0 = x86.opcode[0];
+                const std::uint8_t op1 = x86.opcode[1];
+                if ((op0 >= 0x70 && op0 <= 0x7F) || (op0 == 0x0F && op1 >= 0x80 && op1 <= 0x8F)) {
                     out.kind = kind::cond_jump;
-                    out.cond = (x86.opcode[0] == 0x0F ? x86.opcode[1] : x86.opcode[0]) & 0x0F;
+                    out.cond = (op0 == 0x0F ? op1 : op0) & 0x0F;
+                } else {
+                    out.kind = kind::unsupported;
                 }
             }
         }
