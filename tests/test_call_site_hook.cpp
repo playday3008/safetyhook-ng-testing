@@ -126,11 +126,14 @@ namespace {
 
     using hook_t = call_site_hook<int(), test_policies>;
 
-    /// `mov eax, 1; ret` and `mov eax, 2; ret`, placed after the caller in every buffer.
+    /// `mov eax, 1; ret`, `mov eax, 2; ret` and `mov eax, 3; ret`, placed after the caller in
+    /// every buffer.
     constexpr std::size_t                 k_f_off = 16;
     constexpr std::size_t                 k_g_off = 24;
+    constexpr std::size_t                 k_h_off = 32;
     constexpr std::array<std::uint8_t, 6> k_ret1 {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
     constexpr std::array<std::uint8_t, 6> k_ret2 {0xB8, 0x02, 0x00, 0x00, 0x00, 0xC3};
+    constexpr std::array<std::uint8_t, 6> k_ret3 {0xB8, 0x03, 0x00, 0x00, 0x00, 0xC3};
 
     // The caller keeps the stack aligned across its call, as the ABI expects at f's entry.
 #ifdef SHNG_ARCH_X64
@@ -145,7 +148,7 @@ namespace {
     auto make_branch(std::uint8_t                  opcode,
                      std::span<const std::uint8_t> head,
                      std::span<const std::uint8_t> tail) -> test::code_buffer {
-        std::vector<std::uint8_t> code(32, 0xCC);
+        std::vector<std::uint8_t> code(40, 0xCC);
         std::ranges::copy(head, code.begin());
         const std::size_t site = head.size();
         code[site]             = opcode;
@@ -155,6 +158,7 @@ namespace {
         std::ranges::copy(tail, code.begin() + static_cast<std::ptrdiff_t>(site + 5));
         std::ranges::copy(k_ret1, code.begin() + k_f_off);
         std::ranges::copy(k_ret2, code.begin() + k_g_off);
+        std::ranges::copy(k_ret3, code.begin() + k_h_off);
         return test::make_code(code);
     }
 
@@ -185,6 +189,40 @@ namespace {
     auto at(const test::code_buffer &b, std::size_t off) -> fn_t {
         return reinterpret_cast<fn_t>(b.address() + off);
     }
+
+#ifdef SHNG_ARCH_X64
+    auto frees() -> std::ptrdiff_t {
+        return std::ranges::count(record::events, event::free);
+    }
+
+    /// One RWX page 3 GiB or more from `near`, scanning up and then down in 16 MiB steps, holding
+    /// `mov eax, 2; ret`; 0 if none could be mapped.
+    auto map_far(std::uintptr_t near) -> std::uintptr_t {
+        const auto    &info = os::info();
+        const auto     rwx  = os::access::read | os::access::write | os::access::execute;
+        constexpr auto gib3 = std::uintptr_t {3} << 30;
+        constexpr auto step = std::uintptr_t {16} << 20;
+        const auto     gran = info.allocation_granularity;
+        std::uintptr_t far  = 0;
+        for (std::uintptr_t n = 0; far == 0 && n < 64; ++n) {
+            const std::uintptr_t up   = (near + gib3 + n * step) / gran * gran;
+            const std::uintptr_t down = (near - gib3 - n * step) / gran * gran;
+            for (const std::uintptr_t want : {up, down}) {
+                if (far == 0 && want >= info.min_address &&
+                    want + info.page_size <= info.max_address) {
+                    if (const auto got = os::allocate_at(want, info.page_size, rwx)) {
+                        far = *got;
+                    }
+                }
+            }
+        }
+        if (far != 0) {
+            std::memcpy(reinterpret_cast<void *>(far), k_ret2.data(), k_ret2.size());
+            os::flush_icache(far, k_ret2.size());
+        }
+        return far;
+    }
+#endif
 } // namespace
 
 TEST_CASE("call rel32 redirect") {
@@ -271,30 +309,10 @@ TEST_CASE("far destination uses a thunk") {
     const auto entry = buf.as<int()>();
     const auto f     = at(buf, k_f_off);
     const auto site  = buf.address() + k_prologue.size();
-    const auto rwx   = os::access::read | os::access::write | os::access::execute;
-
-    // One page 3 GiB or more away, scanning up and then down in 16 MiB steps.
-    const auto    &info = os::info();
-    constexpr auto gib3 = std::uintptr_t {3} << 30;
-    constexpr auto step = std::uintptr_t {16} << 20;
-    const auto     gran = info.allocation_granularity;
-    std::uintptr_t far  = 0;
-    for (std::uintptr_t n = 0; far == 0 && n < 64; ++n) {
-        const std::uintptr_t up   = (buf.address() + gib3 + n * step) / gran * gran;
-        const std::uintptr_t down = (buf.address() - gib3 - n * step) / gran * gran;
-        for (const std::uintptr_t want : {up, down}) {
-            if (far == 0 && want >= info.min_address && want + info.page_size <= info.max_address) {
-                if (const auto got = os::allocate_at(want, info.page_size, rwx)) {
-                    far = *got;
-                }
-            }
-        }
-    }
+    const auto far   = map_far(buf.address());
     if (far == 0) {
         SKIP("no page could be mapped 3 GiB or more from the call site");
     }
-    std::memcpy(reinterpret_cast<void *>(far), k_ret2.data(), k_ret2.size());
-    os::flush_icache(far, k_ret2.size());
     const auto g = reinterpret_cast<fn_t>(far);
 
     record::clear();
@@ -317,21 +335,148 @@ TEST_CASE("far destination uses a thunk") {
     }
     CHECK(bytes_at(thunk, expect.size()) == expect);
 
-    // A thread stopped on the thunk while the hook is removed resumes at the old target, and the
-    // thunk is freed only once threads are thawed.
+    // A thread stopped on the thunk while the hook is removed resumes at the old target. The
+    // thunk has been published, so a later hook may have recorded it as its original: it is
+    // never freed and still jumps to g.
     record::events.clear();
     record::maps.clear();
     hook->reset();
     CHECK(entry() == 1);
-    CHECK(record::events == std::vector {event::freeze, event::thaw, event::free});
+    CHECK(record::events == std::vector {event::freeze, event::thaw});
     REQUIRE(record::maps.size() == 1);
     CHECK(maps_are(record::maps[0],
                    {{.from = site, .to = site},
                     {.from = thunk, .to = reinterpret_cast<std::uintptr_t>(f)}}));
+    CHECK(bytes_at(thunk, expect.size()) == expect);
 
-    os::free(far, info.page_size);
+    os::free(far, os::info().page_size);
+}
+
+TEST_CASE("unpublished thunk is freed on reset") {
+    auto buf = make_call();
+    REQUIRE(buf.address() != 0);
+    const auto site = buf.address() + k_prologue.size();
+    const auto far  = map_far(buf.address());
+    if (far == 0) {
+        SKIP("no page could be mapped 3 GiB or more from the call site");
+    }
+
+    record::clear();
+    auto hook = hook_t::create(reinterpret_cast<void *>(site),
+                               reinterpret_cast<fn_t>(far),
+                               options {.start_disabled = true});
+    REQUIRE(hook.has_value());
+    hook->reset();
+    CHECK(record::events == std::vector {event::allocate, event::free});
+
+    os::free(far, os::info().page_size);
+}
+
+// Catch2's assertion macros count as branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("stacked call-site hooks keep the earlier hook's thunk") {
+    auto buf = make_call();
+    REQUIRE(buf.address() != 0);
+    const auto entry = buf.as<int()>();
+    const auto h3    = at(buf, k_h_off);
+    const auto site  = buf.address() + k_prologue.size();
+    const auto far   = map_far(buf.address());
+    if (far == 0) {
+        SKIP("no page could be mapped 3 GiB or more from the call site");
+    }
+    const auto g = reinterpret_cast<fn_t>(far);
+
+    SECTION("reverse order") {
+        record::clear();
+        auto a = hook_t::create(reinterpret_cast<void *>(site), g);
+        REQUIRE(a.has_value());
+        const std::uintptr_t thunk = record::last_alloc.exec;
+        auto                 b     = hook_t::create(reinterpret_cast<void *>(site), h3);
+        REQUIRE(b.has_value());
+        CHECK(reinterpret_cast<std::uintptr_t>(b->original()) == thunk);
+        CHECK(entry() == 3);
+        b->reset();
+        CHECK(entry() == 2);
+        a->reset();
+        CHECK(entry() == 1);
+        CHECK(frees() == 0);
+    }
+
+    SECTION("creation order") {
+        record::clear();
+        auto a = hook_t::create(reinterpret_cast<void *>(site), g);
+        REQUIRE(a.has_value());
+        const std::uintptr_t thunk = record::last_alloc.exec;
+        auto                 b     = hook_t::create(reinterpret_cast<void *>(site), h3);
+        REQUIRE(b.has_value());
+        CHECK(reinterpret_cast<std::uintptr_t>(b->original()) == thunk);
+
+        // A finds B's displacement at the site and leaves it; B still calls through A's thunk.
+        record::unpatches = 0;
+        a->reset();
+        CHECK(entry() == 3);
+        CHECK(record::unpatches == 0);
+        CHECK(b->original()() == 2);
+
+        // B puts back what it found, A's thunk, which must still be there.
+        b->reset();
+        CHECK(entry() == 2);
+        CHECK(frees() == 0);
+    }
+
+    os::free(far, os::info().page_size);
 }
 #endif
+
+// Catch2's assertion macros count as branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("stacked call-site hooks leave a site another hook replaced") {
+    auto buf = make_call();
+    REQUIRE(buf.address() != 0);
+    const auto entry = buf.as<int()>();
+    const auto g     = at(buf, k_g_off);
+    const auto h3    = at(buf, k_h_off);
+    const auto site  = buf.address() + k_prologue.size();
+    const auto clean = bytes_at(site, 5);
+
+    SECTION("reverse order") {
+        auto a = hook_t::create(reinterpret_cast<void *>(site), g);
+        REQUIRE(a.has_value());
+        auto b = hook_t::create(reinterpret_cast<void *>(site), h3);
+        REQUIRE(b.has_value());
+        CHECK(b->original() == g);
+        CHECK(entry() == 3);
+        b->reset();
+        CHECK(entry() == 2);
+        a->reset();
+        CHECK(entry() == 1);
+        CHECK(bytes_at(site, 5) == clean);
+    }
+
+    SECTION("creation order") {
+        auto a = hook_t::create(reinterpret_cast<void *>(site), g);
+        REQUIRE(a.has_value());
+        auto b = hook_t::create(reinterpret_cast<void *>(site), h3);
+        REQUIRE(b.has_value());
+
+        record::clear();
+        REQUIRE(a->disable().has_value());
+        CHECK(entry() == 3);
+        CHECK(record::unpatches == 0);
+        // The site no longer holds the displacement A replaced, so A cannot be enabled again.
+        const auto again = a->enable();
+        REQUIRE_FALSE(again.has_value());
+        CHECK(again.error().code == errc::invalid_argument);
+        CHECK(entry() == 3);
+
+        a->reset();
+        CHECK(entry() == 3);
+        // B restores what it replaced, A's destination: stacked hooks are meant to be removed in
+        // reverse order.
+        b->reset();
+        CHECK(entry() == 2);
+    }
+}
 
 TEST_CASE("non-branch site rejected") {
     constexpr std::array<std::uint8_t, 6> code {0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3};

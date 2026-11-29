@@ -126,8 +126,9 @@ namespace shng {
                                  .destination  = destination,
                                  .thunk        = thunk,
                                  .enabled      = false,
+                                 .published    = false,
                                  .opts         = o};
-                // On failure the hook is destroyed unpatched, which frees the thunk.
+                // On failure the hook is destroyed never published, which frees the thunk.
                 if (!o.start_disabled) {
                     if (auto r = hook.enable(); !r) {
                         return std::unexpected {r.error()};
@@ -152,10 +153,15 @@ namespace shng {
                 // No instruction moves, so the site maps to itself. Trap policies pick the pages
                 // to trap from the maps, so this puts the site's page under the freeze.
                 const threads::ip_map same {.from = s_.site, .to = s_.site};
-                if (auto r = write_frozen({&same, 1}, s_.new_disp); !r) {
-                    return r;
+                const auto            wrote = write_frozen({&same, 1}, s_.old_disp, s_.new_disp);
+                if (!wrote) {
+                    return std::unexpected {wrote.error()};
                 }
-                s_.enabled = true;
+                if (!*wrote) {
+                    return make_error(errc::invalid_argument, s_.site);
+                }
+                s_.enabled   = true;
+                s_.published = true;
                 P::observer::on_patch(s_.disp_address,
                                       bytes(s_.old_disp),
                                       bytes(s_.new_disp),
@@ -177,11 +183,17 @@ namespace shng {
                     threads::ip_map {.from = s_.site, .to = s_.site},
                     threads::ip_map {.from = s_.thunk.exec, .to = s_.old_target}};
                 const std::size_t count = s_.thunk.exec != 0 ? 2 : 1;
-                if (auto r = write_frozen(std::span {maps}.first(count), s_.old_disp); !r) {
-                    return r;
+                const auto        wrote =
+                    write_frozen(std::span {maps}.first(count), s_.new_disp, s_.old_disp);
+                if (!wrote) {
+                    return std::unexpected {wrote.error()};
                 }
                 s_.enabled = false;
-                P::observer::on_unpatch(s_.disp_address, bytes(s_.old_disp), patch_kind::call_site);
+                if (*wrote) {
+                    P::observer::on_unpatch(s_.disp_address,
+                                            bytes(s_.old_disp),
+                                            patch_kind::call_site);
+                }
                 return {};
             }
 
@@ -189,8 +201,12 @@ namespace shng {
                 if (s_.site == 0) {
                     return;
                 }
-                // A displacement that cannot be put back still targets the thunk, so it leaks.
-                if ((!s_.enabled || disable()) && s_.thunk.exec != 0) {
+                if (s_.enabled) {
+                    std::ignore = disable();
+                }
+                // Once the site has branched to the thunk, a later hook may have recorded it as
+                // its original, so only a thunk that was never published is freed.
+                if (s_.thunk.exec != 0 && !s_.published) {
                     P::alloc::free(s_.thunk);
                 }
                 s_ = {};
@@ -206,7 +222,9 @@ namespace shng {
                 std::uintptr_t    destination {};
                 alloc::allocation thunk {};
                 bool              enabled {};
-                options           opts {};
+                /// The site has branched to the thunk at least once.
+                bool    published {};
+                options opts {};
             };
 
             static auto bytes(const std::uint32_t &disp) -> std::span<const std::uint8_t> {
@@ -224,15 +242,31 @@ namespace shng {
 #    endif
             }
 
-            auto write_frozen(std::span<const threads::ip_map> maps, const std::uint32_t &disp)
-                -> std::expected<void, error> {
+            /// Writes `to` over the displacement if it still holds `from`, with threads frozen.
+            /// True if it was written, false if the site held something else and was left alone.
+            auto write_frozen(std::span<const threads::ip_map> maps,
+                              const std::uint32_t             &from,
+                              const std::uint32_t             &to) -> std::expected<bool, error> {
                 if constexpr (requires { P::memory::prepare(); }) {
                     P::memory::prepare();
                 }
+                bool wrote = false;
                 auto write = [&]() -> std::expected<void, error> {
-                    return P::memory::write(s_.disp_address, bytes(disp));
+                    std::uint32_t now {};
+                    std::memcpy(&now, reinterpret_cast<const void *>(s_.disp_address), sizeof(now));
+                    if (now != from) {
+                        return {};
+                    }
+                    auto r = P::memory::write(s_.disp_address, bytes(to));
+                    wrote  = r.has_value();
+                    return r;
                 };
-                return P::threads::template run_frozen<typename P::memory>(maps, write, s_.opts);
+                if (auto r =
+                        P::threads::template run_frozen<typename P::memory>(maps, write, s_.opts);
+                    !r) {
+                    return std::unexpected {r.error()};
+                }
+                return wrote;
             }
 
             state s_ {};
@@ -279,14 +313,18 @@ namespace shng {
             [[nodiscard]] auto destination() const -> fn_type {
                 return reinterpret_cast<fn_type>(hook_.destination());
             }
-            /// Writes the new displacement. errc::already_enabled if it is in place.
+            /// Writes the new displacement. errc::already_enabled if the hook is enabled,
+            /// errc::invalid_argument if the site no longer holds the displacement found at
+            /// create.
             [[nodiscard]] auto enable() -> std::expected<void, error> { return hook_.enable(); }
-            /// Writes the old displacement back; the thunk, if any, is kept for a later enable.
-            /// errc::not_enabled if the hook is not enabled.
+            /// Writes the old displacement back if the site still holds this hook's; if
+            /// something else replaced it since, leaves it alone and still succeeds. The thunk,
+            /// if any, is kept and still jumps to the destination. errc::not_enabled if the hook
+            /// is not enabled.
             [[nodiscard]] auto disable() -> std::expected<void, error> { return hook_.disable(); }
             [[nodiscard]] auto enabled() const -> bool { return hook_.enabled(); }
-            /// Disables, then frees the thunk once threads are thawed, leaving an empty hook. If
-            /// disabling fails the thunk is leaked, since the site still branches into it.
+            /// Disables, leaving an empty hook. A thunk the site has ever branched to stays
+            /// allocated; one that never was (start_disabled without an enable) is freed.
             void reset() { hook_.reset(); }
             /// True unless the hook is empty (default-constructed, moved from or reset).
             explicit operator bool() const { return static_cast<bool>(hook_); }
@@ -305,24 +343,30 @@ namespace shng {
     /// inline_hook. original() is the old branch target, so the destination can call it.
     /// x86 and x64 only.
     ///
-    /// Lifetime: move-only; destroying or resetting the hook disables it, then frees the thunk
-    /// if one was allocated. The code at the site must stay mapped while the hook is enabled.
-    /// A thread already running the destination when the hook is disabled keeps running it, so
-    /// keep the destination callable until such calls are done.
+    /// Lifetime: move-only; destroying or resetting the hook disables it. The code at the site
+    /// must stay mapped while the hook is enabled. A thread already running the destination
+    /// when the hook is disabled keeps running it, so keep the destination callable until such
+    /// calls are done. A thunk (x64, far destination) is 16 bytes; once the site has branched
+    /// to it, a later hook may have recorded it as its original, so it is never freed and keeps
+    /// jumping to the destination. A thunk that was never published (a failed create, or
+    /// start_disabled without an enable) is freed on reset.
     ///
     /// Stacking: a later hook on the same site records the earlier hook's destination (or
     /// thunk) as its original. Hooks on one site must be reset or destroyed in reverse order of
-    /// creation, since disabling writes the displacement this hook found at create back
-    /// regardless of what the site holds now.
+    /// creation. Disabling writes the old displacement back only if the site still holds this
+    /// hook's, so resetting an earlier hook first leaves the later one in place, but the later
+    /// hook's reset then writes back the earlier hook's destination (or thunk). An enable fails
+    /// once the site no longer holds the displacement found at create.
     ///
     /// Threading: the displacement is written inside P::threads::run_frozen, since it sits
     /// inside an instruction another thread may be about to execute, and it is neither aligned
     /// nor guaranteed to stay within one cache line. No instruction is moved, so both enable
     /// and disable pass the site mapped to itself: a no-op for policies that suspend every
     /// thread, and the page a trap policy (threads::win_trap) must trap, or fall back to
-    /// suspending everything if it cannot. Disabling also remaps a thread stopped on the thunk
-    /// to the old target, and the thunk is freed only after threads are thawed. A hook object
-    /// itself is not thread-safe.
+    /// suspending everything if it cannot. The displacement is compared with the expected one
+    /// inside run_frozen, right before the write. Disabling also remaps a thread stopped on the
+    /// thunk to the old target. The observer sees on_unpatch only when disable actually writes the
+    /// old displacement back. A hook object itself is not thread-safe.
     template<class Sig, policy_pack Policies = default_policies>
     class call_site_hook;
 
