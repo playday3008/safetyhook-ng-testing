@@ -28,6 +28,7 @@ export namespace shng {
     using shng::mid_user_fn;
     using shng::options;
     using shng::patch_kind;
+    using shng::pointer_hook;
     using shng::policy_pack;
     using shng::set_heap;
     using shng::to_string;

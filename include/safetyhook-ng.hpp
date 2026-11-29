@@ -10,6 +10,7 @@
 #include <safetyhook-ng/mid_hook.hpp>
 #include <safetyhook-ng/options.hpp>
 #include <safetyhook-ng/os.hpp>
+#include <safetyhook-ng/pointer_hook.hpp>
 #include <safetyhook-ng/policy/alloc.hpp>
 #include <safetyhook-ng/policy/default_policies.hpp>
 #include <safetyhook-ng/policy/memory.hpp>

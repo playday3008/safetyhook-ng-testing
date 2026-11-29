@@ -10,6 +10,10 @@ namespace shng {
         inline_hook,
         mid_hook,
         vmt_slot,
+        pointer_slot,
+        import_slot,
+        export_slot,
+        call_site,
     };
 
     namespace observer {

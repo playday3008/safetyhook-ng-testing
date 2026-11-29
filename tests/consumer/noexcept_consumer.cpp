@@ -45,8 +45,10 @@ namespace {
 
     auto mid_noop(shng::context & /*ctx*/) -> void {}
 
-    // Never called: forces the typed vm_hook members and the callable overloads to compile.
-    [[maybe_unused]] auto instantiate_only(void *target, widget *object) -> bool {
+    // Never called: forces the typed vm_hook and pointer_hook members and the callable overloads to
+    // compile.
+    [[maybe_unused]] auto instantiate_only(void *target, widget *object, int (**slot)(int, int))
+        -> bool {
         auto vmt = shng::vmt_hook<custom_policies>::create(object);
         if (!vmt) {
             return false;
@@ -55,7 +57,11 @@ namespace {
         auto mh = shng::mid_hook<custom_policies>::create(target, &mid_noop);
         auto mc =
             shng::mid_hook<>::create(target, [object](shng::context &) -> void { (void)object; });
-        return vm.has_value() && mh.has_value() && mc.has_value();
+        auto ph = shng::pointer_hook<int(int, int), custom_policies>::create(slot, &add_hooked);
+        if (ph && (ph->original() == nullptr || !ph->disable() || !ph->enable())) {
+            return false;
+        }
+        return vm.has_value() && mh.has_value() && mc.has_value() && ph.has_value();
     }
 } // namespace
 
@@ -67,6 +73,8 @@ template class shng::vmt_hook<>;
 template class shng::vmt_hook<custom_policies>;
 template class shng::batch<>;
 template class shng::batch<custom_policies>;
+template class shng::pointer_hook<int(int, int)>;
+template class shng::pointer_hook<int(int, int), custom_policies>;
 
 auto main() -> int {
     auto hook = shng::inline_hook<int(int, int), custom_policies>::create(&add, &add_hooked);

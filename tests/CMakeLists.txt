@@ -12,6 +12,7 @@ add_executable(safetyhook-ng.tests
     test_decode.cpp
     test_error.cpp
     test_heap.cpp
+    test_pointer_hook.cpp
     test_policy_concepts.cpp
     test_umbrella.cpp
     test_vmt_hook.cpp
