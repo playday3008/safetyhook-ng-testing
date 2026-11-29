@@ -218,7 +218,9 @@ namespace shng {
             /// every form fails, the error of the last one is returned with every attempt
             /// recorded. Unless `o.start_disabled`, the hook of the first form that succeeds is
             /// then enabled once; if that fails, its error is returned as is, with no attempts
-            /// recorded, and no other form is tried.
+            /// recorded, and no other form is tried. On ARM64 every form fails with
+            /// errc::unsupported_instruction, leaving the target untouched, until the AArch64
+            /// engine is added later in step 3.
             [[nodiscard]] static auto
                 create(fn_type target, fn_type destination, const options &o = {})
                     -> std::expected<Derived, error> {

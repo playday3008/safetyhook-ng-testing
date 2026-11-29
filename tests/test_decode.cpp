@@ -252,13 +252,15 @@ TEST_CASE("decode marks where execution stops falling through", "[decode]") {
     }
 }
 
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
 TEST_CASE("native_isa matches the build", "[decode]") {
-#if defined(SHNG_ARCH_X64)
+#    if defined(SHNG_ARCH_X64)
     CHECK(native_isa() == isa::x86_64);
-#else
+#    else
     CHECK(native_isa() == isa::x86_32);
-#endif
+#    endif
 }
+#endif
 
 TEST_CASE("decoder allocates through the installed heap", "[.isolated_decode]") {
     using shng::test::counting_heap;

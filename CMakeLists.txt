@@ -50,6 +50,7 @@ set(SHNG_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/error.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/freeze_lock.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/heap.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/inline_engine.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/slot_engine.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/vmt_engine.cpp"
 )
@@ -58,7 +59,6 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)
         "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/x86/jumps.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/x86/relocate.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/call_site_engine.cpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/inline_engine.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/mid_engine.cpp"
     )
 endif()

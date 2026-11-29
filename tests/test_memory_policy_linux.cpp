@@ -28,8 +28,29 @@
 
 #if defined(SHNG_OS_LINUX)
 
+// linux_raw_syscall has no AArch64 system call yet; its ARM64 behaviour has its own test below.
+// The list is a macro because TEMPLATE_TEST_CASE takes the types as macro arguments.
+#    ifdef SHNG_ARCH_ARM64
+#        define SHNG_TEST_MEMORY_POLICIES \
+            shng::memory::posix_mprotect, shng::memory::linux_proc_self_mem
+#    else
+#        define SHNG_TEST_MEMORY_POLICIES                                  \
+            shng::memory::posix_mprotect, shng::memory::linux_raw_syscall, \
+                shng::memory::linux_proc_self_mem
+#    endif
+
 namespace {
     using shng::os::access;
+
+    // `ret`, and a no-op followed by `ret`, as executable bytes.
+#    if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+    constexpr std::array<std::uint8_t, 1> k_ret {0xC3};
+    constexpr std::array<std::uint8_t, 2> k_nop_ret {0x90, 0xC3};
+#    elifdef SHNG_ARCH_ARM64
+    constexpr std::array<std::uint8_t, 4> k_ret {0xC0, 0x03, 0x5F, 0xD6};
+    constexpr std::array<std::uint8_t, 8> k_nop_ret {
+        0x1F, 0x20, 0x03, 0xD5, 0xC0, 0x03, 0x5F, 0xD6};
+#    endif
 
     constexpr auto rx  = access::read | access::execute;
     constexpr auto rw  = access::read | access::write;
@@ -106,28 +127,24 @@ namespace {
 
 TEMPLATE_TEST_CASE("memory policy writes RX code and restores protection",
                    "[memory]",
-                   shng::memory::posix_mprotect,
-                   shng::memory::linux_raw_syscall,
-                   shng::memory::linux_proc_self_mem) {
-    constexpr std::array<std::uint8_t, 1> ret {0xC3};
-    auto                                  code = shng::test::make_code(ret);
+                   SHNG_TEST_MEMORY_POLICIES) {
+    auto code = shng::test::make_code(k_ret);
     REQUIRE(code.address() != 0);
     REQUIRE(TestType::protect(code.address(), page(), rx).has_value());
     REQUIRE(prot_at(code.address()) == rx);
 
-    constexpr std::array<std::uint8_t, 2> nop_ret {0x90, 0xC3};
-    REQUIRE(TestType::write(code.address(), nop_ret).has_value());
+    REQUIRE(TestType::write(code.address(), k_nop_ret).has_value());
 
-    REQUIRE(std::memcmp(reinterpret_cast<const void *>(code.address()), nop_ret.data(), 2) == 0);
+    REQUIRE(std::memcmp(reinterpret_cast<const void *>(code.address()),
+                        k_nop_ret.data(),
+                        k_nop_ret.size()) == 0);
     REQUIRE(prot_at(code.address()) == rx);
     code.as<void()>()();
 }
 
 TEMPLATE_TEST_CASE("protect spanning two regions restores both",
                    "[memory]",
-                   shng::memory::posix_mprotect,
-                   shng::memory::linux_raw_syscall,
-                   shng::memory::linux_proc_self_mem) {
+                   SHNG_TEST_MEMORY_POLICIES) {
     const auto p   = page();
     auto       mem = shng::os::allocate(2 * p, rw);
     REQUIRE(mem.has_value());
@@ -147,11 +164,7 @@ TEMPLATE_TEST_CASE("protect spanning two regions restores both",
     shng::os::free(*mem, 2 * p);
 }
 
-TEMPLATE_TEST_CASE("restore keeps PROT_NONE",
-                   "[memory]",
-                   shng::memory::posix_mprotect,
-                   shng::memory::linux_raw_syscall,
-                   shng::memory::linux_proc_self_mem) {
+TEMPLATE_TEST_CASE("restore keeps PROT_NONE", "[memory]", SHNG_TEST_MEMORY_POLICIES) {
     auto mem = shng::os::allocate(page(), access::none);
     REQUIRE(mem.has_value());
     REQUIRE(prot_at(*mem) == access::none);
@@ -165,11 +178,7 @@ TEMPLATE_TEST_CASE("restore keeps PROT_NONE",
     shng::os::free(*mem, page());
 }
 
-TEMPLATE_TEST_CASE("protect on unmapped memory fails",
-                   "[memory]",
-                   shng::memory::posix_mprotect,
-                   shng::memory::linux_raw_syscall,
-                   shng::memory::linux_proc_self_mem) {
+TEMPLATE_TEST_CASE("protect on unmapped memory fails", "[memory]", SHNG_TEST_MEMORY_POLICIES) {
     auto mem = shng::os::allocate(page(), rw);
     REQUIRE(mem.has_value());
     shng::os::free(*mem, page());
@@ -179,11 +188,7 @@ TEMPLATE_TEST_CASE("protect on unmapped memory fails",
     REQUIRE(token.error().code == shng::errc::failed_to_protect);
 }
 
-TEMPLATE_TEST_CASE("protect reports the kernel errno",
-                   "[memory]",
-                   shng::memory::posix_mprotect,
-                   shng::memory::linux_raw_syscall,
-                   shng::memory::linux_proc_self_mem) {
+TEMPLATE_TEST_CASE("protect reports the kernel errno", "[memory]", SHNG_TEST_MEMORY_POLICIES) {
     // A shared mapping of a read-only descriptor can never become writable: EACCES.
     const int fd = ::open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
     REQUIRE(fd >= 0);
@@ -200,9 +205,29 @@ TEMPLATE_TEST_CASE("protect reports the kernel errno",
     ::munmap(m, page());
 }
 
+#    ifdef SHNG_ARCH_ARM64
+TEST_CASE("raw_syscall fails with unsupported_instruction on ARM64 and changes nothing",
+          "[memory]") {
+    auto code = shng::test::make_code(k_ret);
+    REQUIRE(code.address() != 0);
+    REQUIRE(shng::memory::posix_mprotect::protect(code.address(), page(), rx).has_value());
+
+    const auto token = shng::memory::linux_raw_syscall::protect(code.address(), page(), rwx);
+    REQUIRE_FALSE(token.has_value());
+    CHECK(token.error().code == shng::errc::unsupported_instruction);
+    CHECK(prot_at(code.address()) == rx);
+
+    const auto written = shng::memory::linux_raw_syscall::write(code.address(), k_nop_ret);
+    REQUIRE_FALSE(written.has_value());
+    CHECK(written.error().code == shng::errc::unsupported_instruction);
+    CHECK(std::memcmp(reinterpret_cast<const void *>(code.address()), k_ret.data(), k_ret.size()) ==
+          0);
+    CHECK(prot_at(code.address()) == rx);
+}
+#    endif
+
 TEST_CASE("proc_self_mem writes without changing protection", "[memory]") {
-    constexpr std::array<std::uint8_t, 1> ret {0xC3};
-    auto                                  code = shng::test::make_code(ret);
+    auto code = shng::test::make_code(k_ret);
     REQUIRE(code.address() != 0);
     REQUIRE(shng::memory::posix_mprotect::protect(code.address(), page(), rx).has_value());
 
@@ -210,15 +235,16 @@ TEST_CASE("proc_self_mem writes without changing protection", "[memory]") {
     REQUIRE(before.has_value());
     REQUIRE(before->prot == rx);
 
-    constexpr std::array<std::uint8_t, 2> nop_ret {0x90, 0xC3};
-    REQUIRE(shng::memory::linux_proc_self_mem::write(code.address(), nop_ret).has_value());
+    REQUIRE(shng::memory::linux_proc_self_mem::write(code.address(), k_nop_ret).has_value());
 
     auto after = shng::detail::maps::find(code.address());
     REQUIRE(after.has_value());
     REQUIRE(after->prot == rx);
     REQUIRE(after->base == before->base);
     REQUIRE(after->size == before->size);
-    REQUIRE(std::memcmp(reinterpret_cast<const void *>(code.address()), nop_ret.data(), 2) == 0);
+    REQUIRE(std::memcmp(reinterpret_cast<const void *>(code.address()),
+                        k_nop_ret.data(),
+                        k_nop_ret.size()) == 0);
     code.as<void()>()();
 }
 
@@ -290,20 +316,18 @@ TEST_CASE("maps parser reports the gap between two mappings as free", "[memory][
 
 TEMPLATE_TEST_CASE("prepare then protect and write succeed",
                    "[memory]",
-                   shng::memory::posix_mprotect,
-                   shng::memory::linux_raw_syscall,
-                   shng::memory::linux_proc_self_mem) {
+                   SHNG_TEST_MEMORY_POLICIES) {
     TestType::prepare();
 
-    constexpr std::array<std::uint8_t, 1> ret {0xC3};
-    auto                                  code = shng::test::make_code(ret);
+    auto code = shng::test::make_code(k_ret);
     REQUIRE(code.address() != 0);
     auto token = TestType::protect(code.address(), page(), rx);
     REQUIRE(token.has_value());
 
-    constexpr std::array<std::uint8_t, 2> nop_ret {0x90, 0xC3};
-    REQUIRE(TestType::write(code.address(), nop_ret).has_value());
-    REQUIRE(std::memcmp(reinterpret_cast<const void *>(code.address()), nop_ret.data(), 2) == 0);
+    REQUIRE(TestType::write(code.address(), k_nop_ret).has_value());
+    REQUIRE(std::memcmp(reinterpret_cast<const void *>(code.address()),
+                        k_nop_ret.data(),
+                        k_nop_ret.size()) == 0);
     REQUIRE(prot_at(code.address()) == rx);
     code.as<void()>()();
 }

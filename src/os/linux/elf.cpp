@@ -143,7 +143,7 @@ namespace shng::elf {
         constexpr auto reloc_sym(ElfW(Xword) info) -> std::size_t {
             return static_cast<std::size_t>(ELF64_R_SYM(info));
         }
-#else
+#elifdef SHNG_ARCH_X86
         using reloc_t                     = ElfW(Rel);
         constexpr ElfW(Sword) reloc_table = DT_REL;
         constexpr ElfW(Sword) reloc_size  = DT_RELSZ;
@@ -157,7 +157,11 @@ namespace shng::elf {
         constexpr auto reloc_sym(ElfW(Word) info) -> std::size_t {
             return static_cast<std::size_t>(ELF32_R_SYM(info));
         }
+#elifndef SHNG_ARCH_ARM64
+#    error "safetyhook-ng: no ELF relocation types for this architecture"
 #endif
+
+#ifndef SHNG_ARCH_ARM64
 
         /// The d_val and d_ptr entries find_got needs, as read from PT_DYNAMIC.
         struct dynamic_info {
@@ -331,6 +335,7 @@ namespace shng::elf {
             }
             return {};
         }
+#endif
 
         struct base_request {
             const char    *suffix;
@@ -383,6 +388,9 @@ namespace shng::elf {
         if (module == 0 || symbol.empty()) {
             return make_error(errc::invalid_argument, module);
         }
+#ifdef SHNG_ARCH_ARM64
+        return make_error(errc::unsupported_instruction, module);
+#else
         const auto m = de::find_module(module);
         if (!m) {
             return std::unexpected {m.error()};
@@ -402,6 +410,7 @@ namespace shng::elf {
             return make_error(errc::invalid_argument, module);
         }
         return out;
+#endif
     }
 } // namespace shng::elf
 

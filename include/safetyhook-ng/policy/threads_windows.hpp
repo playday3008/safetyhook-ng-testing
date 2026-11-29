@@ -87,6 +87,9 @@ namespace shng::threads {
     /// as win_suspend_all, so a static hook destroyed later still freezes threads without
     /// registering a handler again. A 32-bit process running without DEP, where a
     /// non-executable page still executes, also gets win_suspend_all.
+    ///
+    /// On ARM64 every call fails with errc::unsupported_instruction, with `fn` not run, until
+    /// ARM64 support for this policy is added later in step 3.
     struct win_trap {
         template<memory::memory_policy M>
         static auto run_frozen(std::span<const ip_map>                            maps,

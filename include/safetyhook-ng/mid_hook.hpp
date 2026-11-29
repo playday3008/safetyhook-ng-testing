@@ -1,24 +1,28 @@
 #pragma once
 
-#include <cstddef>
-#include <cstdint>
-
-#include <concepts>
-#include <expected>
-#include <memory>
-#include <new>
-#include <span>
-#include <type_traits>
-#include <utility>
-
 #include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/context.hpp>
-#include <safetyhook-ng/detail/engine.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/heap.hpp>
-#include <safetyhook-ng/inline_hook.hpp>
-#include <safetyhook-ng/options.hpp>
-#include <safetyhook-ng/policy/default_policies.hpp>
+
+// Needs a register context and a stub per architecture; ARM64 gets both later in step 3.
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+
+#    include <cstddef>
+#    include <cstdint>
+
+#    include <concepts>
+#    include <expected>
+#    include <memory>
+#    include <new>
+#    include <span>
+#    include <type_traits>
+#    include <utility>
+
+#    include <safetyhook-ng/context.hpp>
+#    include <safetyhook-ng/detail/engine.hpp>
+#    include <safetyhook-ng/error.hpp>
+#    include <safetyhook-ng/heap.hpp>
+#    include <safetyhook-ng/inline_hook.hpp>
+#    include <safetyhook-ng/options.hpp>
+#    include <safetyhook-ng/policy/default_policies.hpp>
 
 namespace shng {
     /// Mid-hook callback.
@@ -258,3 +262,5 @@ namespace shng {
         box               box_ {};
     };
 } // namespace shng
+
+#endif

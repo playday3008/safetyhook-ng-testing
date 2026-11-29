@@ -41,16 +41,17 @@ namespace shng::memory {
             return errno;
         }
 
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_X86)
         auto raw_mprotect(std::uintptr_t address, std::size_t size, int prot) -> int {
             // The asm statements below modify `ret`, which the check does not see.
             // NOLINTNEXTLINE(misc-const-correctness)
             std::intptr_t ret = SYS_mprotect;
-#ifdef SHNG_ARCH_X64
+#    ifdef SHNG_ARCH_X64
             __asm__ __volatile__("syscall"
                                  : "+a"(ret)
                                  : "D"(address), "S"(size), "d"(static_cast<std::intptr_t>(prot))
                                  : "rcx", "r11", "memory");
-#elifdef SHNG_ARCH_X86
+#    else
             // ebx may hold the PIC base, so the first argument travels in edi and is swapped
             // into ebx only around the trap.
             __asm__ __volatile__("xchgl %%ebx, %%edi\n\t"
@@ -59,13 +60,16 @@ namespace shng::memory {
                                  : "+a"(ret)
                                  : "D"(address), "c"(size), "d"(prot)
                                  : "memory");
-#endif
+#    endif
             // The kernel returns -errno in [-4095, -1].
             if (ret < 0 && ret >= -4095) {
                 return static_cast<int>(-ret);
             }
             return 0;
         }
+#elifndef SHNG_ARCH_ARM64
+#    error "safetyhook-ng: no raw mprotect system call for this architecture"
+#endif
 
         template<mprotect_fn Mprotect>
         void restore_with(const restore_token &token) {
@@ -213,6 +217,21 @@ namespace shng::memory {
         return write_with<&libc_mprotect>(address, bytes);
     }
 
+#ifdef SHNG_ARCH_ARM64
+    auto linux_raw_syscall::protect(std::uintptr_t address,
+                                    std::size_t /*size*/,
+                                    os::access /*prot*/) -> std::expected<restore_token, error> {
+        return make_error(errc::unsupported_instruction, address);
+    }
+
+    // protect never hands out a token on ARM64, so there is nothing to restore.
+    void linux_raw_syscall::restore(const restore_token & /*token*/) {}
+
+    auto linux_raw_syscall::write(std::uintptr_t address, std::span<const std::uint8_t> /*bytes*/)
+        -> std::expected<void, error> {
+        return make_error(errc::unsupported_instruction, address);
+    }
+#else
     auto linux_raw_syscall::protect(std::uintptr_t address, std::size_t size, os::access prot)
         -> std::expected<restore_token, error> {
         return protect_with<&raw_mprotect>(address, size, prot);
@@ -226,6 +245,7 @@ namespace shng::memory {
         -> std::expected<void, error> {
         return write_with<&raw_mprotect>(address, bytes);
     }
+#endif
 
     auto linux_proc_self_mem::protect(std::uintptr_t address, std::size_t size, os::access prot)
         -> std::expected<restore_token, error> {

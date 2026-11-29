@@ -13,19 +13,14 @@ export namespace shng {
     using shng::arena;
     using shng::attempt;
     using shng::batch;
-    using shng::context;
     using shng::current_heap;
     using shng::default_policies;
     using shng::errc;
     using shng::error;
     using shng::heap;
     using shng::hook;
-    using shng::hook_mid;
     using shng::inline_hook;
     using shng::jump_form;
-    using shng::mid_fn;
-    using shng::mid_hook;
-    using shng::mid_user_fn;
     using shng::options;
     using shng::patch_kind;
     using shng::pointer_hook;
@@ -44,7 +39,21 @@ export namespace shng {
 #if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
 export namespace shng {
     using shng::call_site_hook;
+    using shng::context;
+    using shng::hook_mid;
+    using shng::mid_fn;
+    using shng::mid_hook;
+    using shng::mid_user_fn;
 } // namespace shng
+
+export namespace shng::x86 {
+    using shng::x86::xmm;
+#    ifdef SHNG_ARCH_X64
+    using shng::x86::context64;
+#    else
+    using shng::x86::context32;
+#    endif
+} // namespace shng::x86
 #endif
 
 #ifdef SHNG_OS_LINUX
@@ -72,15 +81,6 @@ export namespace shng::pe {
     using shng::pe::module_base;
 } // namespace shng::pe
 #endif
-
-export namespace shng::x86 {
-    using shng::x86::xmm;
-#ifdef SHNG_ARCH_X64
-    using shng::x86::context64;
-#else
-    using shng::x86::context32;
-#endif
-} // namespace shng::x86
 
 export namespace shng::os {
     using shng::os::access;

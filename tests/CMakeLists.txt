@@ -35,6 +35,9 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)
         test_x86_relocate.cpp
         test_x86_stubs.cpp
     )
+else()
+    # Skipped placeholders for the files above that test features this architecture lacks.
+    target_sources(safetyhook-ng.tests PRIVATE test_arm64_pending.cpp)
 endif()
 
 if(WIN32)
@@ -80,33 +83,31 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)
 endif()
 
 # Header-only consumers must build without exceptions and RTTI, the way the library does.
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")
-    add_executable(safetyhook-ng.noexcept-consumer consumer/noexcept_consumer.cpp)
-    target_link_libraries(safetyhook-ng.noexcept-consumer PRIVATE safetyhook-ng)
-    target_compile_options(safetyhook-ng.noexcept-consumer PRIVATE
-        ${SHNG_WARNING_OPTIONS}
-        $<$<COMPILE_LANGUAGE:CXX>:
-            $<${SHNG_MSVC_FRONTEND}:/EHs-c- /GR->
-            $<$<NOT:${SHNG_MSVC_FRONTEND}>:-fno-exceptions -fno-rtti>
-        >
-    )
-    target_compile_definitions(safetyhook-ng.noexcept-consumer PRIVATE
-        $<$<BOOL:${WIN32}>:_HAS_EXCEPTIONS=0 WIN32_LEAN_AND_MEAN NOMINMAX>
-    )
-    set_target_properties(safetyhook-ng.noexcept-consumer PROPERTIES
-        CXX_STANDARD 23
-        CXX_STANDARD_REQUIRED ON
-        CXX_EXTENSIONS OFF
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
-    )
-    add_test(NAME noexcept_consumer COMMAND safetyhook-ng.noexcept-consumer)
-endif()
+add_executable(safetyhook-ng.noexcept-consumer consumer/noexcept_consumer.cpp)
+target_link_libraries(safetyhook-ng.noexcept-consumer PRIVATE safetyhook-ng)
+target_compile_options(safetyhook-ng.noexcept-consumer PRIVATE
+    ${SHNG_WARNING_OPTIONS}
+    $<$<COMPILE_LANGUAGE:CXX>:
+        $<${SHNG_MSVC_FRONTEND}:/EHs-c- /GR->
+        $<$<NOT:${SHNG_MSVC_FRONTEND}>:-fno-exceptions -fno-rtti>
+    >
+)
+target_compile_definitions(safetyhook-ng.noexcept-consumer PRIVATE
+    $<$<BOOL:${WIN32}>:_HAS_EXCEPTIONS=0 WIN32_LEAN_AND_MEAN NOMINMAX>
+)
+set_target_properties(safetyhook-ng.noexcept-consumer PROPERTIES
+    CXX_STANDARD 23
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
+)
+add_test(NAME noexcept_consumer COMMAND safetyhook-ng.noexcept-consumer)
 
 if(SHNG_SHARED)
     include("${CMAKE_CURRENT_LIST_DIR}/shared.cmake")
 endif()
 
-if(SHNG_BUILD_MODULE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")
+if(SHNG_BUILD_MODULE)
     add_executable(safetyhook-ng.module-consumer consumer/module_consumer.cpp)
     target_link_libraries(safetyhook-ng.module-consumer PRIVATE safetyhook-ng::module)
     target_compile_options(safetyhook-ng.module-consumer PRIVATE ${SHNG_WARNING_OPTIONS})

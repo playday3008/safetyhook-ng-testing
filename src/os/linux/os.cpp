@@ -33,8 +33,13 @@ namespace shng::os {
             // Without an address hint above it, the kernel never maps past 47 bits, and the
             // library never passes one.
             const std::uintptr_t top = (std::uintptr_t {1} << 47) - page;
-#else
+#elifdef SHNG_ARCH_ARM64
+            // Likewise 48 bits on AArch64, also on kernels configured for 52-bit addresses.
+            const std::uintptr_t top = (std::uintptr_t {1} << 48) - page;
+#elifdef SHNG_ARCH_X86
             const std::uintptr_t top = 0xFFFFF000;
+#else
+#    error "safetyhook-ng: no address space limit for this architecture"
 #endif
             return system_info {
                 .page_size              = page,

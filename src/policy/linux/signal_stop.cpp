@@ -17,6 +17,7 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/ucontext.h>
+#include <type_traits>
 #include <unistd.h>
 #include <utility>
 
@@ -73,13 +74,17 @@ namespace shng::detail {
             auto *uc = static_cast<ucontext_t *>(context);
 #ifdef SHNG_ARCH_X64
             greg_t &ip = uc->uc_mcontext.gregs[REG_RIP];
-#else
+#elifdef SHNG_ARCH_X86
             greg_t &ip = uc->uc_mcontext.gregs[REG_EIP];
+#elifdef SHNG_ARCH_ARM64
+            auto &ip = uc->uc_mcontext.pc;
+#else
+#    error "safetyhook-ng: no instruction pointer in ucontext_t for this architecture"
 #endif
             const auto at = static_cast<std::uintptr_t>(ip);
             for (const threads::ip_map &m : std::span {g_maps, g_map_count}) {
                 if (m.from == at) {
-                    ip = static_cast<greg_t>(m.to);
+                    ip = static_cast<std::remove_reference_t<decltype(ip)>>(m.to);
                     return;
                 }
             }

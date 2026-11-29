@@ -10,10 +10,27 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <safetyhook-ng/config.hpp>
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/got_hook.hpp>
 #include <safetyhook-ng/os.hpp>
 
+#ifdef SHNG_ARCH_ARM64
+TEST_CASE("find_got and got_hook fail with unsupported_instruction on ARM64", "[got]") {
+    using namespace shng;
+    const auto exe = elf::module_base(nullptr);
+    REQUIRE(exe);
+    const auto found = elf::find_got(*exe, "getpid");
+    REQUIRE_FALSE(found);
+    CHECK(found.error().code == errc::unsupported_instruction);
+
+    const pid_t pid  = ::getpid();
+    const auto  hook = got_hook<pid_t()>::create(*exe, "getpid", +[]() -> pid_t { return 4242; });
+    REQUIRE_FALSE(hook);
+    CHECK(hook.error().code == errc::unsupported_instruction);
+    CHECK(::getpid() == pid);
+}
+#else
 namespace {
     using namespace shng;
 
@@ -60,10 +77,10 @@ TEST_CASE("got hook redirects the test exe's getpid", "[got]") {
     std::array<os::access, elf::max_got_slots> before {};
     for (std::size_t i = 0; i < found->count; ++i) {
         before.at(i) = prot_of(found->slots.at(i));
-#ifdef SHNG_TEST_FULL_RELRO
+#    ifdef SHNG_TEST_FULL_RELRO
         // Full RELRO makes the GOT read-only once relocation is done.
         CHECK_FALSE(os::has(before.at(i), os::access::write));
-#endif
+#    endif
     }
 
     const pid_t pid = real_pid();
@@ -236,3 +253,4 @@ TEST_CASE("destination equal to the original is rejected", "[got]") {
     }
     CHECK(::getpid() == real_pid());
 }
+#endif

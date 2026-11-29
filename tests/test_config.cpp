@@ -10,8 +10,11 @@ TEST_CASE("exactly one architecture macro matches the pointer size") {
 #ifdef SHNG_ARCH_X64
                             + 1
 #endif
+#ifdef SHNG_ARCH_ARM64
+                            + 1
+#endif
         ;
-#if defined(SHNG_ARCH_X64)
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
     STATIC_REQUIRE(sizeof(void *) == 8);
 #elif defined(SHNG_ARCH_X86)
     STATIC_REQUIRE(sizeof(void *) == 4);

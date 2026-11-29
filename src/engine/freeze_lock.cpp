@@ -2,7 +2,14 @@
 #include <cstdint>
 
 #include <atomic>
-#include <immintrin.h>
+
+#include <safetyhook-ng/config.hpp>
+
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+#    include <immintrin.h>
+#elif defined(SHNG_ARCH_ARM64) && defined(_MSC_VER)
+#    include <intrin.h>
+#endif
 
 #ifdef _WIN32
 #    include <windows.h>
@@ -28,6 +35,21 @@ namespace shng::detail {
 
         /// Spins between yields while waiting for the owner.
         constexpr unsigned k_spins_per_yield = 64;
+
+        /// Tells the core this thread is spinning.
+        void cpu_relax() {
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+            _mm_pause();
+#elifdef SHNG_ARCH_ARM64
+#    ifdef _MSC_VER
+            __yield();
+#    else
+            __asm__ __volatile__("yield");
+#    endif
+#else
+#    error "safetyhook-ng: no spin-wait hint for this architecture"
+#endif
+        }
 
         auto current_thread() -> std::uint32_t {
 #ifdef _WIN32
@@ -81,7 +103,7 @@ namespace shng::detail {
                     }
                     yield_thread();
                 } else {
-                    _mm_pause();
+                    cpu_relax();
                 }
             }
             g_depth.store(1, std::memory_order_relaxed);

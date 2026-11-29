@@ -20,6 +20,7 @@
 #include <safetyhook-ng/policy/threads.hpp>
 
 namespace shng::detail {
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
     namespace {
         using nt_status   = LONG;
         using nt_yield_fn = nt_status(NTAPI *)();
@@ -86,10 +87,10 @@ namespace shng::detail {
         constinit bool g_teardown_registered {false};
         /// Set by teardown(); every later trap runs as win_suspend_all instead.
         constinit std::atomic<bool> g_torn_down {false};
-#ifdef SHNG_ARCH_X86
+#    ifdef SHNG_ARCH_X86
         /// 1 if DEP is on for this process, 0 if off, -1 until checked.
         constinit std::atomic<int> g_dep {-1};
-#endif
+#    endif
 
         constinit std::atomic<void *> g_nt_yield {nullptr};
         constinit std::atomic<void *> g_rtl_qpc {nullptr};
@@ -163,11 +164,11 @@ namespace shng::detail {
         /// Thread id straight from the TEB, so the handler calls no code outside ntdll and this
         /// module, either of which may sit on a trapped page.
         auto current_thread_id() -> DWORD {
-#ifdef SHNG_ARCH_X64
+#    ifdef SHNG_ARCH_X64
             return static_cast<DWORD>(__readgsqword(0x48));
-#else
+#    else
             return static_cast<DWORD>(__readfsdword(0x24));
-#endif
+#    endif
         }
 
         auto resolve(std::atomic<void *> &slot, const char *name) -> void * {
@@ -223,19 +224,19 @@ namespace shng::detail {
         }
 
         auto ip_of(const CONTEXT &ctx) -> std::uintptr_t {
-#ifdef SHNG_ARCH_X64
+#    ifdef SHNG_ARCH_X64
             return ctx.Rip;
-#else
+#    else
             return ctx.Eip;
-#endif
+#    endif
         }
 
         void set_ip(CONTEXT &ctx, std::uintptr_t ip) {
-#ifdef SHNG_ARCH_X64
+#    ifdef SHNG_ARCH_X64
             ctx.Rip = ip;
-#else
+#    else
             ctx.Eip = static_cast<DWORD>(ip);
-#endif
+#    endif
         }
 
         /// Moves `ctx` through `maps`; true if it moved.
@@ -596,7 +597,7 @@ namespace shng::detail {
         /// 32-bit process may run without DEP, where PAGE_READWRITE still executes and a trap
         /// would catch nothing. Checked once.
         auto dep_enforced() -> bool {
-#ifdef SHNG_ARCH_X86
+#    ifdef SHNG_ARCH_X86
             int v = g_dep.load(std::memory_order_acquire);
             if (v < 0) {
                 using get_dep_fn          = BOOL(WINAPI *)(HANDLE, LPDWORD, PBOOL);
@@ -616,9 +617,9 @@ namespace shng::detail {
                 g_dep.store(v, std::memory_order_release);
             }
             return v == 1;
-#else
+#    else
             return true;
-#endif
+#    endif
         }
     } // namespace
 
@@ -725,4 +726,17 @@ namespace shng::detail {
         }
         return result;
     }
+#elifdef SHNG_ARCH_ARM64
+    auto win_trap_run(std::span<const threads::ip_map> /*maps*/,
+                      function_ref<std::expected<void, error>()> /*fn*/,
+                      const options & /*o*/,
+                      auto (* /*protect*/)(std::uintptr_t, std::size_t, os::access)
+                          ->std::expected<memory::restore_token, error>,
+                      void (* /*restore*/)(const memory::restore_token &))
+        -> std::expected<void, error> {
+        return make_error(errc::unsupported_instruction);
+    }
+#else
+#    error "safetyhook-ng: win_trap has no implementation for this architecture"
+#endif
 } // namespace shng::detail

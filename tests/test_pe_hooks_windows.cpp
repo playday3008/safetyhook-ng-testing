@@ -10,6 +10,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <safetyhook-ng/config.hpp>
 #include <safetyhook-ng/eat_hook.hpp>
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/iat_hook.hpp>
@@ -46,11 +47,13 @@ namespace {
         return {s.begin(), s.end()};
     }
 
+#ifndef SHNG_ARCH_ARM64
     auto word_bytes(std::uint32_t w) -> std::vector<std::uint8_t> {
         std::vector<std::uint8_t> out(sizeof(w));
         std::memcpy(out.data(), &w, sizeof(w));
         return out;
     }
+#endif
 
     struct recording_observer {
         static inline int                       patches {};
@@ -219,6 +222,24 @@ TEST_CASE("iat by ordinal", "[pe][iat]") {
     CHECK(call(21) == 42);
 }
 
+#ifdef SHNG_ARCH_ARM64
+TEST_CASE("eat hook fails with unsupported_instruction on ARM64 and changes nothing", "[pe][eat]") {
+    const std::uintptr_t dll    = load(k_export_dll);
+    const std::uintptr_t before = proc(dll, "shng_test_export");
+    const auto           entry  = pe::find_export_rva(dll, "shng_test_export");
+    REQUIRE(entry.has_value());
+    const std::uint32_t old_rva = read_rva(*entry);
+    counting_alloc::allocs      = 0;
+    counting_alloc::frees       = 0;
+
+    auto h = eat_hook<export_fn, counted>::create(dll, "shng_test_export", &hooked_export);
+    REQUIRE_FALSE(h.has_value());
+    CHECK(h.error().code == errc::unsupported_instruction);
+    CHECK(read_rva(*entry) == old_rva);
+    CHECK(proc(dll, "shng_test_export") == before);
+    CHECK(counting_alloc::allocs == counting_alloc::frees);
+}
+#else
 TEST_CASE("eat hook changes GetProcAddress result", "[pe][eat]") {
     const std::uintptr_t dll    = load(k_export_dll);
     const std::uintptr_t before = proc(dll, "shng_test_export");
@@ -294,6 +315,7 @@ TEST_CASE("eat thunk is freed only if it was never published", "[pe][eat]") {
     CHECK(stale(5) == 6);
     CHECK(proc(dll, "shng_test_export") == before);
 }
+#endif
 
 TEST_CASE("forwarded export rejected", "[pe][eat]") {
     const std::uintptr_t dll    = load(k_export_dll);
@@ -362,10 +384,12 @@ TEST_CASE("malformed images give errc::invalid_argument", "[pe]") {
     dos->e_lfanew = 0x80;
     auto *nt      = reinterpret_cast<IMAGE_NT_HEADERS *>(base + 0x80);
     nt->Signature = IMAGE_NT_SIGNATURE;
-#ifdef _M_X64
+#ifdef SHNG_ARCH_X64
     nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
-#else
+#elifdef SHNG_ARCH_X86
     nt->FileHeader.Machine = IMAGE_FILE_MACHINE_I386;
+#elifdef SHNG_ARCH_ARM64
+    nt->FileHeader.Machine = IMAGE_FILE_MACHINE_ARM64;
 #endif
     auto &opt               = nt->OptionalHeader;
     opt.Magic               = IMAGE_NT_OPTIONAL_HDR_MAGIC;

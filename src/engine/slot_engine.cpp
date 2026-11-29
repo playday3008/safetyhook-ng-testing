@@ -23,8 +23,6 @@ namespace shng::detail {
         constexpr bool k_misaligned_word32 = false;
 #endif
 
-        constexpr std::uintptr_t k_cache_line = 64;
-
         /// Holds the freeze lock if it could be taken within the timeout.
         class lock_guard {
           public:
@@ -85,6 +83,8 @@ namespace shng::detail {
         }
 
 #if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+        constexpr std::uintptr_t k_cache_line = 64;
+
         /// Reads a 4-byte word that is not 4-byte aligned without tearing.
         auto load32_misaligned(std::uintptr_t slot) -> std::uint32_t {
             if (slot / k_cache_line == (slot + 3) / k_cache_line) {

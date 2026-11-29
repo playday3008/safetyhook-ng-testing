@@ -3,9 +3,12 @@ target_sources(safetyhook-ng.tests PRIVATE
     test_os.cpp
     test_pe_hooks_windows.cpp
     test_memory_policy_windows.cpp
-    test_threads_windows.cpp
     support/code_buffer.cpp
 )
+# Hooks x86 code with inline hooks; skipped elsewhere, see test_arm64_pending.cpp.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")
+    target_sources(safetyhook-ng.tests PRIVATE test_threads_windows.cpp)
+endif()
 
 # Loaded and unloaded by test_threads_windows.cpp; next to the test executable so LoadLibrary
 # finds it in the application directory.

@@ -40,11 +40,13 @@ namespace shng::detail::decode {
         isa         mode_ {};
     };
 
-    constexpr auto native_isa() -> isa {
 #ifdef SHNG_ARCH_X64
+    constexpr auto native_isa() -> isa {
         return isa::x86_64;
-#else
-        return isa::x86_32;
-#endif
     }
+#elifdef SHNG_ARCH_X86
+    constexpr auto native_isa() -> isa {
+        return isa::x86_32;
+    }
+#endif
 } // namespace shng::detail::decode

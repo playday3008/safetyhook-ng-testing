@@ -12,12 +12,15 @@
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/os.hpp>
 
-#include "arch/x86/jumps.hpp"
-#include "arch/x86/relocate.hpp"
-#include "decode/decoder.hpp"
-#include "engine/readable.hpp"
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+#    include "arch/x86/jumps.hpp"
+#    include "arch/x86/relocate.hpp"
+#    include "decode/decoder.hpp"
+#    include "engine/readable.hpp"
+#endif
 
 namespace shng::detail {
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
     namespace {
         using decode::kind;
 
@@ -30,22 +33,22 @@ namespace shng::detail {
         constexpr std::size_t k_window = 64;
         /// Widest relocation of one branch (x64 call or jcc through an absolute jump).
         constexpr std::size_t k_max_branch_reloc = 16;
-#ifdef SHNG_ARCH_X64
+#    ifdef SHNG_ARCH_X64
         constexpr std::size_t k_jump_back_max = x86::k_abs_size;
-#else
+#    else
         constexpr std::size_t k_jump_back_max = x86::k_rel32_size;
-#endif
+#    endif
 
         auto patch_size_of(jump_form form) -> std::size_t {
             switch (form) {
                 case jump_form::rel32:
                     return x86::k_rel32_size;
                 case jump_form::abs_indirect:
-#ifdef SHNG_ARCH_X64
+#    ifdef SHNG_ARCH_X64
                     return x86::k_abs_size;
-#else
+#    else
                     return 0;
-#endif
+#    endif
                 case jump_form::hot_patch:
                     return x86::k_hot_patch_size;
             }
@@ -139,16 +142,16 @@ namespace shng::detail {
             // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             size += relocated_bound(out.insns[n]);
         }
-#ifdef SHNG_ARCH_X64
+#    ifdef SHNG_ARCH_X64
         // Absolute thunk to a destination out of rel32 reach of the patch.
         if (form != jump_form::abs_indirect) {
             size += x86::k_abs_size;
         }
-#endif
+#    endif
         out.trampoline_size = size;
 
         out.trampoline_range = alloc::anywhere;
-#ifdef SHNG_ARCH_X64
+#    ifdef SHNG_ARCH_X64
         const std::uintptr_t reach  = (std::uintptr_t {1} << 31) - size;
         const auto           narrow = [&](std::uintptr_t around) -> void {
             const auto r            = alloc::range_around(around, around, reach);
@@ -170,7 +173,7 @@ namespace shng::detail {
         if (out.trampoline_range.lo >= out.trampoline_range.hi) {
             return make_error(errc::ip_relative_out_of_range, target);
         }
-#endif
+#    endif
         return out;
     }
 
@@ -197,22 +200,22 @@ namespace shng::detail {
 
         std::size_t off = 0;
         if (a.form == jump_form::abs_indirect) {
-#ifdef SHNG_ARCH_X64
+#    ifdef SHNG_ARCH_X64
             const auto jmp = x86::encode_jmp_abs(destination);
             std::ranges::copy(jmp, p.patch.begin());
-#else
+#    else
             return make_error(errc::invalid_argument, a.target);
-#endif
+#    endif
         } else {
             std::uintptr_t to = destination;
-#ifdef SHNG_ARCH_X64
+#    ifdef SHNG_ARCH_X64
             if (!x86::fits_rel32(p.patch_address + x86::k_rel32_size, destination)) {
                 const auto thunk = x86::encode_jmp_abs(destination);
                 std::ranges::copy(thunk, p.trampoline.begin());
                 off = thunk.size();
                 to  = trampoline.exec;
             }
-#endif
+#    endif
             const auto jmp = x86::encode_jmp_rel32(p.patch_address, to);
             if (!jmp) {
                 return std::unexpected {jmp.error()};
@@ -238,13 +241,13 @@ namespace shng::detail {
             std::ranges::copy(*back, p.trampoline.begin() + static_cast<std::ptrdiff_t>(off));
             off += back->size();
         } else {
-#ifdef SHNG_ARCH_X64
+#    ifdef SHNG_ARCH_X64
             const auto abs = x86::encode_jmp_abs(resume);
             std::ranges::copy(abs, p.trampoline.begin() + static_cast<std::ptrdiff_t>(off));
             off += abs.size();
-#else
+#    else
             return std::unexpected {back.error()};
-#endif
+#    endif
         }
         if (off > trampoline.size) {
             return make_error(errc::not_enough_space, trampoline.exec);
@@ -269,4 +272,22 @@ namespace shng::detail {
         back(jump_back, resume);
         return p;
     }
+#elifdef SHNG_ARCH_ARM64
+    auto analyze_inline(std::uintptr_t target, jump_form /*form*/)
+        -> std::expected<inline_analysis, error> {
+        if (target == 0) {
+            return make_error(errc::invalid_argument, target);
+        }
+        return make_error(errc::unsupported_instruction, target);
+    }
+
+    auto plan_inline(const inline_analysis &a,
+                     std::uintptr_t /*destination*/,
+                     const alloc::allocation & /*trampoline*/)
+        -> std::expected<inline_plan, error> {
+        return make_error(errc::unsupported_instruction, a.target);
+    }
+#else
+#    error "safetyhook-ng: no inline hook engine for this architecture"
+#endif
 } // namespace shng::detail

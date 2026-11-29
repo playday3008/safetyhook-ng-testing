@@ -56,7 +56,8 @@ namespace shng::detail {
     /// errc::not_enough_space if the function ends (ret, indirect branch or jmp) or needs more
     /// than 8 instructions before enough bytes are covered, or if hot_patch has no CC or 90
     /// padding or a first instruction shorter than 2 bytes; with errc::invalid_argument for a
-    /// null target or a form this architecture lacks.
+    /// null target or a form this architecture lacks. On ARM64 every non-null target fails with
+    /// errc::unsupported_instruction until the AArch64 engine is added later in step 3.
     SHNG_API auto analyze_inline(std::uintptr_t target, jump_form form)
         -> std::expected<inline_analysis, error>;
 

@@ -21,8 +21,12 @@ namespace shng::detail::pe {
     namespace {
 #ifdef SHNG_ARCH_X64
         constexpr WORD k_machine = IMAGE_FILE_MACHINE_AMD64;
-#else
+#elifdef SHNG_ARCH_X86
         constexpr WORD k_machine = IMAGE_FILE_MACHINE_I386;
+#elifdef SHNG_ARCH_ARM64
+        constexpr WORD k_machine = IMAGE_FILE_MACHINE_ARM64;
+#else
+#    error "safetyhook-ng: no PE machine type for this architecture"
 #endif
 
         /// True if [address, address + length) is mapped and readable, caching the last region.
@@ -315,6 +319,9 @@ namespace shng::detail {
         if (thunk.size < export_thunk_alloc) {
             return make_error(errc::not_enough_space, thunk.exec);
         }
+#ifdef SHNG_ARCH_ARM64
+        return make_error(errc::unsupported_instruction, thunk.exec);
+#else
         auto img = pe::open(module);
         if (!img) {
             return std::unexpected {img.error()};
@@ -323,11 +330,11 @@ namespace shng::detail {
         if (!dir) {
             return std::unexpected {dir.error()};
         }
-#ifdef SHNG_ARCH_X64
+#    ifdef SHNG_ARCH_X64
         if (thunk.exec <= module || thunk.exec - module > 0xFFFF'FFFFU - export_thunk_alloc) {
             return make_error(errc::ip_relative_out_of_range, thunk.exec);
         }
-#endif
+#    endif
         // On x86 the RVA wraps modulo 2^32, which is how the loader adds it.
         const auto rva = static_cast<std::uint32_t>(thunk.exec - module);
         if (rva == 0 || (rva >= dir->rva && rva - dir->rva < dir->size)) {
@@ -338,15 +345,18 @@ namespace shng::detail {
         out.bytes.fill(0xCC);
         constexpr std::array<std::uint8_t, 2> jmp_indirect {0xFF, 0x25};
         std::ranges::copy(jmp_indirect, out.bytes.begin());
-#ifdef SHNG_ARCH_X64
+#    ifdef SHNG_ARCH_X64
         // jmp [rip+2]: the next instruction is at +6, so the operand is the word at +8.
         const std::uint32_t operand = export_thunk_target - 6;
-#else
+#    elifdef SHNG_ARCH_X86
         // jmp [abs32], reading the word at +8 of where the thunk executes.
         const auto operand = static_cast<std::uint32_t>(thunk.exec + export_thunk_target);
-#endif
+#    else
+#        error "safetyhook-ng: no export thunk for this architecture"
+#    endif
         std::memcpy(out.bytes.data() + jmp_indirect.size(), &operand, sizeof(operand));
         std::memcpy(out.bytes.data() + export_thunk_target, &destination, sizeof(destination));
         return out;
+#endif
     }
 } // namespace shng::detail

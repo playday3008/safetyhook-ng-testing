@@ -47,16 +47,19 @@ namespace shng {
         };
 
         /// Where an export thunk may be allocated so its RVA fits in 32 bits: [module,
-        /// module + 4 GiB) on x64. On x86 an RVA is added modulo 2^32, so anywhere works.
+        /// module + 4 GiB) on x64 and ARM64. On x86 an RVA is added modulo 2^32, so anywhere
+        /// works.
         inline auto export_thunk_range([[maybe_unused]] std::uintptr_t module)
             -> alloc::near_range {
-#    ifdef SHNG_ARCH_X64
+#    if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
             constexpr std::uintptr_t span = 0xFFFF'FFFFU;
             const std::uintptr_t     hi = module > ~std::uintptr_t {0} - span ? ~std::uintptr_t {0}
                                                                               : module + span;
             return {.lo = module, .hi = hi};
-#    else
+#    elifdef SHNG_ARCH_X86
             return alloc::anywhere;
+#    else
+#        error "safetyhook-ng: no export thunk range for this architecture"
 #    endif
         }
 
@@ -66,7 +69,8 @@ namespace shng {
         /// not pointer-aligned; with errc::ip_relative_out_of_range if the RVA would be 0, would
         /// not fit in 32 bits, or would fall inside the export directory (where it would read
         /// as a forwarder); and with errc::not_enough_space if `thunk` is smaller than
-        /// export_thunk_alloc. Writes nothing.
+        /// export_thunk_alloc. Writes nothing. On ARM64 it always fails with
+        /// errc::unsupported_instruction: the AArch64 thunk is added later in step 3.
         SHNG_API auto plan_export_thunk(std::uintptr_t           module,
                                         const alloc::allocation &thunk,
                                         std::uintptr_t           destination)
@@ -307,7 +311,9 @@ namespace shng {
         /// allocator's error if no thunk fits within 4 GiB above the module; with
         /// errc::thread_freeze_failed if the freeze lock is not free within `o.lock_timeout_ms`;
         /// and with the memory policy's error if the export table's page cannot be made writable. A
-        /// failed create leaves the entry unchanged and nothing allocated.
+        /// failed create leaves the entry unchanged and nothing allocated. On ARM64 a create that
+        /// finds the export fails with errc::unsupported_instruction until the AArch64 thunk is
+        /// added later in step 3.
         [[nodiscard]] static auto create(std::uintptr_t   module,
                                          std::string_view symbol,
                                          fn_type          destination,

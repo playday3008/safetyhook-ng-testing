@@ -64,16 +64,24 @@ namespace shng::detail {
         auto ip_of(const CONTEXT &ctx) -> std::uintptr_t {
 #ifdef SHNG_ARCH_X64
             return ctx.Rip;
-#else
+#elifdef SHNG_ARCH_X86
             return ctx.Eip;
+#elifdef SHNG_ARCH_ARM64
+            return ctx.Pc;
+#else
+#    error "safetyhook-ng: no instruction pointer in CONTEXT for this architecture"
 #endif
         }
 
         void set_ip(CONTEXT &ctx, std::uintptr_t ip) {
 #ifdef SHNG_ARCH_X64
             ctx.Rip = ip;
-#else
+#elifdef SHNG_ARCH_X86
             ctx.Eip = static_cast<DWORD>(ip);
+#elifdef SHNG_ARCH_ARM64
+            ctx.Pc = ip;
+#else
+#    error "safetyhook-ng: no instruction pointer in CONTEXT for this architecture"
 #endif
         }
 
