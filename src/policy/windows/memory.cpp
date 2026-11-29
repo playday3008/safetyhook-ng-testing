@@ -65,6 +65,29 @@ namespace shng::memory {
             return r ? PAGE_READONLY : PAGE_NOACCESS;
         }
 
+        auto from_native(DWORD native) -> os::access {
+            using os::access;
+            if ((native & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
+                return access::none;
+            }
+            switch (native & 0xFFU) {
+                case PAGE_READONLY:
+                    return access::read;
+                case PAGE_READWRITE:
+                case PAGE_WRITECOPY:
+                    return access::read | access::write;
+                case PAGE_EXECUTE:
+                    return access::execute;
+                case PAGE_EXECUTE_READ:
+                    return access::read | access::execute;
+                case PAGE_EXECUTE_READWRITE:
+                case PAGE_EXECUTE_WRITECOPY:
+                    return access::read | access::write | access::execute;
+                default:
+                    return access::none;
+            }
+        }
+
         struct change_result {
             bool          ok;
             std::uint32_t os_code;
@@ -116,13 +139,17 @@ namespace shng::memory {
             }
         }
 
-        auto protect_impl(backend be, std::uintptr_t address, std::size_t size, os::access prot)
-            -> std::expected<restore_token, error> {
+        /// Gives [address, address + size) protection `prot`, or, if `add_write`, each region
+        /// in it its current protection plus write, so a non-executable page stays so.
+        auto protect_impl(backend        be,
+                          std::uintptr_t address,
+                          std::size_t    size,
+                          os::access     prot,
+                          bool           add_write = false) -> std::expected<restore_token, error> {
             if (size == 0) {
                 return make_error(errc::invalid_argument, address);
             }
-            const auto native = to_native(prot);
-            const auto end    = address + size;
+            const auto end = address + size;
 
             restore_token token;
             for (auto cur = address; cur < end;) {
@@ -141,7 +168,10 @@ namespace shng::memory {
                 const auto chunk_end = region_end < end ? region_end : end;
                 const auto chunk     = chunk_end - cur;
 
-                const auto r = change(be, cur, chunk, native);
+                const auto native = add_write
+                                        ? to_native(from_native(mbi.Protect) | os::access::write)
+                                        : to_native(prot);
+                const auto r      = change(be, cur, chunk, native);
                 if (!r.ok) {
                     restore_impl(be, token);
                     return make_error(errc::failed_to_protect, cur, r.os_code);
@@ -162,10 +192,9 @@ namespace shng::memory {
                 return {};
             }
             auto *dst = reinterpret_cast<void *>(address);
-            auto  tok = protect_impl(be,
-                                     address,
-                                     bytes.size(),
-                                     os::access::read | os::access::write | os::access::execute);
+            // Never adds execute: a page a thread policy made non-executable must stay so while
+            // it is written.
+            auto tok = protect_impl(be, address, bytes.size(), os::access::write, true);
             if (!tok) {
                 return std::unexpected<error> {tok.error()};
             }

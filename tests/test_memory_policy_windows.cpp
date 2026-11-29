@@ -2,6 +2,8 @@
 #include <cstdint>
 
 #include <array>
+#include <atomic>
+#include <thread>
 
 #include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -117,4 +119,44 @@ TEMPLATE_TEST_CASE("prepare then protect and write succeed",
     const std::array<std::uint8_t, 1> patch {0x90};
     REQUIRE(TestType::write(code.address(), patch).has_value());
     REQUIRE(*reinterpret_cast<const std::uint8_t *>(code.address()) == 0x90);
+}
+
+TEMPLATE_TEST_CASE("write to a non-executable page never makes it executable",
+                   "[memory]",
+                   mem::win_virtual,
+                   mem::win_nt,
+                   mem::win_nt_fallback,
+                   mem::win_write_process_memory,
+                   mem::win_nt_write) {
+    const auto page = shng::os::info().page_size;
+    auto       base = shng::os::allocate(page, access::read | access::write);
+    REQUIRE(base.has_value());
+
+    // A second thread samples the protection while the writes run, so a transient execute
+    // bit inside write() shows up as well as one left behind.
+    std::atomic<bool> stop {false};
+    std::atomic<bool> saw_execute {false};
+    std::thread       sampler([&] {
+        while (!stop.load()) {
+            auto r = shng::os::query(*base);
+            if (r && shng::os::has(r->prot, access::execute)) {
+                saw_execute.store(true);
+            }
+        }
+    });
+
+    bool                              all_written = true;
+    const std::array<std::uint8_t, 2> patch {0x90, 0xC3};
+    for (int i = 0; i < 2000; ++i) {
+        all_written = TestType::write(*base, patch).has_value() && all_written;
+    }
+    stop.store(true);
+    sampler.join();
+
+    CHECK(all_written);
+    CHECK_FALSE(saw_execute.load());
+    CHECK(prot_at(*base) == (access::read | access::write));
+    CHECK(*reinterpret_cast<const std::uint8_t *>(*base) == 0x90);
+
+    shng::os::free(*base, page);
 }
