@@ -287,6 +287,24 @@ TEST_CASE("hot patch over CC padding", "[inline]") {
     CHECK(bytes_at(code.address(), bytes.size()) == to_vector(bytes));
 }
 
+TEST_CASE("hot patch disable sends a thread on the rel32 jump back to the target", "[inline]") {
+    using hook_t =
+        inline_hook<int(), with_threads<patched<patch::hot_patch_first>, test::counting_threads>>;
+    constexpr std::array<std::uint8_t, 12>
+         bytes {0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0x8B, 0xFF, 0x55, 0x8B, 0xEC, 0x5D, 0xC3};
+    auto code = test::make_code(bytes);
+    REQUIRE(code.address() != 0);
+    const std::uintptr_t target = code.address() + 5;
+    auto h = hook_t::create(reinterpret_cast<void *>(target), &counting_destination::fn);
+    REQUIRE(h.has_value());
+    REQUIRE(h->form() == jump_form::hot_patch);
+    REQUIRE(h->disable().has_value());
+    // Once the padding is back, a thread that took the short jump and stopped on the E9 must
+    // restart at the target.
+    CHECK(test::counting_threads::has_map(code.address(), target));
+    h->reset();
+}
+
 TEST_CASE("hot patch needs padding before the target", "[inline]") {
     using hook_t = inline_hook<int(), patched<patch::hot_patch_first>>;
     // Padding is mixed, so hot_patch fails and rel32 is used instead.

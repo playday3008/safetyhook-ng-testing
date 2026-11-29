@@ -58,7 +58,8 @@ namespace shng::detail {
         /// `BTI jc` at original_entry (-> the first stolen instruction: the target, or target + 4
         /// after a kept ARM64 BTI pad). On ARM64 it also maps each word of the patch itself that
         /// runs before its branch, other than the first, back to patch_address: the `BR x16` of
-        /// abs_indirect and the word after a `BTI c` pad.
+        /// abs_indirect and the word after a `BTI c` pad. For hot_patch it maps the rel32 jump at
+        /// target - 5 back to the target.
         std::array<threads::ip_map, 34> back_maps {};
         std::uint8_t                    back_count {};
     };

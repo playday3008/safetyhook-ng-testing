@@ -272,6 +272,10 @@ namespace shng::detail {
         if (p.original_entry != trampoline.exec) {
             back(trampoline.exec, a.target);
         }
+        // Nor has one on the hot patch's rel32 jump, which turns back into padding.
+        if (a.form == jump_form::hot_patch) {
+            back(p.patch_address, a.target);
+        }
         for (const auto &m : std::span {rel->back_maps}.first(rel->back_count)) {
             back(m.from, m.to);
         }
