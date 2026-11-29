@@ -62,6 +62,14 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)
         "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/mid_engine.cpp"
     )
 endif()
+# The AArch64 encoders and relocator are pure computation, so test builds compile them on every
+# host and the relocator tests run there too.
+if(SHNG_BUILD_TESTS OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|AARCH64|arm64|ARM64)$")
+    list(APPEND SHNG_SOURCES
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/arm64/jumps.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/arm64/relocate.cpp"
+    )
+endif()
 if(WIN32)
     include(cmake/sources-windows.cmake)
 else()
