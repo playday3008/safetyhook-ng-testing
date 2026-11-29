@@ -23,9 +23,18 @@ FetchContent_Declare(capstone
 )
 
 set(CAPSTONE_ARCHITECTURE_DEFAULT OFF CACHE BOOL "" FORCE)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")
-    set(CAPSTONE_X86_SUPPORT ON CACHE BOOL "" FORCE)
+# The library decodes only its own architecture. Test builds compile both modules on every host,
+# so the decoder tests of each architecture also run on the other.
+set(_shng_cs_x86 OFF)
+set(_shng_cs_aarch64 OFF)
+if(SHNG_BUILD_TESTS OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")
+    set(_shng_cs_x86 ON)
 endif()
+if(SHNG_BUILD_TESTS OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|AARCH64|arm64|ARM64)$")
+    set(_shng_cs_aarch64 ON)
+endif()
+set(CAPSTONE_X86_SUPPORT     ${_shng_cs_x86}     CACHE BOOL "" FORCE)
+set(CAPSTONE_AARCH64_SUPPORT ${_shng_cs_aarch64} CACHE BOOL "" FORCE)
 set(CAPSTONE_BUILD_STATIC_LIBS     ON  CACHE BOOL "" FORCE)
 set(CAPSTONE_BUILD_SHARED_LIBS     OFF CACHE BOOL "" FORCE)
 set(CAPSTONE_BUILD_DIET            OFF CACHE BOOL "" FORCE)

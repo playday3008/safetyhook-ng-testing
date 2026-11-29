@@ -147,6 +147,40 @@ jobs:
           done
           exit $status
 
+  linux-arm64:
+    name: Linux ARM64 (${{ matrix.preset }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [linux-arm64-gcc, linux-arm64-clang]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build clang
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Build Release
+        run: cmake --build --preset ${{ matrix.preset }}-release
+
+      - name: Test Release
+        run: ctest --preset ${{ matrix.preset }}-release
+
+      - name: Build Debug
+        run: cmake --build --preset ${{ matrix.preset }}-debug
+
+      - name: Test Debug
+        run: ctest --preset ${{ matrix.preset }}-debug
+
   module:
     name: Linux (linux-x64-clang-module)
     runs-on: ubuntu-latest
@@ -202,3 +236,25 @@ jobs:
 
       - name: Test Debug
         run: ctest --preset ${{ matrix.preset }}-debug
+
+  windows-arm64:
+    name: Windows (windows-arm64)
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure
+        run: cmake --preset windows-arm64
+
+      - name: Build Release
+        run: cmake --build --preset windows-arm64-release
+
+      - name: Test Release
+        run: ctest --preset windows-arm64-release
+
+      - name: Build Debug
+        run: cmake --build --preset windows-arm64-debug
+
+      - name: Test Debug
+        run: ctest --preset windows-arm64-debug

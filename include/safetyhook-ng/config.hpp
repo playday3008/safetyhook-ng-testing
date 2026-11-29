@@ -1,5 +1,10 @@
 #pragma once
 
+// ARM64EC defines _M_X64 as well, and would otherwise be taken for x64.
+#ifdef _M_ARM64EC
+#    error "safetyhook-ng: ARM64EC is not supported"
+#endif
+
 #if defined(_M_X64) || defined(__x86_64__)
 #    define SHNG_ARCH_X64
 #elif defined(_M_IX86) || defined(__i386__)
@@ -24,9 +29,9 @@
 #    error "safetyhook-ng: unsupported operating system"
 #endif
 
-#if !(defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)) || \
+#if !(defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)) || \
     !(defined(SHNG_OS_WINDOWS) || defined(SHNG_OS_LINUX))
-#    error "safetyhook-ng: step 1 supports x86 and x64 on Windows and Linux only"
+#    error "safetyhook-ng: supports x86, x64 and ARM64 on Windows and Linux only"
 #endif
 
 #ifdef SHNG_SHARED

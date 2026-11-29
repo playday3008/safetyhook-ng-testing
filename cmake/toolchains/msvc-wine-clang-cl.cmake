@@ -74,11 +74,14 @@ set(CMAKE_MODULE_LINKER_FLAGS_INIT "${LINK_FLAGS}")
 # time, so wine has to be installed before the project is configured, not merely
 # before the tests run. Without an emulator ctest hands the PE binary to the
 # shell, which fails with a syntax error rather than anything mentioning wine.
-find_program(WINE_EXECUTABLE wine)
-if(WINE_EXECUTABLE)
-    set(CMAKE_CROSSCOMPILING_EMULATOR "${WINE_EXECUTABLE}")
-else()
-    message(WARNING "wine not found: the cross-compiled tests will build but cannot be run")
+# An arch-specific file sets MSVC_WINE_BUILD_ONLY when wine cannot run its binaries.
+if(NOT MSVC_WINE_BUILD_ONLY)
+    find_program(WINE_EXECUTABLE wine)
+    if(WINE_EXECUTABLE)
+        set(CMAKE_CROSSCOMPILING_EMULATOR "${WINE_EXECUTABLE}")
+    else()
+        message(WARNING "wine not found: the cross-compiled tests will build but cannot be run")
+    endif()
 endif()
 
 # --- Don't search Linux system paths ---
