@@ -183,10 +183,28 @@ namespace shng {
     /// virtual-base and vcall offsets that classes with virtual bases keep before offset-to-top
     /// are not copied, so such objects must not be hooked.
     ///
-    /// A vmt_hook is not thread-safe itself, and an applied object must stay alive until it
-    /// is removed (its own destructor resetting the vptr counts as removal: remove and the
-    /// destructor leave an object alone once it no longer points at the copy, but they read its
-    /// vptr). Move-only; destroying the hook removes it from every applied object.
+    /// The entry count is a guess: entries are counted while they point into executable memory.
+    /// In a target built without RTTI under the MSVC ABI (/GR-), vtables have no locator slot
+    /// and may sit back to back, so the count can run into the next vtable and hook_method
+    /// accepts indices past the real end.
+    ///
+    /// Call remove() before an applied object is destroyed or its storage freed. remove and the
+    /// destructor read and may write the object's vptr; a destructor does not reliably reset the
+    /// vptr first (a defaulted one may compile to a bare return), so a freed object would be
+    /// written to. Move-only; destroying the hook removes it from every applied object.
+    ///
+    /// When several vmt_hooks are applied to one object, remove or destroy them in the reverse
+    /// order of apply. Otherwise a later remove can point the object back at a copy whose hook
+    /// is already gone, and that copy has been freed.
+    ///
+    /// A vmt_hook is not thread-safe itself, and reset, remove and destruction are not
+    /// synchronized with other threads calling through an applied object: a thread that has
+    /// loaded the copy's address from the vptr can still read the copy after it is freed. Keep
+    /// the vmt_hook alive while such calls may be in flight.
+    ///
+    /// Only calls dispatched through the vtable are hooked. Calls the compiler devirtualizes,
+    /// as it may for classes with internal linkage, final classes or objects of known dynamic
+    /// type, bypass the hook.
     template<policy_pack Policies = default_policies>
     class vmt_hook {
       public:

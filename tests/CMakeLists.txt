@@ -10,7 +10,8 @@ add_executable(safetyhook-ng.tests
     test_vmt_rtti.cpp
 )
 
-# The library builds without RTTI; this test checks typeid and dynamic_cast on a hooked object.
+# Tests already build with RTTI (only the library uses -fno-rtti or /GR-). The flag is set
+# explicitly here because test_vmt_rtti.cpp relies on typeid and dynamic_cast.
 set_source_files_properties(test_vmt_rtti.cpp PROPERTIES
     COMPILE_OPTIONS "$<IF:${SHNG_MSVC_FRONTEND},/GR,-frtti>"
 )
