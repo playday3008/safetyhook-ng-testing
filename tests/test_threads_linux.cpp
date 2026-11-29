@@ -124,6 +124,72 @@ namespace {
         }
     }
 
+    /// The state letter /proc reports for thread `tid` of this process, or 0.
+    auto task_state(pid_t tid) -> char {
+        std::array<char, 64> path {};
+        std::snprintf(path.data(), path.size(), "/proc/self/task/%d/stat", static_cast<int>(tid));
+        const int fd = ::open(path.data(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            return 0;
+        }
+        std::array<char, 512> buf {};
+        const auto            n = ::read(fd, buf.data(), buf.size() - 1);
+        ::close(fd);
+        const char *paren = n > 0 ? std::strrchr(buf.data(), ')') : nullptr;
+        return paren != nullptr && paren[1] == ' ' ? paren[2] : 0;
+    }
+
+    /// A thread that cannot take the stop signal although it does not block it: it is the
+    /// parent side of a vfork, which sleeps uninterruptibly until the child, waiting on a pipe,
+    /// exits on release().
+    class stalled_thread {
+      public:
+        stalled_thread() {
+            REQUIRE(::pipe2(pipe_.data(), O_CLOEXEC) == 0);
+            thread_ = std::thread([this] { run(); });
+            wait_for([&] { return tid_.load() != 0; });
+            for (int i = 0; i < 5000 && task_state(tid_.load()) != 'D'; ++i) {
+                std::this_thread::sleep_for(1ms);
+            }
+            REQUIRE(task_state(tid_.load()) == 'D');
+        }
+        stalled_thread(const stalled_thread &)                     = delete;
+        auto operator=(const stalled_thread &) -> stalled_thread & = delete;
+        ~stalled_thread() { release(); }
+
+        /// Lets the thread go and joins it; true if its child exited normally.
+        auto release() -> bool {
+            if (thread_.joinable()) {
+                const char go = 1;
+                static_cast<void>(::write(pipe_[1], &go, 1));
+                thread_.join();
+                ::close(pipe_[0]);
+                ::close(pipe_[1]);
+            }
+            return ok_.load();
+        }
+
+      private:
+        void run() {
+            tid_.store(static_cast<pid_t>(syscall(SYS_gettid)));
+            // The child only blocks in read and exits, both raw system calls.
+            // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.vfork)
+            const pid_t child = vfork();
+            if (child == 0) {
+                char go = 0;
+                syscall(SYS_read, pipe_[0], &go, 1);
+                syscall(SYS_exit_group, 0);
+            }
+            int status = 0;
+            ok_.store(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status));
+        }
+
+        std::array<int, 2> pipe_ {-1, -1};
+        std::atomic<pid_t> tid_ {0};
+        std::atomic<bool>  ok_ {false};
+        std::thread        thread_;
+    };
+
     /// SA_RESTORER, which glibc's sigaction adds to every action it installs, SIG_DFL included,
     /// so a restored default reads back with it set.
     constexpr int k_sa_restorer = 0x04000000;
@@ -263,10 +329,9 @@ TEST_CASE("signal_stop no deadlock with malloc-hammering threads", "[threads]") 
     CHECK(elapsed < 30s);
 }
 
-TEST_CASE("signal_stop fails cleanly when a thread blocks the signal", "[threads]") {
+TEST_CASE("signal_stop skips a thread that blocks the signal", "[threads]") {
     auto code = test::make_code(k_ret43);
     REQUIRE(code.address() != 0);
-    const auto before = bytes_at(code.address(), k_ret43.size());
 
     std::atomic<bool>          blocked {false};
     std::atomic<std::uint64_t> spins {0};
@@ -282,8 +347,36 @@ TEST_CASE("signal_stop fails cleanly when a thread blocks the signal", "[threads
         while (!stop.load(std::memory_order_relaxed)) {
             spins.fetch_add(1, std::memory_order_relaxed);
         }
+        // An instance of the stop signal left pending here would take its default action,
+        // which ends the process, once unblocked.
+        pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
     });
     wait_for([&] { return blocked.load(); });
+
+    options o;
+    o.freeze_timeout_ms = 1000;
+    auto       h        = ret43_hook::create(code.as<int()>(), &seven, o);
+    const bool hooked   = h.has_value() && code.as<int()>()() == 7;
+    if (h) {
+        h->reset();
+    }
+    const auto spins_after = spins.load();
+    std::this_thread::sleep_for(20ms);
+    const bool still_spinning = spins.load() > spins_after;
+    workers.stop();
+
+    INFO("error " << (h ? 0 : static_cast<int>(h.error().code)));
+    CHECK(hooked);
+    CHECK(still_spinning);
+    CHECK(code.as<int()>()() == 43);
+}
+
+TEST_CASE("signal_stop fails cleanly when a thread cannot take the signal", "[threads]") {
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    const auto before = bytes_at(code.address(), k_ret43.size());
+
+    stalled_thread stalled;
 
     options o;
     o.freeze_timeout_ms = 100;
@@ -291,16 +384,13 @@ TEST_CASE("signal_stop fails cleanly when a thread blocks the signal", "[threads
     auto       h        = ret43_hook::create(code.as<int()>(), &seven, o);
     const auto elapsed  = std::chrono::steady_clock::now() - start;
 
-    const auto spins_after = spins.load();
-    std::this_thread::sleep_for(20ms);
-    const bool still_spinning = spins.load() > spins_after;
-    workers.stop();
-
+    // The stop signal still queued for the thread would kill the process once it wakes, unless
+    // the freeze discarded it.
+    CHECK(stalled.release());
     REQUIRE_FALSE(h.has_value());
     CHECK(h.error().code == errc::thread_freeze_failed);
     CHECK(elapsed < 2s);
     CHECK(bytes_at(code.address(), k_ret43.size()) == before);
-    CHECK(still_spinning);
     CHECK(code.as<int()>()() == 43);
 }
 
@@ -327,21 +417,7 @@ TEST_CASE("signal_stop freeze failure is not retried with the next form", "[thre
     REQUIRE(short_code.address() != 0);
     REQUIRE(long_code.address() != 0);
 
-    std::atomic<bool> blocked {false};
-    spin_workers      workers;
-    workers.spawn(1, [&](const std::atomic<bool> &stop) {
-        sigset_t set;
-        sigemptyset(&set);
-        for (int sig = SIGRTMIN; sig <= SIGRTMAX; ++sig) {
-            sigaddset(&set, sig);
-        }
-        pthread_sigmask(SIG_BLOCK, &set, nullptr);
-        blocked.store(true);
-        while (!stop.load(std::memory_order_relaxed)) {
-            std::this_thread::yield();
-        }
-    });
-    wait_for([&] { return blocked.load(); });
+    stalled_thread stalled;
 
     constexpr int timeout_ms = 300;
     options       o;
@@ -351,7 +427,7 @@ TEST_CASE("signal_stop freeze failure is not retried with the next form", "[thre
     const auto start     = std::chrono::steady_clock::now();
     const auto long_hook = ret43_hook::create(long_code.as<int()>(), &seven, o);
     const auto elapsed   = std::chrono::steady_clock::now() - start;
-    workers.stop();
+    CHECK(stalled.release());
 
     REQUIRE_FALSE(short_hook.has_value());
     CHECK(short_hook.error().code == errc::thread_freeze_failed);
@@ -426,17 +502,7 @@ TEST_CASE("signal_stop fails when no signal is free", "[threads]") {
 namespace {
     /// True once /proc reports `tid` of this process as a zombie.
     auto is_zombie(pid_t tid) -> bool {
-        std::array<char, 64> path {};
-        std::snprintf(path.data(), path.size(), "/proc/self/task/%d/stat", static_cast<int>(tid));
-        const int fd = ::open(path.data(), O_RDONLY | O_CLOEXEC);
-        if (fd < 0) {
-            return false;
-        }
-        std::array<char, 512> buf {};
-        const auto            n = ::read(fd, buf.data(), buf.size() - 1);
-        ::close(fd);
-        const char *paren = n > 0 ? std::strrchr(buf.data(), ')') : nullptr;
-        return paren != nullptr && paren[1] == ' ' && paren[2] == 'Z';
+        return task_state(tid) == 'Z';
     }
 
     std::atomic<std::uint64_t> g_child_spins {0};

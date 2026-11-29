@@ -36,11 +36,22 @@ namespace shng::threads {
     /// moved. The old action is restored, with any undelivered instance of the signal discarded,
     /// before returning.
     ///
+    /// A thread whose SigBlk mask in /proc/self/task/<tid>/status has the signal cannot be
+    /// interrupted, so it is not sent the signal and not waited for; every pass checks it again
+    /// and signals it once it has unblocked the signal. Such threads are taken not to be
+    /// executing the code being patched. That covers threads that block every signal, such as
+    /// some runtimes' helper threads and the RCU thread of qemu-user, but it is a stated risk:
+    /// a thread that runs the patched code, or unblocks the signal and reaches that code during
+    /// `fn` after the last check, can execute a partly written patch.
+    /// Under qemu-user the status file shows the emulator's host mask, in which the guest's
+    /// real-time signals have other numbers, so a guest thread that blocks the signal is not
+    /// seen as blocked and fails the freeze by timeout as below.
+    ///
     /// Fails with errc::thread_freeze_failed, without calling `fn` and after releasing every
     /// parked thread, if no signal in the range is free, if some thread has not reached the
-    /// handler within `o.freeze_timeout_ms` (for example because it blocks the signal), or if
-    /// the process has more than 4096 threads. Holds the freeze lock throughout, and allocates
-    /// nothing and takes no other lock while any thread is parked.
+    /// handler within `o.freeze_timeout_ms` (for example because it sleeps uninterruptibly),
+    /// or if the process has more than 4096 threads. Holds the freeze lock throughout, and
+    /// allocates nothing and takes no other lock while any thread is parked.
     template<int Offset = 0>
     struct linux_signal_stop {
         static_assert(Offset >= 0);

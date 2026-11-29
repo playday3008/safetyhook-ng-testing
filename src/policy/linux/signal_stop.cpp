@@ -35,8 +35,9 @@ namespace shng::detail {
         static_assert(k_max_threads <= 0xFFFF);
 
         /// `gone` means reaped, so its tid may be reused; `zombie` still holds its tid (a
-        /// thread-group leader that exited while other threads run) but runs no user code.
-        enum class slot_state : std::uint8_t { pending, arrived, gone, zombie };
+        /// thread-group leader that exited while other threads run) but runs no user code;
+        /// `blocked` had the signal blocked when it was found and has not been sent it.
+        enum class slot_state : std::uint8_t { pending, arrived, gone, zombie, blocked };
 
         // Everything below is written only by the freeze lock owner, except where a handler is
         // named as a writer.
@@ -186,11 +187,10 @@ namespace shng::detail {
             return syscall(SYS_tgkill, f.pid, tid, 0) == 0 || errno != ESRCH;
         }
 
-        /// True if /proc/self/task/<tid>/stat gives state Z or X. Such a thread accepts signals
-        /// but never takes them, as a leader does after its main thread exits.
-        auto exited(pid_t tid) -> bool {
+        /// Opens /proc/self/task/<tid> followed by `name` read-only; returns the descriptor or
+        /// -1.
+        auto open_task_file(pid_t tid, std::string_view name) -> int {
             constexpr std::string_view prefix = "/proc/self/task/";
-            constexpr std::string_view suffix = "/stat";
             std::array<char, 64>       path {};
             std::size_t                len = prefix.copy(path.data(), prefix.size());
             std::array<char, 16>       digits {};
@@ -204,9 +204,14 @@ namespace shng::detail {
                 path[len++] = digits[--nd];
                 // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             }
-            suffix.copy(path.data() + len, suffix.size());
+            name.copy(path.data() + len, name.size());
+            return ::open(path.data(), O_RDONLY | O_CLOEXEC);
+        }
 
-            const int fd = ::open(path.data(), O_RDONLY | O_CLOEXEC);
+        /// True if /proc/self/task/<tid>/stat gives state Z or X. Such a thread accepts signals
+        /// but never takes them, as a leader does after its main thread exits.
+        auto exited(pid_t tid) -> bool {
+            const int fd = open_task_file(tid, "/stat");
             if (fd < 0) {
                 return false;
             }
@@ -225,6 +230,62 @@ namespace shng::detail {
                 }
             }
             return false;
+        }
+
+        /// The value of a lowercase hex digit, or -1.
+        auto hex_value(char c) -> int {
+            if (c >= '0' && c <= '9') {
+                return c - '0';
+            }
+            if (c >= 'a' && c <= 'f') {
+                return c - 'a' + 10;
+            }
+            return -1;
+        }
+
+        /// True if the SigBlk mask in /proc/self/task/<tid>/status has `sig`. Such a thread
+        /// cannot take the signal before it unblocks it. False if the file cannot be read.
+        auto blocks(pid_t tid, int sig) -> bool {
+            const int fd = open_task_file(tid, "/status");
+            if (fd < 0) {
+                return false;
+            }
+            // The mask is one hex line, the bit for signal n at n - 1; "Name:" is always the
+            // first line, so the key can start with the newline.
+            constexpr std::string_view key     = "\nSigBlk:\t";
+            std::size_t                matched = 0;
+            std::uint64_t              mask    = 0;
+            std::array<char, 256>      buf {};
+            for (;;) {
+                const auto n = ::read(fd, buf.data(), buf.size());
+                if (n < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (n <= 0) {
+                    break;
+                }
+                for (std::size_t i = 0; std::cmp_less(i, n); ++i) {
+                    // Index bounded by the loop or capacity guard.
+                    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                    const char c = buf[i];
+                    if (matched == key.size()) {
+                        const int digit = hex_value(c);
+                        if (digit < 0) {
+                            ::close(fd);
+                            return ((mask >> (sig - 1)) & 1U) != 0;
+                        }
+                        mask = (mask << 4) | static_cast<std::uint64_t>(digit);
+                        // matched < key.size() on this branch.
+                        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                    } else if (c == key[matched]) {
+                        ++matched;
+                    } else {
+                        matched = c == '\n' ? 1 : 0;
+                    }
+                }
+            }
+            ::close(fd);
+            return matched == key.size() && ((mask >> (sig - 1)) & 1U) != 0;
         }
 
         auto parse_tid(const char *name) -> pid_t {
@@ -255,9 +316,57 @@ namespace shng::detail {
             return false;
         }
 
-        /// Gives every thread in /proc/self/task that has no live slot a slot and the signal.
-        /// Returns how many it signalled.
+        /// Sends the signal to the thread of `slot`, which is pending from here on unless the
+        /// thread is gone. Returns 0 or an errno value other than ESRCH.
+        auto signal_slot(const freeze &f, std::size_t slot) -> int {
+            // Index bounded by the caller.
+            // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+            g_states[slot].store(slot_state::pending, std::memory_order_release);
+            const int e = send(f, g_tids[slot], (f.gen << 16) | static_cast<std::uint32_t>(slot));
+            if (e == ESRCH) {
+                g_states[slot].store(slot_state::gone, std::memory_order_relaxed);
+                // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                return 0;
+            }
+            return e;
+        }
+
+        /// Signals each blocked slot whose thread has unblocked the signal since. Returns how
+        /// many it signalled, or an errno value from sending as the error.
+        auto signal_unblocked(const freeze &f) -> std::expected<std::size_t, int> {
+            std::size_t added = 0;
+            for (std::size_t i = 0; i < f.count; ++i) {
+                // Index bounded by the loop or capacity guard.
+                // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                if (g_states[i].load(std::memory_order_relaxed) != slot_state::blocked) {
+                    continue;
+                }
+                if (!alive(f, g_tids[i])) {
+                    g_states[i].store(slot_state::gone, std::memory_order_relaxed);
+                    continue;
+                }
+                if (blocks(g_tids[i], f.sig)) {
+                    continue;
+                }
+                // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                if (const int e = signal_slot(f, i); e != 0) {
+                    return std::unexpected {e};
+                }
+                ++added;
+            }
+            return added;
+        }
+
+        /// Gives every thread in /proc/self/task that has no live slot a slot and the signal,
+        /// or the blocked state if it blocks the signal, and signals every blocked slot that no
+        /// longer does. Returns how many threads it found or signalled.
         auto signal_new_threads(freeze &f) -> std::expected<std::size_t, error> {
+            const auto unblocked = signal_unblocked(f);
+            if (!unblocked) {
+                return make_error(errc::thread_freeze_failed,
+                                  0,
+                                  static_cast<std::uint32_t>(unblocked.error()));
+            }
             const int fd = ::open("/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
             if (fd < 0) {
                 return make_error(errc::thread_freeze_failed, 0, static_cast<std::uint32_t>(errno));
@@ -268,7 +377,7 @@ namespace shng::detail {
             constexpr std::size_t k_name_offset   = 19;
 
             alignas(8) std::array<char, 4096> buf {};
-            std::size_t                       added = 0;
+            std::size_t                       added = *unblocked;
             for (;;) {
                 const auto n = syscall(SYS_getdents64, fd, buf.data(), buf.size());
                 if (n < 0) {
@@ -295,28 +404,31 @@ namespace shng::detail {
                         return make_error(errc::thread_freeze_failed);
                     }
                     const std::size_t slot = f.count++;
+                    ++added;
                     // Index bounded by the loop or capacity guard.
-                    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                     g_tids[slot] = tid;
-                    g_states[slot].store(slot_state::pending, std::memory_order_release);
-                    const int e = send(f, tid, (f.gen << 16) | static_cast<std::uint32_t>(slot));
-                    if (e == ESRCH) {
-                        g_states[slot].store(slot_state::gone, std::memory_order_relaxed);
-                        // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
-                    } else if (e != 0) {
+                    if (blocks(tid, f.sig)) {
+                        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                        g_states[slot].store(slot_state::blocked, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (const int e = signal_slot(f, slot); e != 0) {
                         ::close(fd);
                         return make_error(errc::thread_freeze_failed,
                                           0,
                                           static_cast<std::uint32_t>(e));
                     }
-                    ++added;
                 }
             }
             ::close(fd);
             return added;
         }
 
-        /// Waits until no slot is pending; false if `deadline` passes first.
+        /// Waits until no slot is pending; false if `deadline` passes first. A slot whose thread
+        /// blocks the signal after it was sent stays pending: qemu-user queues signals for the
+        /// guest itself, so a blocked mask there does not mean the signal is still undelivered,
+        /// and it could reach the thread after the default action is back.
         auto wait_arrivals(const freeze &f, std::uint64_t deadline) -> bool {
             for (;;) {
                 bool done = true;
@@ -424,7 +536,8 @@ namespace shng::detail {
         // No handler is inside: the previous freeze waited for all of them.
         g_state.store(f.gen << 16, std::memory_order_seq_cst);
 
-        // Parked threads cannot start new ones, so a pass that finds none ends the freeze.
+        // Parked threads cannot start new ones, so a pass that finds none ends the freeze. A
+        // blocked thread can; that is part of the risk the policy documents for it.
         const std::uint64_t        deadline = now_ms() + o.freeze_timeout_ms;
         std::expected<void, error> result {};
         bool                       frozen = false;
