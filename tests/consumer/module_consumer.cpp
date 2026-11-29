@@ -3,6 +3,7 @@
 #include <expected>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 #include <safetyhook-ng/config.hpp>
@@ -41,6 +42,7 @@ namespace {
 
     static_assert(shng::threads::thread_policy<direct_threads>);
     static_assert(sizeof(shng::x86::xmm) == 16);
+    static_assert(std::is_nothrow_move_constructible_v<shng::call_site_hook<int(int, int)>>);
 #ifdef SHNG_ARCH_X64
     static_assert(shng::patch::patch_policy<shng::patch::abs_only>);
 #endif

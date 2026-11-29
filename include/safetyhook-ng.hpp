@@ -1,6 +1,7 @@
 #pragma once
 
 #include <safetyhook-ng/batch.hpp>
+#include <safetyhook-ng/call_site_hook.hpp>
 #include <safetyhook-ng/config.hpp>
 #include <safetyhook-ng/context.hpp>
 #include <safetyhook-ng/easy.hpp>

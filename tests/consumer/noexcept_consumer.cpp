@@ -45,8 +45,8 @@ namespace {
 
     auto mid_noop(shng::context & /*ctx*/) -> void {}
 
-    // Never called: forces the typed vm_hook and pointer_hook members and the callable overloads to
-    // compile.
+    // Never called: forces the typed vm_hook, pointer_hook and call_site_hook members and the
+    // callable overloads to compile.
     [[maybe_unused]] auto instantiate_only(void *target, widget *object, int (**slot)(int, int))
         -> bool {
         auto vmt = shng::vmt_hook<custom_policies>::create(object);
@@ -61,7 +61,12 @@ namespace {
         if (ph && (ph->original() == nullptr || !ph->disable() || !ph->enable())) {
             return false;
         }
-        return vm.has_value() && mh.has_value() && mc.has_value() && ph.has_value();
+        auto cs = shng::call_site_hook<int(int, int), custom_policies>::create(target, &add_hooked);
+        if (cs && (cs->original() == nullptr || !cs->disable() || !cs->enable())) {
+            return false;
+        }
+        return vm.has_value() && mh.has_value() && mc.has_value() && ph.has_value() &&
+               cs.has_value();
     }
 } // namespace
 
@@ -75,6 +80,8 @@ template class shng::batch<>;
 template class shng::batch<custom_policies>;
 template class shng::pointer_hook<int(int, int)>;
 template class shng::pointer_hook<int(int, int), custom_policies>;
+template class shng::call_site_hook<int(int, int)>;
+template class shng::call_site_hook<int(int, int), custom_policies>;
 
 auto main() -> int {
     auto hook = shng::inline_hook<int(int, int), custom_policies>::create(&add, &add_hooked);

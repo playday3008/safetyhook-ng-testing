@@ -41,6 +41,12 @@ export namespace shng {
     using shng::with_threads;
 } // namespace shng
 
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+export namespace shng {
+    using shng::call_site_hook;
+} // namespace shng
+#endif
+
 export namespace shng::x86 {
     using shng::x86::xmm;
 #ifdef SHNG_ARCH_X64
