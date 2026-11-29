@@ -410,6 +410,30 @@ TEST_CASE("arm64 inline plan puts a BTI c pad in place of PACIASP or PACIBSP", "
     }
 }
 
+TEST_CASE("arm64 rel32 keeps the trampoline in B reach of relocated branch targets", "[arm64]") {
+    // Every relocated branch then keeps a form without x16, which may be live inside the
+    // function.
+    SECTION("B 96 MiB ahead") {
+        constexpr std::uintptr_t to   = k_target + 0x0600'0000;
+        const auto               code = le({*arm64::encode_b(k_target, to), k_ret43[4]});
+        const auto               a    = analyze(jump_form::rel32, false, code);
+        // Thunk 16, BTI 4, the branch at its widest 20, B back 4.
+        REQUIRE(a.trampoline_size == 44);
+        constexpr std::uintptr_t reach = (std::uintptr_t {1} << 27) - 44;
+        CHECK(a.trampoline_range.lo == to - reach);
+        CHECK(a.trampoline_range.hi == k_target + reach);
+    }
+    SECTION("B.NE 512 KiB back") {
+        constexpr std::uintptr_t to   = k_target - 0x8'0000;
+        const auto               code = le({0x54C0'0001U, k_ret43[4]});
+        const auto               a    = analyze(jump_form::rel32, false, code);
+        REQUIRE(a.insns[0].target == to);
+        constexpr std::uintptr_t reach = (std::uintptr_t {1} << 27) - 44;
+        CHECK(a.trampoline_range.lo == k_target + 4 - reach);
+        CHECK(a.trampoline_range.hi == to + reach);
+    }
+}
+
 TEST_CASE("arm64 thunk literal sits at +8", "[arm64]") {
     // The EAT and call-site thunks retarget with one aligned 8-byte store at +8.
     constexpr std::uintptr_t to    = 0x1234'5678;

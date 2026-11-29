@@ -123,6 +123,18 @@ namespace shng::detail::arm64 {
             std::span<std::uint8_t> out_;
             std::size_t             off_ {};
         };
+        /// Narrows a.trampoline_range so that every trampoline address is within `reach` of
+        /// the target of each B and conditional branch among the stolen instructions. Their
+        /// relocated copies then keep a form without x16, which may be live inside the function.
+        auto narrow_to_branch_targets(inline_analysis &a, std::uintptr_t reach) -> void {
+            for (const auto &i : std::span {a.insns}.first(a.insn_count)) {
+                if (i.kind == kind::rel_jump || i.kind == kind::cond_jump) {
+                    const auto r          = alloc::range_around(i.target, i.target, reach);
+                    a.trampoline_range.lo = std::max(a.trampoline_range.lo, r.lo);
+                    a.trampoline_range.hi = std::min(a.trampoline_range.hi, r.hi);
+                }
+            }
+        }
     } // namespace
 
     auto analyze(std::uintptr_t                target,
@@ -191,7 +203,9 @@ namespace shng::detail::arm64 {
         if (form == jump_form::rel32) {
             // Thunk to a destination out of B reach of the target, and the B back.
             size += k_abs_branch_size + k_insn_size;
-            out.trampoline_range = alloc::range_around(from, from + covered, k_b26_reach - size);
+            const std::uintptr_t reach = k_b26_reach - size;
+            out.trampoline_range       = alloc::range_around(from, from + covered, reach);
+            narrow_to_branch_targets(out, reach);
         } else {
             // Jump back through x16 if the trampoline ends up out of B reach.
             size += k_abs_branch_size;
