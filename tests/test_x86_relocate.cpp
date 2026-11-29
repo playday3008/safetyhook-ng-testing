@@ -212,14 +212,14 @@ TEST_CASE("internal branch into stolen range is retargeted", "[x86]") {
         CHECK(out[1].target == dest);
     }
     SECTION("call to a later stolen instruction") {
-        const std::uint8_t in[] = {0xE8, 0x00, 0x00, 0x00, 0x00, 0x90};
+        const std::uint8_t in[] = {0x90, 0xE8, 0x01, 0x00, 0x00, 0x00, 0x90, 0x90};
         const auto         ins  = decode_all(k_a, in);
         const auto         r    = x86::relocate(ins, dest);
         REQUIRE(r.has_value());
         const auto out = output(*r, dest);
-        REQUIRE(out.size() == 2);
-        CHECK(out[0].kind == kind::rel_call);
-        CHECK(out[0].target == out[1].address);
+        REQUIRE(out.size() == 4);
+        CHECK(out[1].kind == kind::rel_call);
+        CHECK(out[1].target == out[3].address);
     }
     SECTION("target exactly at the end stays external") {
         const std::uint8_t in[] = {0x74, 0x01, 0x90};
@@ -229,6 +229,29 @@ TEST_CASE("internal branch into stolen range is retargeted", "[x86]") {
         const auto out = output(*r, dest);
         REQUIRE(out.size() == 2);
         CHECK(out[0].target == k_a + 3);
+    }
+}
+
+TEST_CASE("call $+5 relocation", "[x86]") {
+    constexpr std::uintptr_t dest = k_a + 0x1000;
+    // call $+5; pop ebx, with the pop stolen and with the pop at end
+    const std::uint8_t with_pop[] = {0xE8, 0x00, 0x00, 0x00, 0x00, 0x5B};
+    for (const auto bytes : {std::span<const std::uint8_t> {with_pop},
+                             std::span<const std::uint8_t> {with_pop}.first(5)}) {
+        CAPTURE(bytes.size());
+        const auto ins = decode_all(k_a, bytes);
+        const auto r   = x86::relocate(ins, dest);
+        REQUIRE(r.has_value());
+        const auto out = output(*r, dest);
+        REQUIRE(out.size() == ins.size());
+#if defined(SHNG_ARCH_X64)
+        CHECK(out[0].kind == kind::rel_call);
+        CHECK(out[0].target == (ins.size() == 2 ? dest + 5 : k_a + 5));
+#else
+        CHECK(std::vector<std::uint8_t>(r->code.begin(), r->code.begin() + 5) ==
+              std::vector<std::uint8_t> {0x68, 0x05, 0x00, 0x00, 0x10});
+        CHECK(r->size == bytes.size());
+#endif
     }
 }
 
@@ -297,17 +320,25 @@ TEST_CASE("relocate input limits", "[x86]") {
 }
 
 #if defined(SHNG_ARCH_X86)
-TEST_CASE("rel16 branches are rejected", "[x86]") {
-    // 66 E9 rel16, 66 E8 rel16, 66 0F 84 rel16
-    const std::uint8_t jmp[]  = {0x90, 0x66, 0xE9, 0x00, 0x01};
-    const std::uint8_t call[] = {0x90, 0x66, 0xE8, 0x00, 0x02};
-    const std::uint8_t jcc[]  = {0x90, 0x66, 0x0F, 0x84, 0x00, 0x03};
+TEST_CASE("66-prefixed branches are rejected", "[x86]") {
+    // 66 E9 rel16, 66 E8 rel16, 66 0F 84 rel16, 66 EB rel8, 66 74 rel8, 3E 66 74 rel8
+    const std::uint8_t jmp[]      = {0x90, 0x66, 0xE9, 0x00, 0x01};
+    const std::uint8_t call[]     = {0x90, 0x66, 0xE8, 0x00, 0x02};
+    const std::uint8_t jcc[]      = {0x90, 0x66, 0x0F, 0x84, 0x00, 0x03};
+    const std::uint8_t jmp8[]     = {0x90, 0x66, 0xEB, 0x02};
+    const std::uint8_t jcc8[]     = {0x90, 0x66, 0x74, 0x02};
+    const std::uint8_t hint_jcc[] = {0x90, 0x3E, 0x66, 0x74, 0x02};
     for (const auto bytes : {std::span<const std::uint8_t> {jmp},
                              std::span<const std::uint8_t> {call},
-                             std::span<const std::uint8_t> {jcc}}) {
+                             std::span<const std::uint8_t> {jcc},
+                             std::span<const std::uint8_t> {jmp8},
+                             std::span<const std::uint8_t> {jcc8},
+                             std::span<const std::uint8_t> {hint_jcc}}) {
+        CAPTURE(bytes.size(), bytes[2]);
         const auto ins = decode_all(k_a, bytes);
         REQUIRE(ins.size() == 2);
-        REQUIRE(ins[1].imm_size == 2);
+        REQUIRE((ins[1].kind == kind::rel_jump || ins[1].kind == kind::rel_call ||
+                 ins[1].kind == kind::cond_jump));
         const auto r = x86::relocate(ins, k_a + 0x2000);
         REQUIRE_FALSE(r.has_value());
         CHECK(r.error().code == shng::errc::unsupported_instruction);
@@ -505,12 +536,18 @@ TEST_CASE("relocated output size limit", "[x86]") {
 namespace {
     /// Copies `code` into a fresh executable buffer at offset 0, relocates its first
     /// `stolen` instructions to offset 0x100, overwrites the originals with int3 and
-    /// calls the copy.
-    auto run_relocated(std::span<const std::uint8_t> code, std::size_t stolen) -> int {
+    /// calls the copy, which jumps back after the stolen range. `base_out` receives the buffer
+    /// address.
+    auto run_relocated(std::span<const std::uint8_t> code,
+                       std::size_t                   stolen,
+                       std::uintptr_t               *base_out = nullptr) -> int {
         std::vector<std::uint8_t> image(0x200, 0xCC);
         std::memcpy(image.data(), code.data(), code.size());
         auto buf = shng::test::make_code(image);
         REQUIRE(buf.address() != 0);
+        if (base_out != nullptr) {
+            *base_out = buf.address();
+        }
         auto d = decode::decoder::open(decode::native_isa());
         REQUIRE(d.has_value());
         std::vector<insn> ins;
@@ -526,6 +563,9 @@ namespace {
         REQUIRE(r.has_value());
         auto *base = reinterpret_cast<std::uint8_t *>(buf.address());
         std::memcpy(base + 0x100, r->code.data(), r->size);
+        const auto back = x86::encode_jmp_rel32(dest + r->size, buf.address() + end);
+        REQUIRE(back.has_value());
+        std::memcpy(base + 0x100 + r->size, back->data(), back->size());
         std::memset(base, 0xCC, end);
         shng::os::flush_icache(buf.address(), image.size());
         return reinterpret_cast<int (*)()>(dest)();
@@ -554,6 +594,21 @@ TEST_CASE("relocated code executes", "[x86]") {
         const std::uint8_t code[] =
             {0xE8, 0x02, 0x00, 0x00, 0x00, 0xC3, 0xCC, 0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3};
         CHECK(run_relocated(code, 2) == 7);
+    }
+    SECTION("call $+5; pop ebx") {
+        // push ebx; call $+5; pop ebx; mov eax, ebx; pop ebx; ret
+        const std::uint8_t code[] =
+            {0x53, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x5B, 0x89, 0xD8, 0x5B, 0xC3};
+        for (const std::size_t stolen : {std::size_t {6}, std::size_t {3}, std::size_t {2}}) {
+            CAPTURE(stolen);
+            std::uintptr_t base = 0;
+            const auto     got  = static_cast<std::uint32_t>(run_relocated(code, stolen, &base));
+#if defined(SHNG_ARCH_X64)
+            CHECK(got == static_cast<std::uint32_t>(base + 0x100 + 6));
+#else
+            CHECK(got == static_cast<std::uint32_t>(base + 6));
+#endif
+        }
     }
 #if defined(SHNG_ARCH_X64)
     SECTION("rip-relative load") {

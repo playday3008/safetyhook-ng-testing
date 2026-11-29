@@ -29,6 +29,8 @@ namespace shng::detail::x86 {
 #else
             /// `call` to a get_pc_thunk, replaced by `mov r32, original return address`.
             pc_thunk,
+            /// `call $+5`, replaced by `push <original return address>`.
+            push_ret,
 #endif
         };
 
@@ -52,6 +54,33 @@ namespace shng::detail::x86 {
 #else
         // B8+r imm32
         constexpr std::size_t k_mov_imm32_size = 5;
+        // 68 imm32
+        constexpr std::size_t k_push_imm32_size = 5;
+
+        /// True if the legacy prefixes of `i` include 66 (operand size), which makes a branch
+        /// truncate EIP to 16 bits.
+        auto has_operand_size_prefix(const insn &i) -> bool {
+            for (std::size_t n = 0; n < i.length; ++n) {
+                switch (i.bytes[n]) {
+                    case 0x66:
+                        return true;
+                    case 0x26:
+                    case 0x2E:
+                    case 0x36:
+                    case 0x3E:
+                    case 0x64:
+                    case 0x65:
+                    case 0x67:
+                    case 0xF0:
+                    case 0xF2:
+                    case 0xF3:
+                        continue;
+                    default:
+                        return false;
+                }
+            }
+            return false;
+        }
 
         /// Register r if `target` starts with `mov r32, [esp]; ret` (8B /r, SIB 24; C3), the body
         /// of a get_pc_thunk. The 16 bytes at `target` must be readable before they are inspected.
@@ -104,6 +133,8 @@ namespace shng::detail::x86 {
 #else
                 case form::pc_thunk:
                     return k_mov_imm32_size;
+                case form::push_ret:
+                    return k_push_imm32_size;
 #endif
             }
             return 0;
@@ -168,11 +199,17 @@ namespace shng::detail::x86 {
             slot                &s    = slots[n];
             const std::uintptr_t here = dest + size;
 
-            // rel16 (66-prefixed, x86_32 only) truncates EIP and pushes a 16-bit return address.
+            // A 66-prefixed branch (rel16, or rel8 with 16-bit operand size, x86_32 only)
+            // truncates EIP and a 66-prefixed call pushes a 16-bit return address.
             if (i.kind == kind::loop_like || i.kind == kind::unsupported ||
                 (is_branch(i.kind) && i.imm_size == 2)) {
                 return make_error(errc::unsupported_instruction, i.address);
             }
+#if !defined(SHNG_ARCH_X64)
+            if (is_branch(i.kind) && has_operand_size_prefix(i)) {
+                return make_error(errc::unsupported_instruction, i.address);
+            }
+#endif
 
             bool internal = false;
             if (is_branch(i.kind) && i.target >= begin && i.target < end) {
@@ -213,7 +250,10 @@ namespace shng::detail::x86 {
                         s.shape = form::call_abs;
                     }
 #else
-                    if (const auto reg = pc_thunk_register(i.target)) {
+                    // call $+5; pop r32 reads the return address as the PIC base.
+                    if (i.target == i.address + i.length) {
+                        s.shape = form::push_ret;
+                    } else if (const auto reg = pc_thunk_register(i.target)) {
                         s.shape = form::pc_thunk;
                         s.reg   = *reg;
                     }
@@ -302,6 +342,10 @@ namespace shng::detail::x86 {
 #else
                 case form::pc_thunk:
                     w.u8(static_cast<std::uint8_t>(0xB8 + s.reg));
+                    w.u32(static_cast<std::uint32_t>(i.address + i.length));
+                    break;
+                case form::push_ret:
+                    w.u8(0x68);
                     w.u32(static_cast<std::uint32_t>(i.address + i.length));
                     break;
 #endif
