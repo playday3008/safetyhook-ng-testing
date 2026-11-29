@@ -1,5 +1,6 @@
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 #include <algorithm>
 #include <array>
@@ -20,6 +21,7 @@ namespace shng::detail {
     namespace {
         using nt_status   = long;
         using nt_yield_fn = nt_status(NTAPI *)();
+        using rtl_qpc_fn  = BOOLEAN(NTAPI *)(LARGE_INTEGER *);
         using protect_fn  = auto (*)(std::uintptr_t, std::size_t, os::access)
             -> std::expected<memory::restore_token, error>;
         using restore_fn = void (*)(const memory::restore_token &);
@@ -41,6 +43,8 @@ namespace shng::detail {
             restore_fn                       restore {};
             DWORD                            installer {};
             section                         *prev {};
+            /// Performance counter just before the first page was trapped.
+            LONGLONG trapped_at {};
             /// Set once `fn` has returned and the pages are restored.
             std::atomic<bool> done {false};
             /// Whether `fn` succeeded; written before `done`.
@@ -55,16 +59,35 @@ namespace shng::detail {
         constinit std::atomic<section *> g_top {nullptr};
         /// Threads walking g_top in the handler before they have registered as users.
         constinit std::atomic<std::uint32_t> g_walkers {0};
-        /// The handler, registered by the first trap and never removed. Guarded by the freeze
-        /// lock.
+        /// The handler, registered by the first trap and removed only by teardown(). Guarded by
+        /// the freeze lock.
         constinit void *g_handler {nullptr};
+        /// Whether teardown() is registered with atexit. Guarded by the freeze lock.
+        constinit bool g_teardown_registered {false};
+        /// Set by teardown(); every later trap runs as win_suspend_all instead.
+        constinit std::atomic<bool> g_torn_down {false};
+#if defined(SHNG_ARCH_X86)
+        /// 1 if DEP is on for this process, 0 if off, -1 until checked.
+        constinit std::atomic<int> g_dep {-1};
+#endif
 
         constinit std::atomic<void *> g_nt_yield {nullptr};
+        constinit std::atomic<void *> g_rtl_qpc {nullptr};
+
+        /// Longest time, in performance counter ticks, from trapping a section's pages to a
+        /// thread finding the section in the handler, over every trap so far. It bounds how long
+        /// this system takes to dispatch a fault.
+        constinit std::atomic<LONGLONG> g_max_delay {0};
 
         constexpr unsigned k_spins_per_yield = 64;
 
-        /// How long a finished trap stays visible to the handler after the last thread arrived.
-        constexpr LONGLONG k_grace_us = 200;
+        /// A finished trap stays visible to the handler for k_grace_factor times the longest
+        /// dispatch delay seen, clamped to [k_min_grace_us, k_max_grace_us], after the last
+        /// thread arrived. The floor covers the first traps of a process, before a delay has
+        /// been seen; wine was measured dispatching faults in over 400 us.
+        constexpr LONGLONG k_grace_factor = 4;
+        constexpr LONGLONG k_min_grace_us = 1000;
+        constexpr LONGLONG k_max_grace_us = 10'000;
 
         class freeze_guard {
           public:
@@ -84,16 +107,31 @@ namespace shng::detail {
 #endif
         }
 
-        auto nt_yield_ptr() -> nt_yield_fn {
-            void *p = g_nt_yield.load(std::memory_order_acquire);
+        auto resolve(std::atomic<void *> &slot, const char *name) -> void * {
+            void *p = slot.load(std::memory_order_acquire);
             if (p == nullptr) {
                 HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
                 if (ntdll != nullptr) {
-                    p = reinterpret_cast<void *>(GetProcAddress(ntdll, "NtYieldExecution"));
-                    g_nt_yield.store(p, std::memory_order_release);
+                    p = reinterpret_cast<void *>(GetProcAddress(ntdll, name));
+                    slot.store(p, std::memory_order_release);
                 }
             }
-            return reinterpret_cast<nt_yield_fn>(p);
+            return p;
+        }
+
+        /// Records how long the calling thread's fault took to reach the handler, at most.
+        /// Reads the counter through ntdll, so the handler runs no code outside ntdll and this
+        /// module.
+        void note_delay(const section &s) {
+            const auto    qpc = reinterpret_cast<rtl_qpc_fn>(g_rtl_qpc.load());
+            LARGE_INTEGER now {};
+            if (qpc == nullptr || qpc(&now) == 0) {
+                return;
+            }
+            const LONGLONG delay = now.QuadPart - s.trapped_at;
+            LONGLONG       seen  = g_max_delay.load();
+            while (delay > seen && !g_max_delay.compare_exchange_weak(seen, delay)) {
+            }
         }
 
         auto find_page(const section &s, std::uintptr_t address) -> page * {
@@ -168,6 +206,7 @@ namespace shng::detail {
             }
             s->users.fetch_add(1);
             s->arrivals.fetch_add(1);
+            note_delay(*s);
             g_walkers.fetch_sub(1);
 
             if (current_thread_id() == s->installer) {
@@ -284,13 +323,62 @@ namespace shng::detail {
             }
         }
 
-        /// Removing the handler when the last trap ends would turn a late arrival (see
-        /// retry_if_executable) into an unhandled fault, so it stays registered.
-        auto ensure_handler() -> bool {
-            if (g_handler == nullptr) {
-                g_handler = AddVectoredExceptionHandler(1, &on_exception);
+        /// Runs from this module's atexit table: at process exit, or at DLL_PROCESS_DETACH when
+        /// the module holding the library is unloaded, where a handler left behind would point
+        /// into freed code. It does not take the freeze lock, since at process exit the other
+        /// threads are already gone and one of them may have died holding it.
+        void teardown() {
+            g_torn_down.store(true);
+            if (g_handler != nullptr) {
+                RemoveVectoredExceptionHandler(g_handler);
+                g_handler = nullptr;
             }
+        }
+
+        /// Removing the handler when a trap ends would turn a late arrival (see
+        /// retry_if_executable) into an unhandled fault, so it stays registered until teardown.
+        /// teardown is registered first, so the handler can never outlive this module.
+        auto ensure_handler() -> bool {
+            if (g_handler != nullptr) {
+                return true;
+            }
+            if (!g_teardown_registered) {
+                if (std::atexit(&teardown) != 0) {
+                    return false;
+                }
+                g_teardown_registered = true;
+            }
+            g_handler = AddVectoredExceptionHandler(1, &on_exception);
             return g_handler != nullptr;
+        }
+
+        /// Whether a page without execute access really cannot run code. Always true on x64. A
+        /// 32-bit process may run without DEP, where PAGE_READWRITE still executes and a trap
+        /// would catch nothing. Checked once.
+        auto dep_enforced() -> bool {
+#if defined(SHNG_ARCH_X86)
+            int v = g_dep.load(std::memory_order_acquire);
+            if (v < 0) {
+                using get_dep_fn          = BOOL(WINAPI *)(HANDLE, LPDWORD, PBOOL);
+                constexpr DWORD k_enabled = 0x1; // PROCESS_DEP_ENABLE
+                HMODULE         kernel32  = GetModuleHandleW(L"kernel32.dll");
+                get_dep_fn      get_dep   = nullptr;
+                if (kernel32 != nullptr) {
+                    get_dep = reinterpret_cast<get_dep_fn>(
+                        GetProcAddress(kernel32, "GetProcessDEPPolicy"));
+                }
+                DWORD      flags     = 0;
+                BOOL       permanent = FALSE;
+                const bool on        = get_dep != nullptr &&
+                                       get_dep(GetCurrentProcess(), &flags, &permanent) != 0 &&
+                                       (flags & k_enabled) != 0;
+                v                    = on ? 1 : 0;
+                g_dep.store(v, std::memory_order_release);
+            }
+            return v == 1;
+#else
+            return true;
+#endif
         }
 
         auto ticks_now() -> LONGLONG {
@@ -299,26 +387,24 @@ namespace shng::detail {
             return t.QuadPart;
         }
 
-        /// Waits until no thread has found `s` in the handler for k_grace_us, and, if
-        /// `drained`, until none is still inside it.
-        ///
-        /// A fault is dispatched some time after it happens: under wine the fault path even waits
-        /// on the lock NtProtectVirtualMemory holds. Before `fn`, this lets threads that faulted
-        /// on the fresh traps reach the handler; otherwise the page could already be executable
-        /// again, inside the memory policy's write, when their fault is looked at, and the system
-        /// would retry it as spurious and let them run into the bytes being written. After `fn`,
-        /// it keeps the finished section visible so late arrivals are remapped by the trap they
-        /// faulted in.
-        void settle(const section &s, bool drained) {
+        /// Keeps a finished section linked until no thread has found it for a grace period and
+        /// none is still inside it. A fault is dispatched some time after it happens (under wine
+        /// the fault path even waits on the lock NtProtectVirtualMemory holds), so a thread that
+        /// faulted just before the pages were restored is still remapped by the trap it faulted
+        /// in. The grace follows the dispatch delays this process has shown, so it stays short
+        /// where faults are dispatched quickly.
+        void linger(const section &s) {
             LARGE_INTEGER freq {};
             QueryPerformanceFrequency(&freq);
-            const LONGLONG grace = freq.QuadPart * k_grace_us / 1'000'000;
+            const LONGLONG lo    = freq.QuadPart * k_min_grace_us / 1'000'000;
+            const LONGLONG hi    = freq.QuadPart * k_max_grace_us / 1'000'000;
+            const LONGLONG grace = std::clamp(g_max_delay.load() * k_grace_factor, lo, hi);
             std::uint32_t  seen  = s.arrivals.load();
             LONGLONG       quiet = ticks_now();
             for (;;) {
                 const std::uint32_t now_seen = s.arrivals.load();
                 const LONGLONG      now      = ticks_now();
-                if (now_seen != seen || (drained && s.users.load() != 0)) {
+                if (now_seen != seen || s.users.load() != 0) {
                     seen  = now_seen;
                     quiet = now;
                 } else if (now - quiet >= grace) {
@@ -331,12 +417,16 @@ namespace shng::detail {
 
     auto win_trap_run(std::span<const threads::ip_map>           maps,
                       function_ref<std::expected<void, error>()> fn,
-                      const options & /*o*/,
-                      protect_fn protect,
+                      const options                             &o,
+                      protect_fn                                 protect,
                       restore_fn restore) -> std::expected<void, error> {
+        if (g_torn_down.load() || !dep_enforced()) {
+            return win_suspend_all_run(maps, fn, o, threads::enumerator::nt_get_next_thread);
+        }
         const std::size_t page_size = os::info().page_size;
         const auto        mask      = ~static_cast<std::uintptr_t>(page_size - 1);
-        nt_yield_ptr();
+        resolve(g_nt_yield, "NtYieldExecution");
+        resolve(g_rtl_qpc, "RtlQueryPerformanceCounter");
         const exclusions ex {.modules = {GetModuleHandleW(L"ntdll.dll"),
                                          module_of(reinterpret_cast<const void *>(&on_exception)),
                                          module_of(reinterpret_cast<const void *>(restore))}};
@@ -355,12 +445,13 @@ namespace shng::detail {
         }
 
         section s;
-        s.maps      = maps;
-        s.pages     = pages;
-        s.page_mask = mask;
-        s.restore   = restore;
-        s.installer = GetCurrentThreadId();
-        s.prev      = g_top.load();
+        s.maps       = maps;
+        s.pages      = pages;
+        s.page_mask  = mask;
+        s.restore    = restore;
+        s.installer  = GetCurrentThreadId();
+        s.prev       = g_top.load();
+        s.trapped_at = ticks_now();
         g_top.store(&s);
 
         std::expected<void, error> result {};
@@ -374,13 +465,12 @@ namespace shng::detail {
             p.trapped = true;
         }
         if (result) {
-            settle(s, false);
             result = fn();
         }
         s.ok = result.has_value();
         restore_pages(s);
         s.done.store(true, std::memory_order_release);
-        settle(s, true);
+        linger(s);
 
         // Unlink, then wait out every thread that may still read the section.
         g_top.store(s.prev);

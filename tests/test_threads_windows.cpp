@@ -165,6 +165,16 @@ namespace {
     /// Returns 5. Placed on the target's page and called from inside the freeze.
     constexpr std::array<std::uint8_t, 6> k_ret5 {0xB8, 0x05, 0x00, 0x00, 0x00, 0xC3};
 
+    /// True if an exception raised now reaches the frame that raised it.
+    auto raise_is_handled() -> bool {
+        __try {
+            RaiseException(0xE0000001U, 0, 0, nullptr);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return true;
+        }
+        return false;
+    }
+
     /// The default memory policy, except that every write first calls `helper`.
     struct helper_calling_memory : default_policies::memory {
         static inline int (*helper)()   = nullptr;
@@ -237,7 +247,7 @@ TEMPLATE_TEST_CASE("ip inside stolen bytes is moved to trampoline",
     REQUIRE(spinning);
     // ip_of suspended the worker; under wine it takes a while to run again after ResumeThread,
     // and win_trap only catches threads that run while the pages are trapped.
-    std::this_thread::sleep_for(50ms);
+    std::this_thread::sleep_for(100ms);
 
     auto hook = inline_hook<spin_fn, with<TestType>>::create(target, &spin_seven);
     // Unhooking would move the worker back, so only the enable path is exercised here.
@@ -352,4 +362,16 @@ TEMPLATE_TEST_CASE("concurrent installs from two threads",
     }
     CHECK(ok[0].load() == 100);
     CHECK(ok[1].load() == 100);
+}
+
+TEST_CASE("unloading a module that used win_trap removes its handler - threads", "[threads]") {
+    HMODULE dll = LoadLibraryW(L"safetyhook-ng.trap_unload.dll");
+    REQUIRE(dll != nullptr);
+    auto *trap_once = reinterpret_cast<int (*)()>(GetProcAddress(dll, "shng_test_trap_once"));
+    REQUIRE(trap_once != nullptr);
+    CHECK(trap_once() == 0);
+    REQUIRE(FreeLibrary(dll) != 0);
+
+    // A handler left behind points into the unloaded image, so this would crash.
+    CHECK(raise_is_handled());
 }

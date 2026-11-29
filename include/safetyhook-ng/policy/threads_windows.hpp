@@ -58,9 +58,16 @@ namespace shng::threads {
     /// Only threads that execute on a trapped page during the freeze are caught: a thread that
     /// stays descheduled with its instruction pointer inside the patched bytes is not remapped.
     /// Pages of ntdll, of the module holding this library and of the module holding the memory
-    /// policy are never trapped, since the fault path runs their code. The vectored handler is
-    /// registered by the first trap and stays registered, because a thread that faulted during a
-    /// trap can reach it after the trap has ended. Waits for and holds the freeze lock.
+    /// policy are never trapped, since the fault path runs their code. Waits for and holds the
+    /// freeze lock.
+    ///
+    /// The vectored handler is registered by the first trap and stays registered, because a
+    /// thread that faulted during a trap can reach it after the trap has ended. The first trap
+    /// also registers an atexit function that removes it, which runs at process exit or, when
+    /// the library is linked into a DLL, when that DLL is unloaded. Every trap after that runs
+    /// as win_suspend_all, so a static hook destroyed later still freezes threads without
+    /// registering a handler again. A 32-bit process running without DEP, where a
+    /// non-executable page still executes, also gets win_suspend_all.
     struct win_trap {
         template<memory::memory_policy M>
         static auto run_frozen(std::span<const ip_map>                            maps,
