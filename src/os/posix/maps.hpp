@@ -56,6 +56,8 @@ namespace shng::detail::maps {
     /// the emulator's host mappings, where guest code is not executable. /proc/thread-self
     /// needs Linux 3.17.
     inline constexpr sources k_maps {.self = "/proc/self/maps", .thread = "/proc/thread-self/maps"};
+    inline constexpr sources k_smaps {.self   = "/proc/self/smaps",
+                                      .thread = "/proc/thread-self/smaps"};
 
     /// Describes the mapping that contains `address`, merged with neighbouring mappings that
     /// touch it and share its protection, or the gap around `address` as a free region.
@@ -66,4 +68,19 @@ namespace shng::detail::maps {
     /// The end of the highest mapping of the process, or 0 if it lists none. Reads the maps
     /// file as find() does.
     auto highest_end() -> std::expected<std::uintptr_t, error>;
+
+    /// Whether the mapping that contains an address has the AArch64 BTI guard (PROT_BTI, listed
+    /// as `bt` in the VmFlags of /proc/<pid>/smaps), and the end of the run of touching mappings
+    /// that all have it or all lack it.
+    struct guard_run {
+        bool           guarded;
+        std::uintptr_t end;
+    };
+
+    /// The guard_run at `address`, streamed from the smaps file as find() streams the maps file.
+    /// An address in no mapping, or a kernel without smaps (CONFIG_PROC_PAGE_MONITOR=n), gives
+    /// an unguarded run that never ends. qemu-user lists no `bt` flag, so under it every
+    /// mapping reads unguarded.
+    auto bti_guard(std::uintptr_t address, const sources &from = k_smaps)
+        -> std::expected<guard_run, error>;
 } // namespace shng::detail::maps

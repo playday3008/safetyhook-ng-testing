@@ -29,6 +29,18 @@ namespace shng::memory {
     namespace {
         static_assert(sizeof(off_t) >= sizeof(std::uintptr_t));
 
+#ifdef SHNG_ARCH_ARM64
+#    ifdef PROT_BTI
+        constexpr int k_prot_bti = PROT_BTI;
+#    else
+        // <asm/mman.h> on AArch64; older libc headers lack it.
+        constexpr int k_prot_bti = 0x10;
+#    endif
+#else
+        // No guard bit to keep elsewhere.
+        constexpr int k_prot_bti = 0;
+#endif
+
         /// Changes protection; returns 0 or an errno value.
         using mprotect_fn = int (*)(std::uintptr_t, std::size_t, int);
 
@@ -93,6 +105,10 @@ namespace shng::memory {
             }
         }
 
+        /// Records each run of the range with its protection, then applies `prot` run by run.
+        /// On AArch64 a run of executable pages with the BTI guard keeps PROT_BTI in both, since
+        /// mprotect without it clears the guard and /proc/self/maps does not show it; such runs
+        /// are split where the guard changes.
         template<mprotect_fn Mprotect>
         auto protect_with(std::uintptr_t address, std::size_t size, os::access prot)
             -> std::expected<restore_token, error> {
@@ -112,25 +128,41 @@ namespace shng::memory {
                 if (token.count == token.entries.size()) {
                     return make_error(errc::failed_to_protect, cur);
                 }
-                const auto run_end = std::min(r->base + r->size, end);
+                auto run_end = std::min(r->base + r->size, end);
+                int  native  = shng::detail::to_prot(r->prot);
+                if (k_prot_bti != 0 && os::has(r->prot, os::access::execute)) {
+                    const auto g = shng::detail::maps::bti_guard(cur);
+                    if (!g) {
+                        return std::unexpected(g.error());
+                    }
+                    run_end = std::min(run_end, g->end);
+                    if (g->guarded) {
+                        native |= k_prot_bti;
+                    }
+                }
                 // Index bounded by the loop or capacity guard.
                 // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                 token.entries[token.count++] = {
                     .base   = cur,
                     .size   = run_end - cur,
-                    .native = static_cast<std::uint32_t>(shng::detail::to_prot(r->prot)),
+                    .native = static_cast<std::uint32_t>(native),
                 };
                 cur = run_end;
             }
 
-            if (start != end) {
-                if (const int e = Mprotect(start, end - start, shng::detail::to_prot(prot));
-                    e != 0) {
-                    // mprotect can fail partway, so undo whatever it already changed.
+            const int to = shng::detail::to_prot(prot);
+            for (std::uint8_t i = 0; i < token.count; ++i) {
+                // Index bounded by the loop or capacity guard.
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                const auto &e = token.entries[i];
+                if (const int err =
+                        Mprotect(e.base, e.size, to | (static_cast<int>(e.native) & k_prot_bti));
+                    err != 0) {
+                    // mprotect can fail partway, after earlier runs changed: put every run back.
                     restore_with<Mprotect>(token);
                     return make_error(errc::failed_to_protect,
-                                      start,
-                                      static_cast<std::uint32_t>(e));
+                                      e.base,
+                                      static_cast<std::uint32_t>(err));
                 }
             }
             return token;

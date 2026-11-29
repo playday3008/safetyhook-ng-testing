@@ -1,6 +1,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -139,6 +140,25 @@ namespace {
         static inline int     next_ = 0;
         std::filesystem::path path_;
     };
+
+    /// One /proc/<pid>/smaps entry for [start, end) with the given VmFlags.
+    auto smaps_entry(std::uintptr_t start, std::uintptr_t end, const std::string &flags)
+        -> std::string {
+        char head[64];
+        std::snprintf(head,
+                      sizeof head,
+                      "%llx-%llx r-xp 00000000 08:01 42",
+                      static_cast<unsigned long long>(start),
+                      static_cast<unsigned long long>(end));
+        return std::string {head} + " /lib/libfake.so\n" +
+               "Size:                  4 kB\n"
+               "KernelPageSize:        4 kB\n"
+               "Rss:                   4 kB\n"
+               "THPeligible:           0\n"
+               "ProtectionKey:         0\n"
+               "VmFlags:" +
+               flags + "\n";
+    }
 } // namespace
 
 TEMPLATE_TEST_CASE("memory policy writes RX code and restores protection",
@@ -375,6 +395,50 @@ TEST_CASE("proc_self_mem prepare opens the descriptor, also after fork", "[memor
     REQUIRE(WEXITSTATUS(status) == 0);
 }
 
+TEST_CASE("smaps parser finds the BTI guard and where it changes", "[memory][os]") {
+    using shng::detail::maps::bti_guard;
+    constexpr auto max = ~std::uintptr_t {0};
+    // A header line longer than the parser's 4 KiB buffer, so an entry spans two reads.
+    std::string text = smaps_entry(0x1000, 0x3000, " rd ex mr mw me bt");
+    text.insert(text.find('\n'), std::string(5000, 'x'));
+    text += smaps_entry(0x3000, 0x4000, " bt rd ex mr me");
+    text += smaps_entry(0x4000, 0x5000, " rd ex mr me");
+    text += smaps_entry(0x5000, 0x6000, " rd ex mr me");
+    text += smaps_entry(0x7000, 0x8000, " rd ex mr me bt");
+    text += smaps_entry(0x8000, 0x9000, " rd ex mr me btx");
+    const temp_file                   file {text};
+    const shng::detail::maps::sources from {.self = file.c_str(), .thread = nullptr};
+
+    const auto at = [&](std::uintptr_t a) -> shng::detail::maps::guard_run {
+        const auto r = bti_guard(a, from);
+        REQUIRE(r.has_value());
+        return *r;
+    };
+    // Touching guarded mappings form one run.
+    CHECK(at(0x1800).guarded);
+    CHECK(at(0x1800).end == 0x4000);
+    CHECK(at(0x3000).end == 0x4000);
+    CHECK_FALSE(at(0x4000).guarded);
+    CHECK(at(0x4000).end == 0x6000);
+    // The run stops at a gap even when the next mapping matches.
+    CHECK(at(0x7000).guarded);
+    CHECK(at(0x7000).end == 0x8000);
+    // Only the whole token counts.
+    CHECK_FALSE(at(0x8000).guarded);
+    // Outside every mapping: unguarded and unbounded.
+    CHECK_FALSE(at(0x6000).guarded);
+    CHECK(at(0x6000).end == max);
+    CHECK(at(0x9000).end == max);
+
+    // A kernel without smaps (CONFIG_PROC_PAGE_MONITOR=n) reports nothing guarded.
+    const shng::detail::maps::sources none {.self   = "/nonexistent/smaps",
+                                            .thread = "/nonexistent/smaps"};
+    const auto                        missing = bti_guard(0x1800, none);
+    REQUIRE(missing.has_value());
+    CHECK_FALSE(missing->guarded);
+    CHECK(missing->end == max);
+}
+
 TEST_CASE("maps falls back to thread-self only when self cannot be opened or reads empty",
           "[memory][os]") {
     using shng::detail::maps::find;
@@ -394,5 +458,68 @@ TEST_CASE("maps falls back to thread-self only when self cannot be opened or rea
     CHECK(dir.error().code == shng::errc::failed_to_query);
     CHECK(dir.error().os_code == EISDIR);
 }
+
+#    ifdef SHNG_ARCH_ARM64
+namespace {
+    constexpr int k_prot_bti = 0x10;
+
+    /// Whether the VmFlags of the mapping holding `a` list `bt`, read independently of the
+    /// library's parser.
+    auto smaps_bt(std::uintptr_t a) -> bool {
+        std::ifstream in("/proc/self/smaps");
+        std::string   line;
+        bool          inside = false;
+        while (std::getline(in, line)) {
+            // Entry headers start with the address range in lower-case hex; field names
+            // start with an upper-case letter.
+            const char c = line.empty() ? ' ' : line[0];
+            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+                char      *rest  = nullptr;
+                const auto start = std::strtoull(line.c_str(), &rest, 16);
+                const auto end   = std::strtoull(rest + 1, nullptr, 16);
+                inside           = start <= a && a < end;
+            } else if (inside && line.starts_with("VmFlags:")) {
+                return (line + " ").find(" bt ") != std::string::npos;
+            }
+        }
+        return false;
+    }
+
+    auto under_qemu() -> bool {
+        const char *v = std::getenv("SHNG_TEST_UNDER_QEMU");
+        return v != nullptr && v[0] == '1';
+    }
+} // namespace
+
+TEMPLATE_TEST_CASE("protect, restore and write keep the BTI guard of a code page",
+                   "[memory]",
+                   SHNG_TEST_MEMORY_POLICIES) {
+    auto code = shng::test::make_code(k_ret);
+    REQUIRE(code.address() != 0);
+    if (::mprotect(reinterpret_cast<void *>(code.address()),
+                   page(),
+                   PROT_READ | PROT_EXEC | k_prot_bti) != 0) {
+        SKIP("this kernel or CPU has no BTI");
+    }
+    if (!smaps_bt(code.address())) {
+        if (under_qemu()) {
+            SKIP("qemu-user enforces PROT_BTI but lists no bt flag in /proc/self/smaps");
+        }
+        FAIL("PROT_BTI is set, but /proc/self/smaps lists no bt flag for the page");
+    }
+
+    REQUIRE(TestType::write(code.address(), k_nop_ret).has_value());
+    CHECK(smaps_bt(code.address()));
+    CHECK(prot_at(code.address()) == rx);
+
+    auto token = TestType::protect(code.address(), page(), rwx);
+    REQUIRE(token.has_value());
+    CHECK(smaps_bt(code.address()));
+    TestType::restore(*token);
+    CHECK(smaps_bt(code.address()));
+    CHECK(prot_at(code.address()) == rx);
+    code.as<void()>()();
+}
+#    endif
 
 #endif

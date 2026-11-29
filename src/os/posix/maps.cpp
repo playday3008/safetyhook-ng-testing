@@ -30,6 +30,10 @@ namespace shng::detail::maps {
             return std::uintptr_t {static_cast<unsigned char>(u | 0x20U)} - 'a' + 10;
         }
 
+        auto is_hex_lower(char c) -> bool {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        }
+
         /// Feeds every byte of `fd` to `step(char)` until it returns false, then closes `fd`.
         /// Reads through a fixed stack buffer, so a line of any length fits.
         template<class Step>
@@ -119,6 +123,105 @@ namespace shng::detail::maps {
                 return std::unexpected {r.error()};
             }
             return lines;
+        }
+
+        struct smaps_entry {
+            std::uintptr_t start {};
+            std::uintptr_t end {};
+            bool           guarded {};
+        };
+
+        /// Calls `fn(const smaps_entry &)` for each entry of the smaps file `fd` until it
+        /// returns false, and returns how many entries it was called for. An entry is reported
+        /// at its VmFlags line, the last one. Closes `fd`.
+        template<class Fn>
+        // One byte-wise state machine; the states share the token and key cursors.
+        // NOLINTNEXTLINE(readability-function-cognitive-complexity)
+        auto scan_smaps(int fd, const Fn &fn) -> std::expected<std::size_t, error> {
+            enum class field : std::uint8_t { line, start, end, key, flags, skip };
+            constexpr std::array<char, 8> k_key {'V', 'm', 'F', 'l', 'a', 'g', 's', ':'};
+
+            std::size_t entries = 0;
+            field       at      = field::line;
+            smaps_entry cur {};
+            std::size_t key = 0;
+            // The last two characters of the current VmFlags token, and its length.
+            std::uint32_t tok     = 0;
+            std::size_t   tok_len = 0;
+            // NOLINTNEXTLINE(readability-function-cognitive-complexity)
+            auto r = stream(fd, [&](char c) -> bool {
+                switch (at) {
+                    case field::line:
+                        // Entry headers start with the range in lower-case hex, field names
+                        // with an upper-case letter.
+                        if (is_hex_lower(c)) {
+                            cur       = {};
+                            cur.start = hex_digit(c);
+                            at        = field::start;
+                        } else if (c == 'V') {
+                            key = 1;
+                            at  = field::key;
+                        } else if (c != '\n') {
+                            at = field::skip;
+                        }
+                        break;
+                    case field::start:
+                        if (c == '-') {
+                            at = field::end;
+                        } else {
+                            cur.start = (cur.start << 4) | hex_digit(c);
+                        }
+                        break;
+                    case field::end:
+                        if (c == ' ') {
+                            at = field::skip;
+                        } else {
+                            cur.end = (cur.end << 4) | hex_digit(c);
+                        }
+                        break;
+                    case field::key:
+                        // Index bounded by the size check below.
+                        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                        if (c == k_key[key]) {
+                            if (++key == k_key.size()) {
+                                at          = field::flags;
+                                tok_len     = 0;
+                                cur.guarded = false;
+                            }
+                        } else {
+                            at = c == '\n' ? field::line : field::skip;
+                        }
+                        break;
+                    case field::flags:
+                        if (c == ' ' || c == '\n') {
+                            if (tok_len == 2 && tok == ((std::uint32_t {'b'} << 8) | 't')) {
+                                cur.guarded = true;
+                            }
+                            tok_len = 0;
+                            if (c == '\n') {
+                                ++entries;
+                                if (!fn(cur)) {
+                                    return false;
+                                }
+                                at = field::line;
+                            }
+                        } else if (tok_len < 3) {
+                            tok = ((tok << 8) | static_cast<unsigned char>(c)) & 0xFFFFU;
+                            ++tok_len;
+                        }
+                        break;
+                    case field::skip:
+                        if (c == '\n') {
+                            at = field::line;
+                        }
+                        break;
+                }
+                return true;
+            });
+            if (!r) {
+                return std::unexpected {r.error()};
+            }
+            return entries;
         }
 
         /// Runs `scan(fd)` on from.self, or on from.thread as maps::sources describes. Returns
@@ -232,5 +335,34 @@ namespace shng::detail::maps {
             return std::unexpected(r.error());
         }
         return end;
+    }
+
+    auto bti_guard(std::uintptr_t address, const sources &from) -> std::expected<guard_run, error> {
+        guard_run  out {.guarded = false, .end = ~std::uintptr_t {0}};
+        bool       inside = false;
+        const auto r      = scan_sources(from, [&](int fd) -> std::expected<std::size_t, error> {
+            return scan_smaps(fd, [&](const smaps_entry &m) -> bool {
+                if (inside) {
+                    if (m.start != out.end || m.guarded != out.guarded) {
+                        return false;
+                    }
+                    out.end = m.end;
+                    return true;
+                }
+                if (m.end <= address) {
+                    return true;
+                }
+                if (m.start > address) {
+                    return false;
+                }
+                out    = {.guarded = m.guarded, .end = m.end};
+                inside = true;
+                return true;
+            });
+        });
+        if (!r) {
+            return std::unexpected {r.error()};
+        }
+        return out;
     }
 } // namespace shng::detail::maps
