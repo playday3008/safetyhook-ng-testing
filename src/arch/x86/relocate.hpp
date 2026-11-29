@@ -26,7 +26,9 @@ namespace shng::detail::x86 {
     /// Relocates `insns`, the contiguous stolen range [first.address, end), so the copy runs at
     /// `dest`. Branches into the stolen range are retargeted to their relocated copy; nothing is
     /// appended after the last instruction (the caller adds the jump back).
-    /// Fails with errc::unsupported_instruction for loop-like and other non-relocatable
+    /// On x86 a `call` to a readable `mov r32, [esp]; ret` (get_pc_thunk) becomes
+    /// `mov r32, <original return address>`, so the PIC base still points at the original code.
+    /// Fails with errc::unsupported_instruction for loop-like, rel16 and other non-relocatable
     /// instructions or for a branch into the middle of a stolen instruction,
     /// errc::ip_relative_out_of_range for a pc-relative operand out of reach, and
     /// errc::not_enough_space if the output exceeds k_max_reloc bytes or 16 instructions.

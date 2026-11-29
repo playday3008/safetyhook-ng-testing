@@ -4,6 +4,7 @@
 
 #include <array>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -296,29 +297,22 @@ TEST_CASE("relocate input limits", "[x86]") {
 }
 
 #if defined(SHNG_ARCH_X86)
-TEST_CASE("rel16 branches become rel32 to the same target", "[x86]") {
+TEST_CASE("rel16 branches are rejected", "[x86]") {
     // 66 E9 rel16, 66 E8 rel16, 66 0F 84 rel16
-    const std::uint8_t in[] =
-        {0x66, 0xE9, 0x00, 0x01, 0x66, 0xE8, 0x00, 0x02, 0x66, 0x0F, 0x84, 0x00, 0x03};
-    const auto ins = decode_all(k_a, in);
-    REQUIRE(ins.size() == 3);
-    for (const auto &i : ins) {
-        REQUIRE(i.imm_size == 2);
+    const std::uint8_t jmp[]  = {0x90, 0x66, 0xE9, 0x00, 0x01};
+    const std::uint8_t call[] = {0x90, 0x66, 0xE8, 0x00, 0x02};
+    const std::uint8_t jcc[]  = {0x90, 0x66, 0x0F, 0x84, 0x00, 0x03};
+    for (const auto bytes : {std::span<const std::uint8_t> {jmp},
+                             std::span<const std::uint8_t> {call},
+                             std::span<const std::uint8_t> {jcc}}) {
+        const auto ins = decode_all(k_a, bytes);
+        REQUIRE(ins.size() == 2);
+        REQUIRE(ins[1].imm_size == 2);
+        const auto r = x86::relocate(ins, k_a + 0x2000);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().code == shng::errc::unsupported_instruction);
+        CHECK(r.error().address == k_a + 1);
     }
-    const auto r = x86::relocate(ins, k_a + 0x2000);
-    REQUIRE(r.has_value());
-    const auto out = output(*r, k_a + 0x2000);
-    REQUIRE(out.size() == 3);
-    CHECK(out[0].bytes[0] == 0xE9);
-    CHECK(out[0].length == 5);
-    CHECK(out[0].target == ins[0].target);
-    CHECK(out[1].bytes[0] == 0xE8);
-    CHECK(out[1].length == 5);
-    CHECK(out[1].target == ins[1].target);
-    CHECK(out[2].bytes[0] == 0x0F);
-    CHECK(out[2].bytes[1] == 0x84);
-    CHECK(out[2].length == 6);
-    CHECK(out[2].target == ins[2].target);
 }
 
 TEST_CASE("x86 rel32 wraps instead of using absolute forms", "[x86]") {
@@ -573,4 +567,97 @@ TEST_CASE("relocated code executes", "[x86]") {
         CHECK(run_relocated(code, 2) == 0x1234);
     }
 #endif
+}
+
+namespace {
+    struct thunk_call {
+        shng::test::code_buffer buf;
+        insn                    call;
+    };
+
+    /// Buffer with `call +0x40` at offset 0 and `thunk` at offset 0x40.
+    auto make_thunk_call(std::span<const std::uint8_t> thunk) -> thunk_call {
+        std::vector<std::uint8_t> image(0x200, 0xCC);
+        const std::uint8_t        call[] = {0xE8, 0x3B, 0x00, 0x00, 0x00, 0xC3};
+        std::memcpy(image.data(), call, sizeof(call));
+        std::memcpy(image.data() + 0x40, thunk.data(), thunk.size());
+        thunk_call out {.buf = shng::test::make_code(image), .call = {}};
+        REQUIRE(out.buf.address() != 0);
+        const auto ins = decode_all(out.buf.address(), std::span {image}.first(5));
+        REQUIRE(ins.size() == 1);
+        REQUIRE(ins[0].target == out.buf.address() + 0x40);
+        out.call = ins[0];
+        return out;
+    }
+} // namespace
+
+TEST_CASE("get_pc_thunk calls become a mov of the original return address", "[x86]") {
+    const std::uint8_t ebx[] = {0x8B, 0x1C, 0x24, 0xC3};
+    const std::uint8_t eax[] = {0x8B, 0x04, 0x24, 0xC3};
+    for (const auto &[thunk, op] : {std::pair {std::span<const std::uint8_t> {ebx}, 0xBB},
+                                    std::pair {std::span<const std::uint8_t> {eax}, 0xB8}}) {
+        CAPTURE(op);
+        const auto t    = make_thunk_call(thunk);
+        const auto dest = t.buf.address() + 0x100;
+        const auto r    = x86::relocate(std::span {&t.call, 1}, dest);
+        REQUIRE(r.has_value());
+#if defined(SHNG_ARCH_X86)
+        const auto ret = static_cast<std::uint32_t>(t.buf.address() + 5);
+        CHECK(bytes_of(*r) == std::vector<std::uint8_t> {static_cast<std::uint8_t>(op),
+                                                         static_cast<std::uint8_t>(ret),
+                                                         static_cast<std::uint8_t>(ret >> 8),
+                                                         static_cast<std::uint8_t>(ret >> 16),
+                                                         static_cast<std::uint8_t>(ret >> 24)});
+#else
+        const auto out = output(*r, dest);
+        REQUIRE(out.size() == 1);
+        CHECK(out[0].kind == kind::rel_call);
+        CHECK(out[0].target == t.call.target);
+#endif
+    }
+}
+
+TEST_CASE("get_pc_thunk relocation executes", "[x86]") {
+    // call thunk; ret, with the thunk mov eax, [esp]; ret
+    const std::uint8_t thunk[] = {0x8B, 0x04, 0x24, 0xC3};
+    const auto         t       = make_thunk_call(thunk);
+    const auto         dest    = t.buf.address() + 0x100;
+    auto               ins     = decode_all(
+        t.buf.address(),
+        std::span<const std::uint8_t> {reinterpret_cast<const std::uint8_t *>(t.buf.address()), 6});
+    REQUIRE(ins.size() == 2);
+    const auto r = x86::relocate(ins, dest);
+    REQUIRE(r.has_value());
+    auto *base = reinterpret_cast<std::uint8_t *>(t.buf.address());
+    std::memcpy(base + 0x100, r->code.data(), r->size);
+    std::memset(base, 0xCC, 6);
+    shng::os::flush_icache(t.buf.address(), 0x200);
+    const auto got = static_cast<std::uint32_t>(reinterpret_cast<int (*)()>(dest)());
+#if defined(SHNG_ARCH_X86)
+    CHECK(got == static_cast<std::uint32_t>(t.buf.address() + 5));
+#else
+    CHECK(got == static_cast<std::uint32_t>(dest + 5));
+#endif
+}
+
+TEST_CASE("calls to anything but a get_pc_thunk stay calls", "[x86]") {
+    // no ret; mov esp, [esp]; mov ebx, [esp+4]; push ebp
+    const std::uint8_t no_ret[]   = {0x8B, 0x1C, 0x24, 0x90};
+    const std::uint8_t esp[]      = {0x8B, 0x24, 0x24, 0xC3};
+    const std::uint8_t disp8[]    = {0x8B, 0x5C, 0x24, 0x04, 0xC3};
+    const std::uint8_t prologue[] = {0x55, 0x89, 0xE5};
+    for (const auto thunk : {std::span<const std::uint8_t> {no_ret},
+                             std::span<const std::uint8_t> {esp},
+                             std::span<const std::uint8_t> {disp8},
+                             std::span<const std::uint8_t> {prologue}}) {
+        CAPTURE(thunk[1]);
+        const auto t    = make_thunk_call(thunk);
+        const auto dest = t.buf.address() + 0x100;
+        const auto r    = x86::relocate(std::span {&t.call, 1}, dest);
+        REQUIRE(r.has_value());
+        const auto out = output(*r, dest);
+        REQUIRE(out.size() == 1);
+        CHECK(out[0].kind == kind::rel_call);
+        CHECK(out[0].target == t.call.target);
+    }
 }

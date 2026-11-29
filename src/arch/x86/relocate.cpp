@@ -2,7 +2,10 @@
 
 #include <cstring>
 
+#include <optional>
 #include <tuple>
+
+#include <safetyhook-ng/os.hpp>
 
 #include "arch/x86/jumps.hpp"
 
@@ -23,6 +26,9 @@ namespace shng::detail::x86 {
             jmp_abs,
             call_abs,
             jcc_abs,
+#else
+            /// `call` to a get_pc_thunk, replaced by `mov r32, original return address`.
+            pc_thunk,
 #endif
         };
 
@@ -31,6 +37,8 @@ namespace shng::detail::x86 {
             std::uint8_t offset {};
             /// Index of the stolen instruction an internal branch lands on, or k_max_insns.
             std::size_t internal {k_max_insns};
+            /// Destination register of a pc_thunk form.
+            std::uint8_t reg {};
         };
 
         constexpr std::size_t k_jmp_size  = 5;
@@ -41,6 +49,38 @@ namespace shng::detail::x86 {
         constexpr std::size_t k_call_abs_size = 16;
         // 7x^1 0E; FF 25 00 00 00 00; u64
         constexpr std::size_t k_jcc_abs_size = 16;
+#else
+        // B8+r imm32
+        constexpr std::size_t k_mov_imm32_size = 5;
+
+        /// Register r if `target` starts with `mov r32, [esp]; ret` (8B /r, SIB 24; C3), the body
+        /// of a get_pc_thunk. The 16 bytes at `target` must be readable before they are inspected.
+        auto pc_thunk_register(std::uintptr_t target) -> std::optional<std::uint8_t> {
+            constexpr std::uintptr_t k_probe = 16;
+            for (std::uintptr_t at = target; at - target < k_probe;) {
+                const auto r = os::query(at);
+                if (!r || r->free || !os::has(r->prot, os::access::read)) {
+                    return std::nullopt;
+                }
+                const std::uintptr_t next = r->base + r->size;
+                if (next <= at) {
+                    return std::nullopt;
+                }
+                at = next;
+            }
+            std::array<std::uint8_t, 4> b {};
+            std::memcpy(b.data(), reinterpret_cast<const void *>(target), b.size());
+            // mod 00, rm 100 (SIB); SIB 24 is [esp] with no index.
+            if (b[0] != 0x8B || (b[1] & 0xC7) != 0x04 || b[2] != 0x24 || b[3] != 0xC3) {
+                return std::nullopt;
+            }
+            const auto reg = static_cast<std::uint8_t>((b[1] >> 3) & 7);
+            // mov esp, [esp]; ret does not return to the caller.
+            if (reg == 4) {
+                return std::nullopt;
+            }
+            return reg;
+        }
 #endif
 
         auto size_of(form shape, const insn &i) -> std::size_t {
@@ -61,6 +101,9 @@ namespace shng::detail::x86 {
                     return k_call_abs_size;
                 case form::jcc_abs:
                     return k_jcc_abs_size;
+#else
+                case form::pc_thunk:
+                    return k_mov_imm32_size;
 #endif
             }
             return 0;
@@ -125,7 +168,9 @@ namespace shng::detail::x86 {
             slot                &s    = slots[n];
             const std::uintptr_t here = dest + size;
 
-            if (i.kind == kind::loop_like || i.kind == kind::unsupported) {
+            // rel16 (66-prefixed, x86_32 only) truncates EIP and pushes a 16-bit return address.
+            if (i.kind == kind::loop_like || i.kind == kind::unsupported ||
+                (is_branch(i.kind) && i.imm_size == 2)) {
                 return make_error(errc::unsupported_instruction, i.address);
             }
 
@@ -166,6 +211,11 @@ namespace shng::detail::x86 {
 #if defined(SHNG_ARCH_X64)
                     if (!reaches(k_call_size)) {
                         s.shape = form::call_abs;
+                    }
+#else
+                    if (const auto reg = pc_thunk_register(i.target)) {
+                        s.shape = form::pc_thunk;
+                        s.reg   = *reg;
                     }
 #endif
                     break;
@@ -249,6 +299,11 @@ namespace shng::detail::x86 {
                     w.bytes(abs.data(), abs.size());
                     break;
                 }
+#else
+                case form::pc_thunk:
+                    w.u8(static_cast<std::uint8_t>(0xB8 + s.reg));
+                    w.u32(static_cast<std::uint32_t>(i.address + i.length));
+                    break;
 #endif
             }
         }
