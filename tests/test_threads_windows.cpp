@@ -205,8 +205,8 @@ namespace {
 
     volatile int g_image_base = 40;
 
-    /// Lives in the test image, which holds this library and the memory policy, so win_trap
-    /// never traps its page.
+    /// Lives in the test image, which holds observing_memory::restore below, so win_trap never
+    /// traps its page, whether the library is linked statically or as a DLL.
     __declspec(noinline) auto image_43() -> int {
         return g_image_base + 3;
     }
@@ -215,7 +215,8 @@ namespace {
 
     /// The default memory policy, except that every write first checks that a worker thread is
     /// frozen and that the page holding `watch` is still executable, which it is not while
-    /// win_trap traps it.
+    /// win_trap traps it. `restore` is defined here so the policy's module is the test image
+    /// even when the inherited one is exported from the library DLL.
     struct observing_memory : default_policies::memory {
         static inline std::uintptr_t                    watch       = 0;
         static inline const std::atomic<std::uint64_t> *spins       = nullptr;
@@ -239,6 +240,10 @@ namespace {
                               0 &&
                           (mbi.Protect & k_exec) != 0;
             return default_policies::memory::write(address, bytes);
+        }
+
+        static void restore(const memory::restore_token &token) {
+            default_policies::memory::restore(token);
         }
     };
     /// win_trap, keeping the maps of every run_frozen.
