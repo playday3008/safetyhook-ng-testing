@@ -23,3 +23,8 @@
 #ifdef SHNG_OS_LINUX
 #    include <safetyhook-ng/got_hook.hpp>
 #endif
+
+#ifdef SHNG_OS_WINDOWS
+#    include <safetyhook-ng/eat_hook.hpp>
+#    include <safetyhook-ng/iat_hook.hpp>
+#endif

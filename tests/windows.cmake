@@ -1,6 +1,7 @@
 target_sources(safetyhook-ng.tests PRIVATE
     test_alloc_windows_h.cpp
     test_os.cpp
+    test_pe_hooks_windows.cpp
     test_memory_policy_windows.cpp
     test_threads_windows.cpp
     support/code_buffer.cpp
@@ -18,6 +19,24 @@ set_target_properties(safetyhook-ng.trap_unload PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
 )
 add_dependencies(safetyhook-ng.tests safetyhook-ng.trap_unload)
+
+# Loaded by test_pe_hooks_windows.cpp at run time, never linked, so the shared test executable
+# can use them too. pe_export has a by-name export, a NONAME ordinal export and a forwarder;
+# pe_import links pe_export's import library to get an import by ordinal.
+add_library(safetyhook-ng.pe_export SHARED support/pe_export_dll.cpp support/pe_export_dll.def)
+add_library(safetyhook-ng.pe_import SHARED support/pe_import_dll.cpp)
+target_link_libraries(safetyhook-ng.pe_import PRIVATE safetyhook-ng.pe_export)
+foreach(dll IN ITEMS pe_export pe_import)
+    target_compile_options(safetyhook-ng.${dll} PRIVATE ${SHNG_WARNING_OPTIONS})
+    set_target_properties(safetyhook-ng.${dll} PROPERTIES
+        OUTPUT_NAME shng_${dll}
+        CXX_STANDARD 23
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
+    )
+    add_dependencies(safetyhook-ng.tests safetyhook-ng.${dll})
+endforeach()
 
 # 120 s TIMEOUT on every thread test, so a deadlocked freeze fails instead of hanging ctest. The
 # tests are discovered at test time; this include has to run after the one catch_discover_tests

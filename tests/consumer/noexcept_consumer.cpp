@@ -87,6 +87,13 @@ template class shng::got_hook<int(int, int)>;
 template class shng::got_hook<int(int, int), custom_policies>;
 #endif
 
+#ifdef SHNG_OS_WINDOWS
+template class shng::iat_hook<int(int, int)>;
+template class shng::iat_hook<int(int, int), custom_policies>;
+template class shng::eat_hook<int(int, int)>;
+template class shng::eat_hook<int(int, int), custom_policies>;
+#endif
+
 auto main() -> int {
     auto hook = shng::inline_hook<int(int, int), custom_policies>::create(&add, &add_hooked);
     if (!hook) {

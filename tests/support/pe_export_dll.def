@@ -1,0 +1,4 @@
+EXPORTS
+    shng_test_export
+    shng_test_by_ordinal @7 NONAME
+    shng_test_forward = kernel32.GetTickCount

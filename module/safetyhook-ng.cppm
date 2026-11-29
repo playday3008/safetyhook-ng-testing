@@ -60,6 +60,19 @@ export namespace shng::elf {
 } // namespace shng::elf
 #endif
 
+#ifdef SHNG_OS_WINDOWS
+export namespace shng {
+    using shng::eat_hook;
+    using shng::iat_hook;
+} // namespace shng
+
+export namespace shng::pe {
+    using shng::pe::find_export_rva;
+    using shng::pe::find_import;
+    using shng::pe::module_base;
+} // namespace shng::pe
+#endif
+
 export namespace shng::x86 {
     using shng::x86::xmm;
 #ifdef SHNG_ARCH_X64
