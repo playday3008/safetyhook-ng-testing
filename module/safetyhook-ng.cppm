@@ -47,6 +47,19 @@ export namespace shng {
 } // namespace shng
 #endif
 
+#ifdef SHNG_OS_LINUX
+export namespace shng {
+    using shng::got_hook;
+} // namespace shng
+
+export namespace shng::elf {
+    using shng::elf::find_got;
+    using shng::elf::got_slots;
+    using shng::elf::max_got_slots;
+    using shng::elf::module_base;
+} // namespace shng::elf
+#endif
+
 export namespace shng::x86 {
     using shng::x86::xmm;
 #ifdef SHNG_ARCH_X64

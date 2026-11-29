@@ -82,6 +82,10 @@ template class shng::pointer_hook<int(int, int)>;
 template class shng::pointer_hook<int(int, int), custom_policies>;
 template class shng::call_site_hook<int(int, int)>;
 template class shng::call_site_hook<int(int, int), custom_policies>;
+#ifdef SHNG_OS_LINUX
+template class shng::got_hook<int(int, int)>;
+template class shng::got_hook<int(int, int), custom_policies>;
+#endif
 
 auto main() -> int {
     auto hook = shng::inline_hook<int(int, int), custom_policies>::create(&add, &add_hooked);

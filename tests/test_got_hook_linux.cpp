@@ -1,0 +1,142 @@
+#include <cstddef>
+#include <cstdint>
+
+#include <array>
+#include <atomic>
+#include <dlfcn.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <safetyhook-ng/error.hpp>
+#include <safetyhook-ng/got_hook.hpp>
+#include <safetyhook-ng/os.hpp>
+
+namespace {
+    using namespace shng;
+
+    auto fake_getpid() -> pid_t {
+        return 4242;
+    }
+
+    auto fake_getppid() -> pid_t {
+        return 777;
+    }
+
+    // The raw syscalls bypass every GOT, so they give the real answers while a hook is installed.
+    auto real_pid() -> pid_t {
+        return static_cast<pid_t>(::syscall(SYS_getpid));
+    }
+
+    auto real_ppid() -> pid_t {
+        return static_cast<pid_t>(::syscall(SYS_getppid));
+    }
+
+    auto load(void **slot) -> std::uintptr_t {
+        return std::atomic_ref<std::uintptr_t> {*reinterpret_cast<std::uintptr_t *>(slot)}.load(
+            std::memory_order_acquire);
+    }
+
+    auto prot_of(void **slot) -> os::access {
+        const auto r = os::query(reinterpret_cast<std::uintptr_t>(slot));
+        REQUIRE(r);
+        return r->prot;
+    }
+} // namespace
+
+TEST_CASE("got hook redirects the test exe's getpid", "[got]") {
+    const auto exe = elf::module_base(nullptr);
+    REQUIRE(exe);
+    const auto found = elf::find_got(*exe, "getpid");
+    REQUIRE(found);
+    REQUIRE(found->count >= 1);
+
+    std::array<os::access, elf::max_got_slots> before {};
+    for (std::size_t i = 0; i < found->count; ++i) {
+        before.at(i) = prot_of(found->slots.at(i));
+#ifdef SHNG_TEST_FULL_RELRO
+        // Full RELRO makes the GOT read-only once relocation is done.
+        CHECK_FALSE(os::has(before.at(i), os::access::write));
+#endif
+    }
+
+    const pid_t pid = real_pid();
+    {
+        auto hook = got_hook<pid_t()>::create(*exe, "getpid", &fake_getpid);
+        REQUIRE(hook);
+        REQUIRE(hook->slot_count() == found->count);
+        CHECK(hook->enabled());
+
+        CHECK(::getpid() == 4242);
+        CHECK(hook->original()() == pid);
+        for (std::size_t i = 0; i < found->count; ++i) {
+            CHECK(load(found->slots.at(i)) == reinterpret_cast<std::uintptr_t>(&fake_getpid));
+            CHECK(prot_of(found->slots.at(i)) == before.at(i));
+        }
+
+        hook->reset();
+        CHECK_FALSE(*hook);
+    }
+    CHECK(::getpid() == pid);
+    for (std::size_t i = 0; i < found->count; ++i) {
+        CHECK(load(found->slots.at(i)) != reinterpret_cast<std::uintptr_t>(&fake_getpid));
+        CHECK(prot_of(found->slots.at(i)) == before.at(i));
+    }
+}
+
+TEST_CASE("lazy slot original does not re-resolve over the hook", "[got]") {
+    void *lib = ::dlopen(SHNG_TEST_GOT_LAZY_LIB, RTLD_LAZY | RTLD_LOCAL);
+    REQUIRE(lib != nullptr);
+    auto *const call = reinterpret_cast<int (*)()>(::dlsym(lib, "got_lazy_call"));
+    REQUIRE(call != nullptr);
+    const auto real = reinterpret_cast<std::uintptr_t>(::dlsym(RTLD_DEFAULT, "getppid"));
+    REQUIRE(real != 0);
+
+    const auto base = elf::module_base(SHNG_TEST_GOT_LAZY_NAME);
+    REQUIRE(base);
+    const auto found = elf::find_got(*base, "getppid");
+    REQUIRE(found);
+    REQUIRE(found->count == 1);
+    void **const slot  = found->slots.at(0);
+    const auto   stub  = load(slot);
+    const auto   prot  = prot_of(slot);
+    const pid_t  ppid  = real_ppid();
+    const auto   faked = reinterpret_cast<std::uintptr_t>(&fake_getppid);
+    // Nothing has called getppid through this library yet, so the slot still points at its PLT.
+    REQUIRE(stub != real);
+
+    {
+        auto hook = got_hook<pid_t()>::create(*base, "getppid", &fake_getppid);
+        REQUIRE(hook);
+        CHECK(reinterpret_cast<std::uintptr_t>(hook->original()) == real);
+
+        CHECK(call() == 777);
+        CHECK(hook->original()() == ppid);
+        CHECK(hook->original()() == ppid);
+
+        CHECK(hook->enabled());
+        CHECK(load(slot) == faked);
+        CHECK(call() == 777);
+        CHECK(prot_of(slot) == prot);
+
+        hook->reset();
+        CHECK(load(slot) == stub);
+    }
+    CHECK(call() == ppid);
+    ::dlclose(lib);
+}
+
+TEST_CASE("missing symbol gives errc::invalid_argument", "[got]") {
+    const auto exe = elf::module_base(nullptr);
+    REQUIRE(exe);
+
+    const auto found = elf::find_got(*exe, "shng_no_such_import");
+    REQUIRE_FALSE(found);
+    CHECK(found.error().code == errc::invalid_argument);
+
+    const auto hook = got_hook<pid_t()>::create(*exe, "shng_no_such_import", &fake_getpid);
+    REQUIRE_FALSE(hook);
+    CHECK(hook.error().code == errc::invalid_argument);
+}

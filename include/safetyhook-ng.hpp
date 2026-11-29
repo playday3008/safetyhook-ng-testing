@@ -19,3 +19,7 @@
 #include <safetyhook-ng/policy/patch.hpp>
 #include <safetyhook-ng/policy/threads.hpp>
 #include <safetyhook-ng/vmt_hook.hpp>
+
+#ifdef SHNG_OS_LINUX
+#    include <safetyhook-ng/got_hook.hpp>
+#endif
