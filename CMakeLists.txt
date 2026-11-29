@@ -32,6 +32,13 @@ if(SHNG_REQUIRE_PROCESSOR AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "${SHNG_REQUIRE
         "configuration needs one matching ${SHNG_REQUIRE_PROCESSOR}; on an x86 host, run the "
         "linux-arm64-* presets through tools/arm64-container.sh")
 endif()
+# The freebsd-* presets build natively on a FreeBSD host, such as the VM tools/freebsd-vm.sh runs.
+set(SHNG_REQUIRE_SYSTEM "" CACHE STRING "Regex CMAKE_SYSTEM_NAME must match, or empty")
+if(SHNG_REQUIRE_SYSTEM AND NOT CMAKE_SYSTEM_NAME MATCHES "${SHNG_REQUIRE_SYSTEM}")
+    message(FATAL_ERROR "CMAKE_SYSTEM_NAME is ${CMAKE_SYSTEM_NAME}, but this configuration "
+        "needs one matching ${SHNG_REQUIRE_SYSTEM}; run the freebsd-* presets through "
+        "tools/freebsd-vm.sh")
+endif()
 
 include(cmake/deps/capstone.cmake)
 
@@ -81,6 +88,10 @@ if(SHNG_BUILD_TESTS OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|AARCH64|arm64|A
 endif()
 if(WIN32)
     include(cmake/sources-windows.cmake)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+    include(cmake/sources-freebsd.cmake)
+    # pthread and signal-mask calls resolve to stubs in libc unless libthr is linked.
+    find_package(Threads REQUIRED)
 else()
     include(cmake/sources-linux.cmake)
 endif()
@@ -124,6 +135,8 @@ function(shng_configure_library target shared)
     endif()
     if(WIN32)
         target_link_libraries(${target} PRIVATE ntdll)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+        target_link_libraries(${target} PRIVATE Threads::Threads)
     endif()
 endfunction()
 

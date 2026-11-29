@@ -61,4 +61,6 @@ namespace shng::threads {
 #    include <safetyhook-ng/policy/threads_windows.hpp>
 #elifdef SHNG_OS_LINUX
 #    include <safetyhook-ng/policy/threads_linux.hpp>
+#elifdef SHNG_OS_FREEBSD
+#    include <safetyhook-ng/policy/threads_freebsd.hpp>
 #endif

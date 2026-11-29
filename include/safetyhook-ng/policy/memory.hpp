@@ -61,4 +61,6 @@ namespace shng::memory {
 
 #ifdef SHNG_OS_LINUX
 #    include <safetyhook-ng/policy/memory_linux.hpp>
+#elifdef SHNG_OS_FREEBSD
+#    include <safetyhook-ng/policy/memory_freebsd.hpp>
 #endif

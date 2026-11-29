@@ -20,6 +20,9 @@
 #    include <sys/syscall.h>
 #    include <unistd.h>
 #endif
+#ifdef SHNG_OS_FREEBSD
+#    include <sys/thr.h>
+#endif
 
 #include <safetyhook-ng/detail/freeze_lock.hpp>
 
@@ -54,6 +57,11 @@ namespace shng::detail {
         auto current_thread() -> std::uint32_t {
 #ifdef _WIN32
             return GetCurrentThreadId();
+#elifdef SHNG_OS_FREEBSD
+            // Thread ids start above PID_MAX and stay below INT_MAX. thr_self takes a long.
+            long id = 0; // NOLINT(google-runtime-int)
+            thr_self(&id);
+            return static_cast<std::uint32_t>(id);
 #else
             return static_cast<std::uint32_t>(syscall(SYS_gettid));
 #endif

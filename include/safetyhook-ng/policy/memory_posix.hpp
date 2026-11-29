@@ -16,13 +16,13 @@
 #include <safetyhook-ng/policy/memory.hpp>
 
 namespace shng::memory {
-    /// `mprotect` from libc plus memcpy. The Linux default.
+    /// `mprotect` from libc plus memcpy. The default on Linux and FreeBSD.
     struct posix_mprotect {
         /// Runs the lazy initialisation that protect() and write() depend on, so none of it
         /// happens while other threads are frozen.
         SHNG_API static void prepare();
         /// Records the protection of every page run in the range, then applies `prot` to all of it.
-        /// On AArch64, executable pages with the BTI guard (`bt` in /proc/self/smaps) keep
+        /// On AArch64 Linux, executable pages with the BTI guard (`bt` in /proc/self/smaps) keep
         /// PROT_BTI, both under `prot` and once restored; qemu-user does not list the guard, so
         /// under it the guard is dropped as by a plain mprotect. Fails with
         /// errc::failed_to_protect if the range has unmapped pages or more than four runs (pages

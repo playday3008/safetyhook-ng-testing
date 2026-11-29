@@ -15,7 +15,7 @@
 #include "policy/posix/mem_fd.hpp"
 #include "policy/posix/mprotect_core.hpp"
 
-namespace shng::detail::mprotect {
+namespace shng::detail::mprotect_core {
     namespace {
 #ifdef SHNG_ARCH_ARM64
 #    ifdef PROT_BTI
@@ -42,7 +42,7 @@ namespace shng::detail::mprotect {
         }
         return out;
     }
-} // namespace shng::detail::mprotect
+} // namespace shng::detail::mprotect_core
 
 namespace shng::memory {
     namespace {
@@ -107,16 +107,16 @@ namespace shng::memory {
 
     auto linux_raw_syscall::protect(std::uintptr_t address, std::size_t size, os::access prot)
         -> std::expected<restore_token, error> {
-        return shng::detail::mprotect::protect_with<&raw_mprotect>(address, size, prot);
+        return shng::detail::mprotect_core::protect_with<&raw_mprotect>(address, size, prot);
     }
 
     void linux_raw_syscall::restore(const restore_token &token) {
-        shng::detail::mprotect::restore_with<&raw_mprotect>(token);
+        shng::detail::mprotect_core::restore_with<&raw_mprotect>(token);
     }
 
     auto linux_raw_syscall::write(std::uintptr_t address, std::span<const std::uint8_t> bytes)
         -> std::expected<void, error> {
-        return shng::detail::mprotect::write_with<&raw_mprotect>(address, bytes);
+        return shng::detail::mprotect_core::write_with<&raw_mprotect>(address, bytes);
     }
 
     auto linux_proc_self_mem::protect(std::uintptr_t address, std::size_t size, os::access prot)

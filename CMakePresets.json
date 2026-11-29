@@ -153,6 +153,26 @@
             }
         },
         {
+            "name": "freebsd-x64-clang",
+            "displayName": "FreeBSD x64 Clang",
+            "generator": "Ninja Multi-Config",
+            "binaryDir": "${sourceDir}/build/freebsd-x64-clang",
+            "cacheVariables": {
+                "CMAKE_CONFIGURATION_TYPES": "Release;Debug",
+                "SHNG_BUILD_TESTS": "ON",
+                "SHNG_WERROR": "ON",
+                "SHNG_REQUIRE_PROCESSOR": "^(amd64|x86_64)$",
+                "SHNG_REQUIRE_SYSTEM": "^FreeBSD$",
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_COMPILER": "clang++"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "FreeBSD"
+            }
+        },
+        {
             "name": "wine-x64",
             "displayName": "Wine x64",
             "generator": "Ninja Multi-Config",
@@ -388,6 +408,16 @@
         {
             "name": "linux-arm64-clang-module-debug",
             "configurePreset": "linux-arm64-clang-module",
+            "configuration": "Debug"
+        },
+        {
+            "name": "freebsd-x64-clang-release",
+            "configurePreset": "freebsd-x64-clang",
+            "configuration": "Release"
+        },
+        {
+            "name": "freebsd-x64-clang-debug",
+            "configurePreset": "freebsd-x64-clang",
             "configuration": "Debug"
         },
         {
@@ -650,6 +680,28 @@
         {
             "name": "linux-arm64-clang-module-debug",
             "configurePreset": "linux-arm64-clang-module",
+            "configuration": "Debug",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "freebsd-x64-clang-release",
+            "configurePreset": "freebsd-x64-clang",
+            "configuration": "Release",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "freebsd-x64-clang-debug",
+            "configurePreset": "freebsd-x64-clang",
             "configuration": "Debug",
             "output": {
                 "outputOnFailure": true

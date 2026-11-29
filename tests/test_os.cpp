@@ -5,6 +5,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <safetyhook-ng/config.hpp>
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/os.hpp>
 
@@ -93,3 +94,37 @@ TEST_CASE("free gap is reported free") {
     REQUIRE(r.has_value());
     REQUIRE(r->free);
 }
+
+#ifdef SHNG_OS_FREEBSD
+TEST_CASE("info reports the FreeBSD address limits", "[os]") {
+    const auto &i = shng::os::info();
+    REQUIRE(i.allocation_granularity == i.page_size);
+    REQUIRE(i.min_address == 0x10000);
+#    ifdef SHNG_ARCH_X64
+    REQUIRE(i.max_address == (std::uintptr_t {1} << 47) - i.page_size);
+#    elifdef SHNG_ARCH_ARM64
+    REQUIRE(i.max_address == (std::uintptr_t {1} << 48) - i.page_size);
+#    elifdef SHNG_ARCH_X86
+    REQUIRE(i.max_address == 0xFFC00000 - i.page_size);
+#    endif
+}
+
+TEST_CASE("allocate_at refuses an occupied range and leaves it intact", "[os]") {
+    const auto page = shng::os::info().page_size;
+    auto       mem  = shng::os::allocate(page, access::read | access::write);
+    REQUIRE(mem.has_value());
+    *reinterpret_cast<volatile int *>(*mem) = 42;
+
+    auto got = shng::os::allocate_at(*mem, page, access::read);
+    REQUIRE_FALSE(got.has_value());
+    REQUIRE(got.error().code == shng::errc::no_memory_in_range);
+    REQUIRE(got.error().os_code != 0);
+
+    // MAP_FIXED alone would have replaced the page with a fresh read-only one.
+    auto r = shng::os::query(*mem);
+    REQUIRE(r.has_value());
+    REQUIRE(r->prot == (access::read | access::write));
+    REQUIRE(*reinterpret_cast<volatile int *>(*mem) == 42);
+    shng::os::free(*mem, page);
+}
+#endif

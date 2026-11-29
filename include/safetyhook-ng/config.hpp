@@ -30,8 +30,8 @@
 #endif
 
 #if !(defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)) || \
-    !(defined(SHNG_OS_WINDOWS) || defined(SHNG_OS_LINUX))
-#    error "safetyhook-ng: supports x86, x64 and ARM64 on Windows and Linux only"
+    !(defined(SHNG_OS_WINDOWS) || defined(SHNG_OS_LINUX) || defined(SHNG_OS_FREEBSD))
+#    error "safetyhook-ng: supports x86, x64 and ARM64 on Windows, Linux and FreeBSD only"
 #endif
 
 #ifdef SHNG_SHARED

@@ -16,7 +16,7 @@
 
 #include "os/posix/regions.hpp"
 
-namespace shng::detail::mprotect {
+namespace shng::detail::mprotect_core {
     /// Changes protection; returns 0 or an errno value.
     using mprotect_fn = int (*)(std::uintptr_t, std::size_t, int);
 
@@ -113,4 +113,4 @@ namespace shng::detail::mprotect {
         os::flush_icache(address, bytes.size());
         return {};
     }
-} // namespace shng::detail::mprotect
+} // namespace shng::detail::mprotect_core

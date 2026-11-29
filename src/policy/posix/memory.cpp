@@ -31,15 +31,15 @@ namespace shng::memory {
 
     auto posix_mprotect::protect(std::uintptr_t address, std::size_t size, os::access prot)
         -> std::expected<restore_token, error> {
-        return shng::detail::mprotect::protect_with<&libc_mprotect>(address, size, prot);
+        return shng::detail::mprotect_core::protect_with<&libc_mprotect>(address, size, prot);
     }
 
     void posix_mprotect::restore(const restore_token &token) {
-        shng::detail::mprotect::restore_with<&libc_mprotect>(token);
+        shng::detail::mprotect_core::restore_with<&libc_mprotect>(token);
     }
 
     auto posix_mprotect::write(std::uintptr_t address, std::span<const std::uint8_t> bytes)
         -> std::expected<void, error> {
-        return shng::detail::mprotect::write_with<&libc_mprotect>(address, bytes);
+        return shng::detail::mprotect_core::write_with<&libc_mprotect>(address, bytes);
     }
 } // namespace shng::memory

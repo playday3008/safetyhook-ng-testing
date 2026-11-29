@@ -42,6 +42,8 @@ endif()
 
 if(WIN32)
     include("${CMAKE_CURRENT_LIST_DIR}/windows.cmake")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+    include("${CMAKE_CURRENT_LIST_DIR}/freebsd.cmake")
 else()
     include("${CMAKE_CURRENT_LIST_DIR}/linux.cmake")
 endif()
