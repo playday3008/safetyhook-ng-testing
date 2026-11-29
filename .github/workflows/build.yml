@@ -98,7 +98,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        preset: [linux-x64-gcc, linux-x64-clang, linux-x86-gcc]
+        preset: [linux-x64-gcc, linux-x64-clang, linux-x64-clang-shared, linux-x86-gcc]
     defaults:
       run:
         shell: bash
@@ -128,6 +128,25 @@ jobs:
       - name: Test Debug
         run: ctest --preset ${{ matrix.preset }}-debug
 
+      - name: Check shared-library exports
+        if: matrix.preset == 'linux-x64-clang-shared'
+        run: |
+          status=0
+          for so in build/${{ matrix.preset }}/lib/*/libsafetyhook-ng.so; do
+            echo "== $so"
+            syms=$(nm -D --defined-only "$so" | c++filt | cut -d' ' -f3-)
+            printf '%s\n' "$syms"
+            if printf '%s\n' "$syms" | grep -v '^shng::'; then
+              echo "::error::$so exports symbols outside namespace shng"
+              status=1
+            fi
+            if printf '%s\n' "$syms" | grep -oE 'std::[A-Za-z_]+' | grep -vxE 'std::(expected|span|string_view|basic_string_view|char_traits)'; then
+              echo "::error::$so exports a signature with a disallowed std:: type"
+              status=1
+            fi
+          done
+          exit $status
+
   windows:
     name: Windows (${{ matrix.preset }})
     runs-on: windows-2025-vs2026
@@ -135,7 +154,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        preset: [windows-x64, windows-x86, windows-x64-msvc]
+        preset: [windows-x64, windows-x64-shared, windows-x86, windows-x64-msvc]
     steps:
       - uses: actions/checkout@v7
 

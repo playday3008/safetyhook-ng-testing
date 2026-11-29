@@ -9,7 +9,7 @@ target_sources(safetyhook-ng.tests PRIVATE
 # Loaded and unloaded by test_threads_windows.cpp; next to the test executable so LoadLibrary
 # finds it in the application directory.
 add_library(safetyhook-ng.trap_unload SHARED support/trap_unload_dll.cpp)
-target_link_libraries(safetyhook-ng.trap_unload PRIVATE safetyhook-ng)
+target_link_libraries(safetyhook-ng.trap_unload PRIVATE ${SHNG_INTERNAL_LIBRARY})
 target_compile_options(safetyhook-ng.trap_unload PRIVATE ${SHNG_WARNING_OPTIONS})
 set_target_properties(safetyhook-ng.trap_unload PROPERTIES
     CXX_STANDARD 23
@@ -24,7 +24,7 @@ add_dependencies(safetyhook-ng.tests safetyhook-ng.trap_unload)
 # adds later in tests/CMakeLists.txt, which sets safetyhook-ng.tests_TESTS, so it is appended
 # when the directory is done.
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/threads_timeout.cmake" [=[
-foreach(test IN LISTS safetyhook-ng.tests_TESTS)
+foreach(test IN LISTS safetyhook-ng.tests_TESTS safetyhook-ng.tests-shared_TESTS)
     if(test MATCHES "threads")
         set_tests_properties("${test}" PROPERTIES TIMEOUT 120)
     endif()

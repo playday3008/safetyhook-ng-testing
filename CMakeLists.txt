@@ -60,45 +60,63 @@ else()
     include(cmake/sources-linux.cmake)
 endif()
 
+# Applies the library's compile, link and visibility settings to `target`. `shared` adds the
+# SHNG_SHARED definition, which turns SHNG_API into the export/import attribute.
+function(shng_configure_library target shared)
+    target_compile_features(${target} PUBLIC cxx_std_23)
+
+    target_include_directories(${target}
+        PUBLIC  "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+
+    target_compile_options(${target} PRIVATE
+        ${SHNG_WARNING_OPTIONS}
+        $<$<COMPILE_LANGUAGE:CXX>:
+            $<${SHNG_MSVC_FRONTEND}:/EHs-c- /GR->
+            $<$<NOT:${SHNG_MSVC_FRONTEND}>:-fno-exceptions -fno-rtti>
+        >
+    )
+
+    target_compile_definitions(${target}
+        PRIVATE
+            SHNG_BUILDING
+            $<$<BOOL:${WIN32}>:_HAS_EXCEPTIONS=0 WIN32_LEAN_AND_MEAN NOMINMAX>
+    )
+    if(shared)
+        target_compile_definitions(${target} PUBLIC SHNG_SHARED)
+    endif()
+
+    set_target_properties(${target} PROPERTIES
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+        POSITION_INDEPENDENT_CODE ON
+    )
+
+    target_link_libraries(${target} PRIVATE shng::capstone)
+    if(WIN32)
+        target_link_libraries(${target} PRIVATE ntdll)
+    endif()
+endfunction()
+
 if(SHNG_SHARED)
     add_library(safetyhook-ng SHARED ${SHNG_SOURCES})
 else()
     add_library(safetyhook-ng STATIC ${SHNG_SOURCES})
 endif()
 add_library(safetyhook-ng::safetyhook-ng ALIAS safetyhook-ng)
+shng_configure_library(safetyhook-ng ${SHNG_SHARED})
+if(SHNG_SHARED AND NOT WIN32 AND NOT APPLE)
+    set(SHNG_EXPORT_MAP "${CMAKE_CURRENT_SOURCE_DIR}/cmake/exports.map")
+    target_link_options(safetyhook-ng PRIVATE "LINKER:--version-script=${SHNG_EXPORT_MAP}")
+    set_property(TARGET safetyhook-ng APPEND PROPERTY LINK_DEPENDS "${SHNG_EXPORT_MAP}")
+endif()
 
-target_compile_features(safetyhook-ng PUBLIC cxx_std_23)
-
-target_include_directories(safetyhook-ng
-    PUBLIC  "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
-    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
-)
-
-target_compile_options(safetyhook-ng PRIVATE
-    ${SHNG_WARNING_OPTIONS}
-    $<$<COMPILE_LANGUAGE:CXX>:
-        $<${SHNG_MSVC_FRONTEND}:/EHs-c- /GR->
-        $<$<NOT:${SHNG_MSVC_FRONTEND}>:-fno-exceptions -fno-rtti>
-    >
-)
-
-target_compile_definitions(safetyhook-ng
-    PRIVATE
-        SHNG_BUILDING
-        $<$<BOOL:${WIN32}>:_HAS_EXCEPTIONS=0 WIN32_LEAN_AND_MEAN NOMINMAX>
-    PUBLIC
-        $<$<BOOL:${SHNG_SHARED}>:SHNG_SHARED>
-)
-
-set_target_properties(safetyhook-ng PROPERTIES
-    CXX_VISIBILITY_PRESET hidden
-    VISIBILITY_INLINES_HIDDEN ON
-    POSITION_INDEPENDENT_CODE ON
-)
-
-target_link_libraries(safetyhook-ng PRIVATE shng::capstone)
-if(WIN32)
-    target_link_libraries(safetyhook-ng PRIVATE ntdll)
+# The unit tests reach into src/ and call internal symbols that the shared library does not
+# export, so a shared build also builds a static copy for them.
+if(SHNG_SHARED AND SHNG_BUILD_TESTS)
+    add_library(safetyhook-ng.static STATIC EXCLUDE_FROM_ALL ${SHNG_SOURCES})
+    shng_configure_library(safetyhook-ng.static OFF)
 endif()
 
 if(SHNG_BUILD_TESTS)

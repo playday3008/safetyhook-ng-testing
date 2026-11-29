@@ -1,3 +1,11 @@
+# Unit tests reach into src/ for internal symbols; a shared build links them against the static
+# copy, which exports nothing and hides nothing.
+if(TARGET safetyhook-ng.static)
+    set(SHNG_INTERNAL_LIBRARY safetyhook-ng.static)
+else()
+    set(SHNG_INTERNAL_LIBRARY safetyhook-ng)
+endif()
+
 add_executable(safetyhook-ng.tests
     test_alloc.cpp
     test_config.cpp
@@ -34,7 +42,7 @@ else()
 endif()
 
 target_link_libraries(safetyhook-ng.tests PRIVATE
-    safetyhook-ng
+    ${SHNG_INTERNAL_LIBRARY}
     Catch2::Catch2WithMain
 )
 
@@ -90,4 +98,8 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
     )
     add_test(NAME noexcept_consumer COMMAND safetyhook-ng.noexcept-consumer)
+endif()
+
+if(SHNG_SHARED)
+    include("${CMAKE_CURRENT_LIST_DIR}/shared.cmake")
 endif()

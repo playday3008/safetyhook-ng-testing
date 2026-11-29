@@ -1,0 +1,11 @@
+/* ELF export list for the shared library. Only SHNG_API symbols have default visibility in the
+   library's own code; this also keeps the statically linked Capstone and the libstdc++ template
+   instantiations, which are default-visibility in their headers, out of the dynamic table. */
+{
+    global:
+        extern "C++" {
+            shng::*;
+        };
+    local:
+        *;
+};
