@@ -55,8 +55,11 @@ namespace shng::threads {
     /// that page its protection back and continues, so the install still succeeds when the
     /// installer runs code on a trapped page.
     ///
-    /// Only threads that execute on a trapped page during the freeze are caught: a thread that
-    /// stays descheduled with its instruction pointer inside the patched bytes is not remapped.
+    /// Best-effort, and opt-in rather than the default. Only threads that execute on a trapped
+    /// page during the freeze are caught: a thread that stays descheduled with its instruction
+    /// pointer inside the patched bytes is not remapped. A fault the system dispatches only after
+    /// the trap has ended, beyond a grace period sized from the dispatch delays seen so far, is
+    /// retried without a remap, so that thread can run patched or freed bytes.
     /// Pages of ntdll, of the module holding this library and of the module holding the memory
     /// policy are never trapped, since the fault path runs their code. Waits for and holds the
     /// freeze lock.
@@ -98,8 +101,10 @@ namespace shng::threads {
         }
     };
 
-    /// The thread policy default_policies uses on Windows.
-    using platform_default = win_trap;
+    /// The thread policy default_policies uses on Windows. win_suspend_all, because it stops
+    /// every other thread whatever it is doing; win_trap is faster but best-effort (see there)
+    /// and has to be chosen explicitly.
+    using platform_default = win_suspend_all<>;
 
     static_assert(thread_policy<win_trap>);
     static_assert(thread_policy<win_suspend_all<>>);
