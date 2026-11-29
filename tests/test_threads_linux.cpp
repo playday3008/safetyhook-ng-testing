@@ -1,16 +1,22 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <expected>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <thread>
 #include <type_traits>
+#include <unistd.h>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -351,6 +357,91 @@ TEST_CASE("signal_stop fails when no signal is free", "[threads]") {
     REQUIRE_FALSE(h.has_value());
     CHECK(h.error().code == errc::thread_freeze_failed);
     CHECK(bytes_at(code.address(), k_ret43.size()) == before);
+}
+
+namespace {
+    /// True once /proc reports `tid` of this process as a zombie.
+    auto is_zombie(pid_t tid) -> bool {
+        std::array<char, 64> path {};
+        std::snprintf(path.data(), path.size(), "/proc/self/task/%d/stat", static_cast<int>(tid));
+        const int fd = ::open(path.data(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            return false;
+        }
+        std::array<char, 512> buf {};
+        const auto            n = ::read(fd, buf.data(), buf.size() - 1);
+        ::close(fd);
+        const char *paren = n > 0 ? std::strrchr(buf.data(), ')') : nullptr;
+        return paren != nullptr && paren[1] == ' ' && paren[2] == 'Z';
+    }
+
+    std::atomic<std::uint64_t> g_child_spins {0};
+
+    void *spin_forever(void * /*arg*/) {
+        for (;;) {
+            g_child_spins.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    /// Runs in a forked child once its main thread has exited and become a zombie leader.
+    /// Calls the policy directly: a hook would also need /proc/self/maps, which reads empty
+    /// once the leader is a zombie. Exits 0 only if the freeze succeeds and the spinner stays
+    /// parked while fn runs.
+    void *freeze_after_leader_exit(void *leader) {
+        const pid_t pid = *static_cast<const pid_t *>(leader);
+        for (int i = 0; i < 5000 && !is_zombie(pid); ++i) {
+            usleep(1000);
+        }
+        if (!is_zombie(pid)) {
+            _exit(2);
+        }
+        bool parked = false;
+        auto fn     = [&]() -> std::expected<void, error> {
+            const auto before = g_child_spins.load();
+            const auto until  = std::chrono::steady_clock::now() + 20ms;
+            while (std::chrono::steady_clock::now() < until) {
+            }
+            parked = g_child_spins.load() == before;
+            return {};
+        };
+        const auto r =
+            threads::linux_signal_stop<>::run_frozen<default_policies::memory>({}, fn, options {});
+        _exit(r.has_value() && parked ? 0 : 1);
+    }
+} // namespace
+
+TEST_CASE("signal_stop ignores a zombie thread-group leader", "[threads]") {
+    const pid_t child = fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        static pid_t leader = getpid();
+        pthread_t    spinner {};
+        pthread_t    worker {};
+        if (pthread_create(&spinner, nullptr, &spin_forever, nullptr) != 0 ||
+            pthread_create(&worker, nullptr, &freeze_after_leader_exit, &leader) != 0) {
+            _exit(4);
+        }
+        // pthread_exit would force-unwind through Catch2's catch (...) and abort; the raw exit
+        // ends only this thread, leaving the leader a zombie the same way.
+        syscall(SYS_exit, 0);
+    }
+
+    int  status = 0;
+    bool exited = false;
+    for (int i = 0; i < 10000 && !exited; ++i) {
+        exited = waitpid(child, &status, WNOHANG) == child;
+        if (!exited) {
+            usleep(1000);
+        }
+    }
+    if (!exited) {
+        kill(child, SIGKILL);
+        waitpid(child, &status, 0);
+    }
+    REQUIRE(exited);
+    INFO("child status " << status);
+    REQUIRE(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
 }
 
 TEST_CASE("concurrent installs from two threads", "[threads]") {

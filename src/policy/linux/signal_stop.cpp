@@ -13,6 +13,7 @@
 #include <linux/futex.h>
 #include <sched.h>
 #include <span>
+#include <string_view>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/ucontext.h>
@@ -31,7 +32,9 @@ namespace shng::detail {
         constexpr std::size_t k_max_threads = 4096;
         static_assert(k_max_threads <= 0xFFFF);
 
-        enum class slot_state : std::uint8_t { pending, arrived, gone };
+        /// `gone` means reaped, so its tid may be reused; `zombie` still holds its tid (a
+        /// thread-group leader that exited while other threads run) but runs no user code.
+        enum class slot_state : std::uint8_t { pending, arrived, gone, zombie };
 
         // Everything below is written only by the freeze lock owner, except where a handler is
         // named as a writer.
@@ -163,6 +166,41 @@ namespace shng::detail {
             return syscall(SYS_tgkill, f.pid, tid, 0) == 0 || errno != ESRCH;
         }
 
+        /// True if /proc/self/task/<tid>/stat gives state Z or X. Such a thread accepts signals
+        /// but never takes them, as a leader does after its main thread exits.
+        auto exited(pid_t tid) -> bool {
+            constexpr std::string_view prefix = "/proc/self/task/";
+            constexpr std::string_view suffix = "/stat";
+            std::array<char, 64>       path {};
+            std::size_t                len = prefix.copy(path.data(), prefix.size());
+            std::array<char, 16>       digits {};
+            std::size_t                nd = 0;
+            for (auto v = static_cast<std::uint32_t>(tid); nd == 0 || v != 0; v /= 10) {
+                digits[nd++] = static_cast<char>('0' + (v % 10));
+            }
+            while (nd > 0) {
+                path[len++] = digits[--nd];
+            }
+            suffix.copy(path.data() + len, suffix.size());
+
+            const int fd = ::open(path.data(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0) {
+                return false;
+            }
+            // "tid (comm) S ...": comm may hold spaces and parentheses, so the state follows
+            // the last ')'. comm is at most 16 bytes, so the state is well inside the buffer.
+            std::array<char, 128> buf {};
+            const auto            n = ::read(fd, buf.data(), buf.size());
+            ::close(fd);
+            for (auto i = n; i-- > 0;) {
+                if (buf[static_cast<std::size_t>(i)] == ')') {
+                    const auto at = static_cast<std::size_t>(i) + 2;
+                    return at < static_cast<std::size_t>(n) && (buf[at] == 'Z' || buf[at] == 'X');
+                }
+            }
+            return false;
+        }
+
         auto parse_tid(const char *name) -> pid_t {
             pid_t tid = 0;
             if (*name == '\0') {
@@ -246,17 +284,23 @@ namespace shng::detail {
             return added;
         }
 
-        /// Waits until every slot has arrived or gone; false if `deadline` passes first.
+        /// Waits until no slot is pending; false if `deadline` passes first.
         auto wait_arrivals(const freeze &f, std::uint64_t deadline) -> bool {
             for (;;) {
                 bool done = true;
                 for (std::size_t i = 0; i < f.count; ++i) {
                     slot_state st = g_states[i].load(std::memory_order_acquire);
-                    if (st == slot_state::pending && !alive(f, g_tids[i])) {
-                        g_states[i].compare_exchange_strong(st,
-                                                            slot_state::gone,
-                                                            std::memory_order_relaxed);
-                        st = g_states[i].load(std::memory_order_acquire);
+                    if (st == slot_state::pending) {
+                        slot_state to = slot_state::pending;
+                        if (!alive(f, g_tids[i])) {
+                            to = slot_state::gone;
+                        } else if (exited(g_tids[i])) {
+                            to = slot_state::zombie;
+                        }
+                        if (to != slot_state::pending) {
+                            g_states[i].compare_exchange_strong(st, to, std::memory_order_relaxed);
+                            st = g_states[i].load(std::memory_order_acquire);
+                        }
                     }
                     if (st == slot_state::pending) {
                         done = false;
