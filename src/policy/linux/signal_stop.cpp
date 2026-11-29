@@ -11,6 +11,7 @@
 #include <expected>
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <optional>
 #include <sched.h>
 #include <span>
 #include <string_view>
@@ -253,19 +254,14 @@ namespace shng::detail {
             return -1;
         }
 
-        /// True if the SigBlk mask in /proc/self/task/<tid>/status has `sig`. Such a thread
-        /// cannot take the signal before it unblocks it. False if the file cannot be read.
-        auto blocks(pid_t tid, int sig) -> bool {
-            const int fd = open_task_file(tid, "/status");
-            if (fd < 0) {
-                return false;
-            }
-            // The mask is one hex line, the bit for signal n at n - 1; "Name:" is always the
-            // first line, so the key can start with the newline.
-            constexpr std::string_view key     = "\nSigBlk:\t";
-            std::size_t                matched = 0;
-            std::uint64_t              mask    = 0;
-            std::array<char, 256>      buf {};
+        /// Reads the number after `key` from the status file open on `fd` in `base` (10 or 16),
+        /// and closes `fd`. `key` starts with the newline before the field: "Name:" is always
+        /// the first line, so no field sought starts the file.
+        auto status_field(int fd, std::string_view key, unsigned base)
+            -> std::optional<std::uint64_t> {
+            std::size_t           matched = 0;
+            std::uint64_t         value   = 0;
+            std::array<char, 256> buf {};
             for (;;) {
                 const auto n = ::read(fd, buf.data(), buf.size());
                 if (n < 0 && errno == EINTR) {
@@ -280,11 +276,11 @@ namespace shng::detail {
                     const char c = buf[i];
                     if (matched == key.size()) {
                         const int digit = hex_value(c);
-                        if (digit < 0) {
+                        if (digit < 0 || std::cmp_greater_equal(digit, base)) {
                             ::close(fd);
-                            return ((mask >> (sig - 1)) & 1U) != 0;
+                            return value;
                         }
-                        mask = (mask << 4) | static_cast<std::uint64_t>(digit);
+                        value = (value * base) + static_cast<std::uint64_t>(digit);
                         // matched < key.size() on this branch.
                         // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                     } else if (c == key[matched]) {
@@ -295,7 +291,31 @@ namespace shng::detail {
                 }
             }
             ::close(fd);
-            return matched == key.size() && ((mask >> (sig - 1)) & 1U) != 0;
+            if (matched == key.size()) {
+                return value;
+            }
+            return std::nullopt;
+        }
+
+        /// True if the SigBlk mask in /proc/self/task/<tid>/status has `sig`. Such a thread
+        /// cannot take the signal before it unblocks it. False if the file cannot be read.
+        auto blocks(pid_t tid, int sig) -> bool {
+            const int fd = open_task_file(tid, "/status");
+            if (fd < 0) {
+                return false;
+            }
+            // The mask is in hex, the bit for signal n at n - 1.
+            const auto mask = status_field(fd, "\nSigBlk:\t", 16);
+            return mask && ((*mask >> (sig - 1)) & 1U) != 0;
+        }
+
+        /// The number of threads in the process, from /proc/self/status, if it can be read.
+        auto thread_count() -> std::optional<std::uint64_t> {
+            const int fd = ::open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+            if (fd < 0) {
+                return std::nullopt;
+            }
+            return status_field(fd, "\nThreads:\t", 10);
         }
 
         auto parse_tid(const char *name) -> pid_t {
@@ -341,10 +361,19 @@ namespace shng::detail {
             return e;
         }
 
+        struct scan_result {
+            /// Threads given a slot and the signal.
+            std::size_t added {};
+            /// False if the thread count changed during the scan or differs from the number of
+            /// threads it listed. A thread that exits while the listing stands on it ends the
+            /// listing early, so such a scan can miss live threads.
+            bool complete {};
+        };
+
         /// Gives every thread in /proc/self/task that has no live slot a slot and the signal.
-        /// Returns how many it signalled.
-        auto signal_new_threads(freeze &f) -> std::expected<std::size_t, error> {
-            const int fd = ::open("/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        auto signal_new_threads(freeze &f) -> std::expected<scan_result, error> {
+            const auto before = thread_count();
+            const int  fd     = ::open("/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
             if (fd < 0) {
                 return make_error(errc::thread_freeze_failed, 0, static_cast<std::uint32_t>(errno));
             }
@@ -354,7 +383,8 @@ namespace shng::detail {
             constexpr std::size_t k_name_offset   = 19;
 
             alignas(8) std::array<char, 4096> buf {};
-            std::size_t                       added = 0;
+            std::size_t                       added  = 0;
+            std::uint64_t                     listed = 0;
             for (;;) {
                 const auto n = syscall(SYS_getdents64, fd, buf.data(), buf.size());
                 if (n < 0) {
@@ -373,6 +403,7 @@ namespace shng::detail {
                     std::memcpy(&reclen, buf.data() + at + k_reclen_offset, sizeof(reclen));
                     const pid_t tid = parse_tid(buf.data() + at + k_name_offset);
                     at += reclen;
+                    listed += static_cast<std::uint64_t>(tid > 0);
                     if (tid <= 0 || tid == f.self || known(f, tid)) {
                         continue;
                     }
@@ -399,7 +430,11 @@ namespace shng::detail {
                 }
             }
             ::close(fd);
-            return added;
+            const auto after = thread_count();
+            // Without the counts there is nothing to check against; such a scan is taken as
+            // complete, as it was before the check existed.
+            const bool complete = !before || !after || (*before == *after && *after == listed);
+            return scan_result {.added = added, .complete = complete};
         }
 
         /// Waits until no slot is pending; false if `deadline` passes first. Once every pending
@@ -545,24 +580,28 @@ namespace shng::detail {
         // No handler is inside: the previous freeze waited for all of them.
         g_state.store(f.gen << 16, std::memory_order_seq_cst);
 
-        // Parked threads cannot start new ones, so a pass that finds none ends the freeze. A
-        // thread left blocked after the grace can, and its new thread starts with nothing
-        // pending; that is part of the risk the policy documents for it.
+        // Parked threads cannot start new ones, so a complete pass that finds none ends the
+        // freeze. A thread left blocked after the grace can, and its new thread starts with
+        // nothing pending; that is part of the risk the policy documents for it.
         const std::uint64_t        deadline = now_ms() + o.freeze_timeout_ms;
         std::expected<void, error> result {};
         bool                       frozen = false;
         for (;;) {
-            const auto added = signal_new_threads(f);
-            if (!added) {
-                result = std::unexpected {added.error()};
+            const auto scan = signal_new_threads(f);
+            if (!scan) {
+                result = std::unexpected {scan.error()};
                 break;
             }
             if (!wait_arrivals(f, deadline)) {
                 result = make_error(errc::thread_freeze_failed);
                 break;
             }
-            if (*added == 0) {
+            if (scan->added == 0 && scan->complete) {
                 frozen = true;
+                break;
+            }
+            if (now_ms() >= deadline) {
+                result = make_error(errc::thread_freeze_failed);
                 break;
             }
         }

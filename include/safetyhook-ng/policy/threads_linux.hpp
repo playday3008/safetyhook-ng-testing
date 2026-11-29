@@ -30,11 +30,13 @@ namespace shng::threads {
     /// SIG_DFL, so a signal the host uses is never touched, and installs a handler on it with
     /// SA_SIGINFO | SA_RESTART. Every thread listed in /proc/self/task is sent the signal and
     /// waits in the handler on a futex; the list is read again after each wave until a pass
-    /// finds no new thread. A thread that has exited but is still listed, such as a zombie
-    /// thread-group leader, is skipped. Once `fn` succeeds, a parked thread whose instruction
-    /// pointer equals some `maps[i].from` resumes at `maps[i].to`; if `fn` fails, no thread is
-    /// moved. The old action is restored, with any undelivered instance of the signal discarded,
-    /// before returning.
+    /// finds no new thread and lists as many threads as /proc/self/status counts before and
+    /// after it (a thread that exits while the listing stands on it ends the listing early).
+    /// A thread that has exited but is still listed, such as a zombie thread-group leader, is
+    /// skipped. Once `fn` succeeds, a parked thread whose instruction pointer equals some
+    /// `maps[i].from` resumes at `maps[i].to`; if `fn` fails, no thread is moved. The old
+    /// action is restored, with any undelivered instance of the signal discarded, before
+    /// returning.
     ///
     /// Every thread is sent the signal, and one that has it blocked takes it the moment it unblocks
     /// it. A thread whose SigBlk mask in /proc/self/task/<tid>/status already had the signal when
