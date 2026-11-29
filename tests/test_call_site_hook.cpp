@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include <algorithm>
 #include <array>
 #include <expected>
 #include <span>
@@ -169,6 +170,18 @@ namespace {
         return make_branch(0xE9, {}, {});
     }
 
+    /// True if `maps` holds exactly the given entries, in any order.
+    auto maps_are(const std::vector<threads::ip_map> &maps, std::vector<threads::ip_map> want)
+        -> bool {
+        const auto same = [](const threads::ip_map &l, const threads::ip_map &r) -> bool {
+            return l.from == r.from && l.to == r.to;
+        };
+        return maps.size() == want.size() &&
+               std::ranges::all_of(want, [&](const threads::ip_map &w) -> bool {
+                   return std::ranges::any_of(maps, [&](const auto &m) { return same(m, w); });
+               });
+    }
+
     auto at(const test::code_buffer &b, std::size_t off) -> fn_t {
         return reinterpret_cast<fn_t>(b.address() + off);
     }
@@ -195,10 +208,11 @@ TEST_CASE("call rel32 redirect") {
     CHECK(hook->enabled());
     CHECK(static_cast<bool>(*hook));
 
-    // In reach: no thunk, one freeze with no maps, the 4 displacement bytes reported.
+    // In reach: no thunk, one freeze mapping the site to itself (so trap policies cover its
+    // page), the 4 displacement bytes reported.
     CHECK(record::events == std::vector {event::freeze, event::thaw});
     REQUIRE(record::maps.size() == 1);
-    CHECK(record::maps[0].empty());
+    CHECK(maps_are(record::maps[0], {{.from = site, .to = site}}));
     CHECK(record::patches == 1);
     CHECK(record::kind == patch_kind::call_site);
     CHECK(record::address == site + 1);
@@ -212,6 +226,8 @@ TEST_CASE("call rel32 redirect") {
     CHECK(record::unpatches == 1);
     CHECK(record::restored == std::vector(before.begin() + 1, before.end()));
     CHECK(record::events == std::vector {event::freeze, event::thaw, event::freeze, event::thaw});
+    REQUIRE(record::maps.size() == 2);
+    CHECK(maps_are(record::maps[1], {{.from = site, .to = site}}));
 }
 
 TEST_CASE("jmp rel32 redirect") {
@@ -288,7 +304,7 @@ TEST_CASE("far destination uses a thunk") {
     CHECK(hook->original() == f);
     CHECK(record::events == std::vector {event::allocate, event::freeze, event::thaw});
     REQUIRE(record::maps.size() == 1);
-    CHECK(record::maps[0].empty());
+    CHECK(maps_are(record::maps[0], {{.from = site, .to = site}}));
 
     // The displacement lands on the thunk, an absolute jump to g.
     std::int32_t disp {};
@@ -309,9 +325,9 @@ TEST_CASE("far destination uses a thunk") {
     CHECK(entry() == 1);
     CHECK(record::events == std::vector {event::freeze, event::thaw, event::free});
     REQUIRE(record::maps.size() == 1);
-    REQUIRE(record::maps[0].size() == 1);
-    CHECK(record::maps[0][0].from == thunk);
-    CHECK(record::maps[0][0].to == reinterpret_cast<std::uintptr_t>(f));
+    CHECK(maps_are(record::maps[0],
+                   {{.from = site, .to = site},
+                    {.from = thunk, .to = reinterpret_cast<std::uintptr_t>(f)}}));
 
     os::free(far, info.page_size);
 }

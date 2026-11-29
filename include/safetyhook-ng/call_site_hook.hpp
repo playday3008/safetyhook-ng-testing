@@ -149,8 +149,10 @@ namespace shng {
                 if (s_.enabled) {
                     return make_error(errc::already_enabled, s_.site);
                 }
-                // No instruction moves, so no thread needs remapping.
-                if (auto r = write_frozen({}, s_.new_disp); !r) {
+                // No instruction moves, so the site maps to itself. Trap policies pick the pages
+                // to trap from the maps, so this puts the site's page under the freeze.
+                const threads::ip_map same {.from = s_.site, .to = s_.site};
+                if (auto r = write_frozen({&same, 1}, s_.new_disp); !r) {
                     return r;
                 }
                 s_.enabled = true;
@@ -168,11 +170,14 @@ namespace shng {
                 if (!s_.enabled) {
                     return make_error(errc::not_enabled, s_.site);
                 }
-                // A thread stopped on the thunk has already taken the branch, so it continues
-                // at the old target as if the hook were never there.
-                const threads::ip_map back {.from = s_.thunk.exec, .to = s_.old_target};
-                const std::span<const threads::ip_map> maps {&back, s_.thunk.exec != 0 ? 1U : 0U};
-                if (auto r = write_frozen(maps, s_.old_disp); !r) {
+                // The site maps to itself, as on enable. A thread stopped on the thunk has
+                // already taken the branch, so it continues at the old target as if the hook
+                // were never there.
+                const std::array<threads::ip_map, 2> maps {
+                    threads::ip_map {.from = s_.site, .to = s_.site},
+                    threads::ip_map {.from = s_.thunk.exec, .to = s_.old_target}};
+                const std::size_t count = s_.thunk.exec != 0 ? 2 : 1;
+                if (auto r = write_frozen(std::span {maps}.first(count), s_.old_disp); !r) {
                     return r;
                 }
                 s_.enabled = false;
@@ -311,10 +316,13 @@ namespace shng {
     /// regardless of what the site holds now.
     ///
     /// Threading: the displacement is written inside P::threads::run_frozen, since it sits
-    /// inside an instruction another thread may be about to execute. No instruction is moved,
-    /// so enabling remaps no thread. Disabling remaps a thread stopped on the thunk to the old
-    /// target, and the thunk is freed only after threads are thawed. A hook object itself is
-    /// not thread-safe.
+    /// inside an instruction another thread may be about to execute, and it is neither aligned
+    /// nor guaranteed to stay within one cache line. No instruction is moved, so both enable
+    /// and disable pass the site mapped to itself: a no-op for policies that suspend every
+    /// thread, and the page a trap policy (threads::win_trap) must trap, or fall back to
+    /// suspending everything if it cannot. Disabling also remaps a thread stopped on the thunk
+    /// to the old target, and the thunk is freed only after threads are thawed. A hook object
+    /// itself is not thread-safe.
     template<class Sig, policy_pack Policies = default_policies>
     class call_site_hook;
 

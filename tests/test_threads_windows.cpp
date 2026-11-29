@@ -16,12 +16,14 @@
 #include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <safetyhook-ng/call_site_hook.hpp>
 #include <safetyhook-ng/config.hpp>
 #include <safetyhook-ng/detail/freeze_lock.hpp>
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/inline_hook.hpp>
 #include <safetyhook-ng/options.hpp>
 #include <safetyhook-ng/policy/default_policies.hpp>
+#include <safetyhook-ng/policy/memory.hpp>
 #include <safetyhook-ng/policy/threads.hpp>
 
 #include "support/code_buffer.hpp"
@@ -239,6 +241,66 @@ namespace {
             return default_policies::memory::write(address, bytes);
         }
     };
+    /// win_trap, keeping the maps of every run_frozen.
+    struct recording_trap {
+        static inline std::vector<std::vector<threads::ip_map>> maps;
+
+        template<memory::memory_policy M>
+        static auto run_frozen(std::span<const threads::ip_map>                   m,
+                               detail::function_ref<std::expected<void, error>()> fn,
+                               const options &o) -> std::expected<void, error> {
+            maps.emplace_back(m.begin(), m.end());
+            return threads::win_trap::template run_frozen<M>(m, fn, o);
+        }
+    };
+
+    /// The default memory policy, except that every write first records whether the page it
+    /// writes is executable, which it is not while win_trap traps it.
+    struct exec_checking_memory : default_policies::memory {
+        static inline int writes          = 0;
+        static inline int executable_page = 0;
+
+        static auto write(std::uintptr_t address, std::span<const std::uint8_t> bytes)
+            -> std::expected<void, error> {
+            ++writes;
+            MEMORY_BASIC_INFORMATION mbi {};
+            constexpr DWORD k_exec = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                                     PAGE_EXECUTE_WRITECOPY;
+            if (VirtualQuery(reinterpret_cast<const void *>(address), &mbi, sizeof(mbi)) == 0 ||
+                (mbi.Protect & k_exec) != 0) {
+                ++executable_page;
+            }
+            return default_policies::memory::write(address, bytes);
+        }
+    };
+
+    /// Caller that keeps the stack aligned across `call rel32` to `mov eax, 1; ret` at 16, with
+    /// `mov eax, 2; ret` at 24 as the hook destination. Returns the offset of the call.
+    auto make_call_site(std::array<std::uint8_t, 32> &code) -> std::size_t {
+        code.fill(0xCC);
+#ifdef SHNG_ARCH_X64
+        constexpr std::array<std::uint8_t, 4> pro {0x48, 0x83, 0xEC, 0x08};
+        constexpr std::array<std::uint8_t, 4> epi {0x48, 0x83, 0xC4, 0x08};
+#else
+        constexpr std::array<std::uint8_t, 3> pro {0x83, 0xEC, 0x0C};
+        constexpr std::array<std::uint8_t, 3> epi {0x83, 0xC4, 0x0C};
+#endif
+        const std::size_t site = pro.size();
+        std::ranges::copy(pro, code.begin());
+        code.at(site)     = 0xE8;
+        const auto rel    = static_cast<std::uint32_t>(16 - (site + 5));
+        code.at(site + 1) = static_cast<std::uint8_t>(rel);
+        code.at(site + 2) = static_cast<std::uint8_t>(rel >> 8);
+        code.at(site + 3) = static_cast<std::uint8_t>(rel >> 16);
+        code.at(site + 4) = static_cast<std::uint8_t>(rel >> 24);
+        std::ranges::copy(epi, code.begin() + static_cast<std::ptrdiff_t>(site + 5));
+        code.at(site + 5 + epi.size()) = 0xC3;
+        constexpr std::array<std::uint8_t, 6> ret1 {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
+        constexpr std::array<std::uint8_t, 6> ret2 {0xB8, 0x02, 0x00, 0x00, 0x00, 0xC3};
+        std::ranges::copy(ret1, code.begin() + 16);
+        std::ranges::copy(ret2, code.begin() + 24);
+        return site;
+    }
 } // namespace
 
 TEMPLATE_TEST_CASE("hooking a function other threads are spinning in",
@@ -619,4 +681,55 @@ TEMPLATE_TEST_CASE("install times out on a freeze lock held by another thread",
     CHECK(elapsed < 1s);
     CHECK(std::ranges::equal(std::span {code.as<const std::uint8_t>(), k_ret43.size()}, k_ret43));
     CHECK(target() == 43);
+}
+
+// Catch2's assertion macros count as branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("call_site_hook under win_trap traps the site page while workers call through it - "
+          "threads",
+          "[threads]") {
+    std::array<std::uint8_t, 32> bytes {};
+    const std::size_t            off  = make_call_site(bytes);
+    auto                         code = test::make_code(bytes);
+    REQUIRE(code.address() != 0);
+    auto      *entry = code.as<int()>();
+    const auto site  = code.address() + off;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): code inside the buffer.
+    const auto g = reinterpret_cast<int (*)()>(code.address() + 24);
+    REQUIRE(entry() == 1);
+
+    using policies =
+        with_threads<with_memory<default_policies, exec_checking_memory>, recording_trap>;
+    recording_trap::maps.clear();
+    exec_checking_memory::writes          = 0;
+    exec_checking_memory::executable_page = 0;
+
+    watchdog     dog {60s};
+    spin_workers workers {4, entry, 1, 2};
+    std::size_t  failures = 0;
+    for (int i = 0; i < 200; ++i) {
+        auto hook = call_site_hook<int(), policies>::create(reinterpret_cast<void *>(site), g);
+        if (!hook) {
+            ++failures;
+            continue;
+        }
+        hook->reset();
+        dog.beat();
+    }
+    const auto calls = workers.calls();
+    workers.stop();
+
+    CHECK(failures == 0);
+    CHECK(workers.bad() == 0);
+    CHECK(calls > 0);
+    CHECK(entry() == 1);
+    CHECK(exec_checking_memory::writes == 400);
+    CHECK(exec_checking_memory::executable_page == 0);
+    REQUIRE(recording_trap::maps.size() == 400);
+    CHECK(std::ranges::all_of(recording_trap::maps,
+                              [&](const std::vector<threads::ip_map> &m) -> bool {
+                                  return std::ranges::any_of(m, [&](const threads::ip_map &e) {
+                                      return e.from == site && e.to == site;
+                                  });
+                              }));
 }
