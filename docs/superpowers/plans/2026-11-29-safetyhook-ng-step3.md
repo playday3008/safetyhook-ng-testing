@@ -21,7 +21,7 @@
   - `M::prepare()` runs before freezing.
 - On ARM64, no generated code may clobber a register unless the step-3 spec allows it explicitly. The allowed cases are x16 in thunks and veneers that leave the function, and x16/x17 behind `options::allow_scratch_clobber`.
 - Every write to code is followed by an instruction-cache flush, which is mandatory on ARM64.
-- Trampolines and stubs begin with `BTI j` (`D503249F`).
+- Inline-hook trampolines put `BTI jc` (`D50324DF`) at original()'s entry, after the destination thunk when there is one, since original() is reached through `BLR`. Mid-hook stubs begin with `BTI j` (`D503249F`).
 
 ## Review Focus
 
@@ -120,8 +120,8 @@ AArch64 classification:
 - Add ARM64 cases to `tests/test_inline_hook.cpp`.
 
 Behaviour:
-- The trampoline range is +/-128 MiB minus the slot size around the target, intersected with the reach of every PC-relative target that the relocated form needs.
-- The trampoline layout is `BTI j`, then the thunk if the destination is beyond `b26` reach, then the relocated code, then `B target+stolen`.
+- The trampoline range is +/-128 MiB minus the slot size around the target (B reach for both the patch and the jump back), with no further intersection: the relocator turns every out-of-reach PC-relative form into an absolute or skip form. abs_indirect may place it anywhere.
+- The trampoline layout is the thunk if the destination is beyond `b26` reach of the target, then `BTI jc` (original()'s entry), then the relocated code, then `B target+stolen`. The target patch is `B dest` when dest is in `b26` reach, else `B thunk`.
 - `abs_indirect` without `allow_scratch_clobber` returns `errc::ip_relative_out_of_range`.
 - `call_site_hook` on ARM64 rewrites `B`/`BL` imm26 sites (`analyze_call_site` accepts rel_jump/rel_call on aarch64), with a near thunk when needed.
 - `eat_hook`'s ARM64 thunk is `LDR x16,#8; BR x16; .quad`, with the target at +8 and retargeted atomically.

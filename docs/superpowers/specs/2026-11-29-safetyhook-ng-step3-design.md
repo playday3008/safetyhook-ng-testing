@@ -19,7 +19,7 @@ Build-order step 3 from `2026-11-28-safetyhook-ng-design.md`. It adds AArch64 to
 
 - ARM64EC and ARM64X (parent spec non-goal).
 - Pointer authentication (arm64e is Apple-only).
-- BTI-guarded executables beyond what the parent spec lists. Trampolines start with `BTI j`, and returning into guarded code uses a direct `B`.
+- BTI-guarded executables beyond what the parent spec lists. An inline-hook trampoline puts `BTI jc` (`D50324DF`) at original()'s entry, after the destination thunk when there is one, because user code reaches original() through `BLR`; mid-hook stubs begin with `BTI j`. Returning into guarded code uses a direct `B`.
 - Apple platforms.
 
 ## Decisions (controller calls under the standing goal; recorded for the user)
@@ -27,8 +27,9 @@ Build-order step 3 from `2026-11-28-safetyhook-ng-design.md`. It adds AArch64 to
 - **Reach and patch forms.**
   - **Target side:** the patch is `B imm26`, 4 bytes, +/-128 MiB, branching into the trampoline. That is the default form, named by `jump_form::rel32`, documented per arch as the "short direct branch".
   - **Return side:** the jump back from the trampoline to `target + stolen` must also be a direct `B`. So the trampoline must lie within +/-128 MiB of the target for every form, which makes `alloc::nearby` / `pool` mandatory in practice.
-  - **Destination too far from the trampoline:** a thunk inside the trampoline does `LDR x16, #8; BR x16; .quad dest`. Clobbering x16 is allowed there: the thunk only runs on entry into the destination, so it is the AAPCS64 IP0 veneer case for inline hooks. Mid-hook stubs are always near.
-  - **`jump_form::abs_indirect`** (16 bytes, `LDR x16, #8; BR x16; .quad trampoline` at the target) exists on ARM64 only behind `options::allow_scratch_clobber = true`, which is new and false by default. With it set, the jump back may use `LDR x16 / BR x16` when the trampoline is far. Without it, `abs_indirect` reports `errc::ip_relative_out_of_range` on ARM64.
+  - **Trampoline layout:** `[LDR x16, #8; BR x16; .quad dest, only if dest is beyond B reach of the target][BTI jc][relocated code][B target+stolen]`. The target patch is `B dest` when dest is within B reach of the target, else `B` to the thunk. original() returns the address of the `BTI jc`.
+  - **Destination too far from the target:** the thunk at the start of the trampoline does `LDR x16, #8; BR x16; .quad dest`. Clobbering x16 is allowed there: the thunk only runs on entry into the destination, so it is the AAPCS64 IP0 veneer case for inline hooks. Mid-hook stubs are always near.
+  - **`jump_form::abs_indirect`** (16 bytes, `LDR x16, #8; BR x16; .quad dest` at the target, as the x64 absolute form jumps straight to the destination) exists on ARM64 only behind `options::allow_scratch_clobber = true`, which is new and false by default. With it set, the trampoline may be allocated anywhere, and the jump back uses `LDR x16 / BR x16` when the trampoline is beyond B reach. Without it, `abs_indirect` reports `errc::ip_relative_out_of_range` on ARM64.
   - **`jump_form::hot_patch`** stays x86-only.
 - **Relocator rules**, all re-encoded from the instruction bits. The decoder classifies; the relocator re-encodes:
   - `B` / `BL imm26`: keep direct if reachable. Otherwise `B` becomes `LDR x16, #8; BR x16; .quad` and `BL` becomes `LDR x16, #12; BLR x16; B #12; .quad`. The x16 clobber is acceptable here because control is leaving the function, as with a veneer.
@@ -66,7 +67,7 @@ Build-order step 3 from `2026-11-28-safetyhook-ng-design.md`. It adds AArch64 to
   - `linux_raw_syscall` gains an AArch64 path: `svc #0` with `x8 = 226` (`mprotect`). A `#else #error` for unknown arches closes the deferred step-1 finding.
   - Page sizes may be 16 or 64 KiB on Linux ARM64. `os::info()` already uses `sysconf`, and allocation granularity follows the page size.
   - `max_address` on AArch64 Linux is `(1 << 48) - page`; on Windows ARM64 it comes from `GetSystemInfo` as before.
-- **Call-site hooks** on ARM64 rewrite `B` / `BL imm26` sites. A destination out of reach goes through a near thunk, as on x64.
+- **Call-site hooks** on ARM64 rewrite `B` / `BL imm26` sites. A destination out of reach goes through a near thunk, as on x64. The thunk is `LDR x16, #8; BR x16; .quad dest`; once published it is never freed, and resetting the hook retargets its literal to the old target with one aligned 8-byte store, so a later hook chained to it reaches the original. The x64 thunk keeps jumping to the destination.
 - **The EAT thunk** on ARM64 is `LDR x16, #8; BR x16; .quad` at a 16-aligned address, retargeted atomically on reset as on x64.
 - **Build.**
   - Presets `linux-arm64-gcc` and `linux-arm64-clang` run natively inside the container image `localhost/shng-arm64-build`.
