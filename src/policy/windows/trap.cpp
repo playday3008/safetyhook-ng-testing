@@ -20,6 +20,12 @@
 #include <safetyhook-ng/policy/threads.hpp>
 
 namespace shng::detail {
+    namespace {
+        using protect_fn = auto (*)(std::uintptr_t, std::size_t, os::access)
+            -> std::expected<memory::restore_token, error>;
+        using restore_fn = void (*)(const memory::restore_token &);
+    } // namespace
+
 #if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
     namespace {
         using nt_status   = LONG;
@@ -27,9 +33,6 @@ namespace shng::detail {
         using rtl_qpc_fn  = BOOLEAN(NTAPI *)(LARGE_INTEGER *);
         using nt_get_next_thread_fn =
             nt_status(NTAPI *)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
-        using protect_fn = auto (*)(std::uintptr_t, std::size_t, os::access)
-            -> std::expected<memory::restore_token, error>;
-        using restore_fn = void (*)(const memory::restore_token &);
 
         constexpr nt_status k_status_no_more_entries = static_cast<nt_status>(0x8000001AU);
 
@@ -727,14 +730,14 @@ namespace shng::detail {
         return result;
     }
 #elifdef SHNG_ARCH_ARM64
-    auto win_trap_run(std::span<const threads::ip_map> /*maps*/,
-                      function_ref<std::expected<void, error>()> /*fn*/,
-                      const options & /*o*/,
-                      auto (* /*protect*/)(std::uintptr_t, std::size_t, os::access)
-                          ->std::expected<memory::restore_token, error>,
-                      void (* /*restore*/)(const memory::restore_token &))
-        -> std::expected<void, error> {
-        return make_error(errc::unsupported_instruction);
+    // The fault handler and the sweep read x86 and x64 contexts and TEB fields, so on ARM64
+    // the trap is win_suspend_all.
+    auto win_trap_run(std::span<const threads::ip_map>           maps,
+                      function_ref<std::expected<void, error>()> fn,
+                      const options                             &o,
+                      protect_fn /*protect*/,
+                      restore_fn /*restore*/) -> std::expected<void, error> {
+        return win_suspend_all_run(maps, fn, o, threads::enumerator::nt_get_next_thread);
     }
 #else
 #    error "safetyhook-ng: win_trap has no implementation for this architecture"

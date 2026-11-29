@@ -8,20 +8,20 @@ target_sources(safetyhook-ng.tests PRIVATE
 # Hooks x86 code with inline hooks; skipped elsewhere, see test_arm64_pending.cpp.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")
     target_sources(safetyhook-ng.tests PRIVATE test_threads_windows.cpp)
-endif()
 
-# Loaded and unloaded by test_threads_windows.cpp; next to the test executable so LoadLibrary
-# finds it in the application directory.
-add_library(safetyhook-ng.trap_unload SHARED support/trap_unload_dll.cpp)
-target_link_libraries(safetyhook-ng.trap_unload PRIVATE ${SHNG_INTERNAL_LIBRARY})
-target_compile_options(safetyhook-ng.trap_unload PRIVATE ${SHNG_WARNING_OPTIONS})
-set_target_properties(safetyhook-ng.trap_unload PROPERTIES
-    CXX_STANDARD 23
-    CXX_STANDARD_REQUIRED ON
-    CXX_EXTENSIONS OFF
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
-)
-add_dependencies(safetyhook-ng.tests safetyhook-ng.trap_unload)
+    # Loaded and unloaded by test_threads_windows.cpp; next to the test executable so
+    # LoadLibrary finds it in the application directory.
+    add_library(safetyhook-ng.trap_unload SHARED support/trap_unload_dll.cpp)
+    target_link_libraries(safetyhook-ng.trap_unload PRIVATE ${SHNG_INTERNAL_LIBRARY})
+    target_compile_options(safetyhook-ng.trap_unload PRIVATE ${SHNG_WARNING_OPTIONS})
+    set_target_properties(safetyhook-ng.trap_unload PROPERTIES
+        CXX_STANDARD 23
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
+    )
+    add_dependencies(safetyhook-ng.tests safetyhook-ng.trap_unload)
+endif()
 
 # Loaded by test_pe_hooks_windows.cpp at run time, never linked, so the shared test executable
 # can use them too. pe_export has a by-name export, a NONAME ordinal export and a forwarder;

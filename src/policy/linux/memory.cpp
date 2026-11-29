@@ -41,8 +41,8 @@ namespace shng::memory {
             return errno;
         }
 
-#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_X86)
         auto raw_mprotect(std::uintptr_t address, std::size_t size, int prot) -> int {
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_X86)
             // The asm statements below modify `ret`, which the check does not see.
             // NOLINTNEXTLINE(misc-const-correctness)
             std::intptr_t ret = SYS_mprotect;
@@ -61,15 +61,27 @@ namespace shng::memory {
                                  : "D"(address), "c"(size), "d"(prot)
                                  : "memory");
 #    endif
+#elifdef SHNG_ARCH_ARM64
+            static_assert(SYS_mprotect == 226);
+            // The number travels in x8, the arguments in x0-x2, and the result comes back in x0.
+            // Explicit register variables pin the operands; they stay plain, non-const locals.
+            // NOLINTBEGIN(misc-const-correctness)
+            register std::intptr_t  nr __asm__("x8") = SYS_mprotect;
+            register std::uintptr_t x0 __asm__("x0") = address;
+            register std::size_t    x1 __asm__("x1") = size;
+            register std::intptr_t  x2 __asm__("x2") = prot;
+            // NOLINTEND(misc-const-correctness)
+            __asm__ __volatile__("svc #0" : "+r"(x0) : "r"(nr), "r"(x1), "r"(x2) : "memory");
+            const auto ret = static_cast<std::intptr_t>(x0);
+#else
+#    error "safetyhook-ng: no raw mprotect system call for this architecture"
+#endif
             // The kernel returns -errno in [-4095, -1].
             if (ret < 0 && ret >= -4095) {
                 return static_cast<int>(-ret);
             }
             return 0;
         }
-#elifndef SHNG_ARCH_ARM64
-#    error "safetyhook-ng: no raw mprotect system call for this architecture"
-#endif
 
         template<mprotect_fn Mprotect>
         void restore_with(const restore_token &token) {
@@ -217,21 +229,6 @@ namespace shng::memory {
         return write_with<&libc_mprotect>(address, bytes);
     }
 
-#ifdef SHNG_ARCH_ARM64
-    auto linux_raw_syscall::protect(std::uintptr_t address,
-                                    std::size_t /*size*/,
-                                    os::access /*prot*/) -> std::expected<restore_token, error> {
-        return make_error(errc::unsupported_instruction, address);
-    }
-
-    // protect never hands out a token on ARM64, so there is nothing to restore.
-    void linux_raw_syscall::restore(const restore_token & /*token*/) {}
-
-    auto linux_raw_syscall::write(std::uintptr_t address, std::span<const std::uint8_t> /*bytes*/)
-        -> std::expected<void, error> {
-        return make_error(errc::unsupported_instruction, address);
-    }
-#else
     auto linux_raw_syscall::protect(std::uintptr_t address, std::size_t size, os::access prot)
         -> std::expected<restore_token, error> {
         return protect_with<&raw_mprotect>(address, size, prot);
@@ -245,7 +242,6 @@ namespace shng::memory {
         -> std::expected<void, error> {
         return write_with<&raw_mprotect>(address, bytes);
     }
-#endif
 
     auto linux_proc_self_mem::protect(std::uintptr_t address, std::size_t size, os::access prot)
         -> std::expected<restore_token, error> {

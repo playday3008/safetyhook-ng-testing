@@ -34,10 +34,8 @@ namespace shng::memory {
             -> std::expected<void, error>;
     };
 
-    /// `mprotect` issued with an inline `syscall` (x64) or `int $0x80` (x86) instead of libc, so
-    /// an interposed `mprotect` or `syscall()` never sees it. On ARM64 protect and write fail
-    /// with errc::unsupported_instruction until the AArch64 system call is added later in
-    /// step 3.
+    /// `mprotect` issued with an inline `syscall` (x64), `int $0x80` (x86) or `svc #0` (ARM64)
+    /// instead of libc, so an interposed `mprotect` or `syscall()` never sees it.
     struct linux_raw_syscall {
         /// Same contract as posix_mprotect::prepare.
         SHNG_API static void prepare();

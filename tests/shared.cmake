@@ -22,8 +22,10 @@ set_target_properties(safetyhook-ng.tests-shared PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
 )
 if(WIN32)
-    add_dependencies(safetyhook-ng.tests-shared
-        safetyhook-ng.trap_unload safetyhook-ng.pe_export safetyhook-ng.pe_import)
+    add_dependencies(safetyhook-ng.tests-shared safetyhook-ng.pe_export safetyhook-ng.pe_import)
+    if(TARGET safetyhook-ng.trap_unload)
+        add_dependencies(safetyhook-ng.tests-shared safetyhook-ng.trap_unload)
+    endif()
 endif()
 catch_discover_tests(safetyhook-ng.tests-shared DISCOVERY_MODE PRE_TEST TEST_PREFIX "shared.")
 

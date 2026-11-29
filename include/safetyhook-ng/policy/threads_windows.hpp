@@ -88,8 +88,8 @@ namespace shng::threads {
     /// registering a handler again. A 32-bit process running without DEP, where a
     /// non-executable page still executes, also gets win_suspend_all.
     ///
-    /// On ARM64 every call fails with errc::unsupported_instruction, with `fn` not run, until
-    /// ARM64 support for this policy is added later in step 3.
+    /// On ARM64 this policy is win_suspend_all<>: the trap's fault handling and thread sweep
+    /// are written for x86 and x64 contexts and the TEB layout there.
     struct win_trap {
         template<memory::memory_policy M>
         static auto run_frozen(std::span<const ip_map>                            maps,

@@ -28,16 +28,10 @@
 
 #if defined(SHNG_OS_LINUX)
 
-// linux_raw_syscall has no AArch64 system call yet; its ARM64 behaviour has its own test below.
 // The list is a macro because TEMPLATE_TEST_CASE takes the types as macro arguments.
-#    ifdef SHNG_ARCH_ARM64
-#        define SHNG_TEST_MEMORY_POLICIES \
-            shng::memory::posix_mprotect, shng::memory::linux_proc_self_mem
-#    else
-#        define SHNG_TEST_MEMORY_POLICIES                                  \
-            shng::memory::posix_mprotect, shng::memory::linux_raw_syscall, \
-                shng::memory::linux_proc_self_mem
-#    endif
+#    define SHNG_TEST_MEMORY_POLICIES                                  \
+        shng::memory::posix_mprotect, shng::memory::linux_raw_syscall, \
+            shng::memory::linux_proc_self_mem
 
 namespace {
     using shng::os::access;
@@ -205,27 +199,6 @@ TEMPLATE_TEST_CASE("protect reports the kernel errno", "[memory]", SHNG_TEST_MEM
     ::munmap(m, page());
 }
 
-#    ifdef SHNG_ARCH_ARM64
-TEST_CASE("raw_syscall fails with unsupported_instruction on ARM64 and changes nothing",
-          "[memory]") {
-    auto code = shng::test::make_code(k_ret);
-    REQUIRE(code.address() != 0);
-    REQUIRE(shng::memory::posix_mprotect::protect(code.address(), page(), rx).has_value());
-
-    const auto token = shng::memory::linux_raw_syscall::protect(code.address(), page(), rwx);
-    REQUIRE_FALSE(token.has_value());
-    CHECK(token.error().code == shng::errc::unsupported_instruction);
-    CHECK(prot_at(code.address()) == rx);
-
-    const auto written = shng::memory::linux_raw_syscall::write(code.address(), k_nop_ret);
-    REQUIRE_FALSE(written.has_value());
-    CHECK(written.error().code == shng::errc::unsupported_instruction);
-    CHECK(std::memcmp(reinterpret_cast<const void *>(code.address()), k_ret.data(), k_ret.size()) ==
-          0);
-    CHECK(prot_at(code.address()) == rx);
-}
-#    endif
-
 TEST_CASE("proc_self_mem writes without changing protection", "[memory]") {
     auto code = shng::test::make_code(k_ret);
     REQUIRE(code.address() != 0);
@@ -296,6 +269,30 @@ TEST_CASE("maps parser handles more than 4 KiB of maps", "[memory][os]") {
     for (void *m : maps) {
         ::munmap(m, page());
     }
+}
+
+TEST_CASE("arm64 max_address follows the highest mapping", "[os]") {
+    constexpr std::uint64_t k4  = 0x1000;
+    constexpr std::uint64_t k16 = 0x4000;
+    constexpr std::uint64_t b39 = std::uint64_t {1} << 39;
+    constexpr std::uint64_t b48 = std::uint64_t {1} << 48;
+    // 39-bit kernel: the stack ends a little below 2^39.
+    STATIC_REQUIRE(shng::detail::arm64_max_address(0x7FF7FFF000, k4) == b39 - k4);
+    STATIC_REQUIRE(shng::detail::arm64_max_address(b39, k4) == b39 - k4);
+    // 48-bit kernel, 16 KiB and 4 KiB pages.
+    STATIC_REQUIRE(shng::detail::arm64_max_address(0xFFFFF7FFC000, k16) == b48 - k16);
+    STATIC_REQUIRE(shng::detail::arm64_max_address(b48, k4) == b48 - k4);
+    // A mapping above 48 bits on a 52-bit kernel is capped.
+    STATIC_REQUIRE(shng::detail::arm64_max_address(0xFFFFFFFFFF000, k4) == b48 - k4);
+    // Nothing known.
+    STATIC_REQUIRE(shng::detail::arm64_max_address(0, k4) == b48 - k4);
+
+    const auto end = shng::detail::maps::highest_end();
+    REQUIRE(end.has_value());
+    CHECK(*end != 0);
+#    ifdef SHNG_ARCH_ARM64
+    CHECK(shng::os::info().max_address == shng::detail::arm64_max_address(*end, page()));
+#    endif
 }
 
 TEST_CASE("maps parser reports the gap between two mappings as free", "[memory][os]") {

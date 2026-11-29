@@ -60,11 +60,6 @@ namespace {
 } // namespace
 
 TEST_CASE("easy hook deduces signature", "[easy]") {
-#if defined(SHNG_ARCH_ARM64) && defined(SHNG_OS_LINUX)
-    // shng::hook uses the default policies, and under qemu-user the emulator's own RCU thread
-    // in /proc/self/task blocks the stop signal, so every freeze times out.
-    SKIP("signal_stop cannot freeze under qemu-user until the ARM64 thread policy work");
-#endif
     auto h = shng::hook(&add, &add_hooked);
     STATIC_REQUIRE(
         std::is_same_v<decltype(h), std::expected<shng::inline_hook<int(int, int)>, shng::error>>);

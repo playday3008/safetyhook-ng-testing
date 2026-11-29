@@ -34,8 +34,10 @@ namespace shng::os {
             // library never passes one.
             const std::uintptr_t top = (std::uintptr_t {1} << 47) - page;
 #elifdef SHNG_ARCH_ARM64
-            // Likewise 48 bits on AArch64, also on kernels configured for 52-bit addresses.
-            const std::uintptr_t top = (std::uintptr_t {1} << 48) - page;
+            // The user address space follows the kernel's VA_BITS, so it is read off the
+            // highest mapping.
+            const auto           end = detail::maps::highest_end();
+            const std::uintptr_t top = detail::arm64_max_address(end ? *end : 0, page);
 #elifdef SHNG_ARCH_X86
             const std::uintptr_t top = 0xFFFFF000;
 #else

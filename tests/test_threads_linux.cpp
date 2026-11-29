@@ -40,18 +40,77 @@ namespace {
 
     using stop_policies = with_threads<default_policies, threads::linux_signal_stop<>>;
 
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_X86)
     /// mov eax, 42; mov ecx, 1; add eax, ecx; nop; nop; ret.
     constexpr std::array<std::uint8_t, 15> k_ret43 {
         0xB8, 0x2A, 0x00, 0x00, 0x00, 0xB9, 0x01, 0x00, 0x00, 0x00, 0x01, 0xC8, 0x90, 0x90, 0xC3};
 
+    /// mov eax, 43; ret, then padding: rel32 fits, the 14-byte absolute form does not.
+    constexpr std::array<std::uint8_t, 16> k_short43 {0xB8,
+                                                      0x2B,
+                                                      0x00,
+                                                      0x00,
+                                                      0x00,
+                                                      0xC3,
+                                                      0xCC,
+                                                      0xCC,
+                                                      0xCC,
+                                                      0xCC,
+                                                      0xCC,
+                                                      0xCC,
+                                                      0xCC,
+                                                      0xCC,
+                                                      0xCC,
+                                                      0xCC};
+
     /// xor eax, eax; cmp al, [rdx]; jz -4; mov eax, 42; ret. The loop at offset 2 spins while
     /// the byte rdx (edx on x86) points at is 0, and lies entirely inside the 6 bytes a rel32
     /// patch steals, so its relocated copy in the trampoline reads the same flag.
-    constexpr std::array<std::uint8_t, 12> k_spin_at_2 {
+    constexpr std::array<std::uint8_t, 12> k_spin {
         0x31, 0xC0, 0x3A, 0x02, 0x74, 0xFC, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3};
 
-#if defined(SHNG_ARCH_X64)
-    /// The third integer argument travels in rdx.
+    /// The patch that steals exactly the loop of k_spin.
+    using spin_patch                    = patch::rel32_only;
+    constexpr std::size_t k_spin_stolen = 6;
+#elifdef SHNG_ARCH_ARM64
+    /// mov w0, #42; mov w1, #1; add w0, w0, w1; nop; ret.
+    constexpr std::array<std::uint8_t, 20> k_ret43 {0x40, 0x05, 0x80, 0x52, 0x21, 0x00, 0x80,
+                                                    0x52, 0x00, 0x00, 0x01, 0x0B, 0x1F, 0x20,
+                                                    0x03, 0xD5, 0xC0, 0x03, 0x5F, 0xD6};
+
+    /// mov w0, #43; ret, then brk #0 padding.
+    constexpr std::array<std::uint8_t, 16> k_short43 {0x60,
+                                                      0x05,
+                                                      0x80,
+                                                      0x52,
+                                                      0xC0,
+                                                      0x03,
+                                                      0x5F,
+                                                      0xD6,
+                                                      0x00,
+                                                      0x00,
+                                                      0x20,
+                                                      0xD4,
+                                                      0x00,
+                                                      0x00,
+                                                      0x20,
+                                                      0xD4};
+
+    /// mov w0, #0; ldrb w9, [x2]; cbz w9, -4; mov w0, #42; ret. The loop at offset 4 spins
+    /// while the byte x2 points at is 0, and lies entirely inside the 16 bytes the absolute
+    /// patch steals, so its relocated copy in the trampoline reads the same flag. x16 is dead
+    /// at the target and at the ret the trampoline jumps back to.
+    constexpr std::array<std::uint8_t, 20> k_spin {0x00, 0x00, 0x80, 0x52, 0x49, 0x00, 0x40,
+                                                   0x39, 0xE9, 0xFF, 0xFF, 0x34, 0x40, 0x05,
+                                                   0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6};
+
+    /// The patch that steals exactly the loop of k_spin; B would steal only the first word.
+    using spin_patch                    = patch::abs_only;
+    constexpr std::size_t k_spin_stolen = 16;
+#endif
+
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
+    /// The third integer argument travels in rdx (x2 on ARM64).
     using spin_fn = int(int, int, const volatile std::uint8_t *);
 
     auto spin_seven(int /*a*/, int /*b*/, const volatile std::uint8_t * /*flag*/) -> int {
@@ -80,6 +139,17 @@ namespace {
     }
 
     using ret43_hook = inline_hook<int(), stop_policies>;
+
+#ifdef SHNG_ARCH_ARM64
+    /// prefer_rel32 has a single form on ARM64; with the absolute form after it, a retry
+    /// after a failed freeze would show.
+    struct rel32_then_abs {
+        static constexpr std::array forms {jump_form::rel32, jump_form::abs_indirect};
+    };
+    using retry_hook = inline_hook<int(), with_patch<stop_policies, rel32_then_abs>>;
+#else
+    using retry_hook = ret43_hook;
+#endif
 
     auto bytes_at(std::uintptr_t address, std::size_t size) -> std::vector<std::uint8_t> {
         std::vector<std::uint8_t> out(size);
@@ -124,6 +194,13 @@ namespace {
         }
     }
 
+    /// tools/arm64-container.sh sets SHNG_TEST_UNDER_QEMU=1, as the tests run under qemu-user
+    /// there.
+    auto under_qemu() -> bool {
+        const char *v = std::getenv("SHNG_TEST_UNDER_QEMU");
+        return v != nullptr && v[0] == '1';
+    }
+
     /// The state letter /proc reports for thread `tid` of this process, or 0.
     auto task_state(pid_t tid) -> char {
         std::array<char, 64> path {};
@@ -139,13 +216,20 @@ namespace {
         return paren != nullptr && paren[1] == ' ' ? paren[2] : 0;
     }
 
-    /// A thread that cannot take the stop signal although it does not block it: it is the
-    /// parent side of a vfork, which sleeps uninterruptibly until the child, waiting on a pipe,
-    /// exits on release().
+    /// A thread that cannot take the stop signal although signal_stop does not see it block
+    /// the signal. Natively it is the parent side of a vfork, which sleeps uninterruptibly until
+    /// the child, waiting on a pipe, exits on release(). qemu-user runs vfork as fork, but a
+    /// guest thread there can simply block the signal: the SigBlk mask signal_stop reads is the
+    /// emulator's host mask, in which the guest's real-time signals have other numbers.
     class stalled_thread {
       public:
         stalled_thread() {
             REQUIRE(::pipe2(pipe_.data(), O_CLOEXEC) == 0);
+            if (under_qemu()) {
+                thread_ = std::thread([this] { block_and_wait(); });
+                wait_for([&] { return tid_.load() != 0; });
+                return;
+            }
             thread_ = std::thread([this] { run(); });
             wait_for([&] { return tid_.load() != 0; });
             for (int i = 0; i < 5000 && task_state(tid_.load()) != 'D'; ++i) {
@@ -182,6 +266,21 @@ namespace {
             }
             int status = 0;
             ok_.store(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status));
+        }
+
+        void block_and_wait() {
+            sigset_t set;
+            sigemptyset(&set);
+            for (int sig = SIGRTMIN; sig <= SIGRTMAX; ++sig) {
+                sigaddset(&set, sig);
+            }
+            pthread_sigmask(SIG_BLOCK, &set, nullptr);
+            tid_.store(static_cast<pid_t>(syscall(SYS_gettid)));
+            char       go      = 0;
+            const bool read_ok = ::read(pipe_[0], &go, 1) == 1;
+            // A stop signal left pending would end the process here.
+            pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
+            ok_.store(read_ok);
         }
 
         std::array<int, 2> pipe_ {-1, -1};
@@ -263,8 +362,8 @@ TEST_CASE("hooking a function other threads are spinning in", "[threads]") {
 }
 
 TEST_CASE("ip inside stolen bytes is moved to trampoline", "[threads]") {
-    using hook_t = inline_hook<spin_fn, with_patch<stop_policies, patch::rel32_only>>;
-    auto code    = test::make_code(k_spin_at_2);
+    using hook_t = inline_hook<spin_fn, with_patch<stop_policies, spin_patch>>;
+    auto code    = test::make_code(k_spin);
     REQUIRE(code.address() != 0);
 
     volatile std::uint8_t flag {0};
@@ -275,15 +374,18 @@ TEST_CASE("ip inside stolen bytes is moved to trampoline", "[threads]") {
         result.store(call_spin(code.as<spin_fn>(), &flag));
     });
     wait_for([&] { return entered.load(); });
-    // Long enough that the worker sits in the loop at offset 2 or 4 when it is frozen.
+    // Long enough that the worker sits in the loop when it is frozen.
     std::this_thread::sleep_for(50ms);
 
-    auto h = hook_t::create(code.as<spin_fn>(), &spin_seven);
-    flag   = 1;
+    options o;
+    // The absolute form on ARM64 clobbers x16, which k_spin leaves dead.
+    o.allow_scratch_clobber = true;
+    auto h                  = hook_t::create(code.as<spin_fn>(), &spin_seven, o);
+    flag                    = 1;
     worker.join();
 
     REQUIRE(h.has_value());
-    CHECK(h->original_bytes().size() == 6);
+    CHECK(h->original_bytes().size() == k_spin_stolen);
     // 42 only if the worker left the loop through the trampoline copy; 7 would mean it was not
     // yet inside the target, and a missed remap would have crashed in the patch bytes.
     CHECK(result.load() == 42);
@@ -330,6 +432,9 @@ TEST_CASE("signal_stop no deadlock with malloc-hammering threads", "[threads]") 
 }
 
 TEST_CASE("signal_stop skips a thread that blocks the signal", "[threads]") {
+    if (under_qemu()) {
+        SKIP("qemu-user shows its host signal mask, so a blocking guest thread is not seen");
+    }
     auto code = test::make_code(k_ret43);
     REQUIRE(code.address() != 0);
 
@@ -395,25 +500,8 @@ TEST_CASE("signal_stop fails cleanly when a thread cannot take the signal", "[th
 }
 
 TEST_CASE("signal_stop freeze failure is not retried with the next form", "[threads]") {
-    // mov eax, 43; ret, then padding: rel32 fits, the 14-byte absolute form does not.
-    constexpr std::array<std::uint8_t, 16> k_short43 {0xB8,
-                                                      0x2B,
-                                                      0x00,
-                                                      0x00,
-                                                      0x00,
-                                                      0xC3,
-                                                      0xCC,
-                                                      0xCC,
-                                                      0xCC,
-                                                      0xCC,
-                                                      0xCC,
-                                                      0xCC,
-                                                      0xCC,
-                                                      0xCC,
-                                                      0xCC,
-                                                      0xCC};
-    auto                                   short_code = test::make_code(k_short43);
-    auto                                   long_code  = test::make_code(k_ret43);
+    auto short_code = test::make_code(k_short43);
+    auto long_code  = test::make_code(k_ret43);
     REQUIRE(short_code.address() != 0);
     REQUIRE(long_code.address() != 0);
 
@@ -421,11 +509,12 @@ TEST_CASE("signal_stop freeze failure is not retried with the next form", "[thre
 
     constexpr int timeout_ms = 300;
     options       o;
-    o.freeze_timeout_ms   = timeout_ms;
-    const auto short_hook = ret43_hook::create(short_code.as<int()>(), &seven, o);
+    o.freeze_timeout_ms     = timeout_ms;
+    o.allow_scratch_clobber = true;
+    const auto short_hook   = retry_hook::create(short_code.as<int()>(), &seven, o);
     // Every form analyses on the long target, so a retry would freeze once per form.
     const auto start     = std::chrono::steady_clock::now();
-    const auto long_hook = ret43_hook::create(long_code.as<int()>(), &seven, o);
+    const auto long_hook = retry_hook::create(long_code.as<int()>(), &seven, o);
     const auto elapsed   = std::chrono::steady_clock::now() - start;
     CHECK(stalled.release());
 
@@ -605,6 +694,11 @@ namespace {
 } // namespace
 
 TEST_CASE("signal_stop ignores a zombie thread-group leader", "[threads]") {
+    if (under_qemu()) {
+        // Checked with a plain C program: once the leader is a zombie, reading /proc/self/maps
+        // there kills qemu-user with an internal SIGSEGV.
+        SKIP("qemu-user crashes reading /proc/self/maps after the leader exits");
+    }
     const int status = run_after_leader_exit(&hook_after_leader_exit);
     INFO("child status " << status);
     REQUIRE(status != -1);
@@ -613,6 +707,11 @@ TEST_CASE("signal_stop ignores a zombie thread-group leader", "[threads]") {
 }
 
 TEST_CASE("proc_self_mem writes after the leader exits", "[threads]") {
+    if (under_qemu()) {
+        // Checked with a plain C program: once the leader is a zombie, reading /proc/self/maps
+        // there kills qemu-user with an internal SIGSEGV.
+        SKIP("qemu-user crashes reading /proc/self/maps after the leader exits");
+    }
     const int status = run_after_leader_exit(&proc_mem_after_leader_exit);
     INFO("child status " << status);
     REQUIRE(status != -1);

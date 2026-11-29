@@ -28,8 +28,10 @@ if ! podman image exists "$image"; then
 fi
 
 # keep-id maps the host user into the container, so build/ stays owned by them.
+# SHNG_TEST_UNDER_QEMU tells the tests that they run under qemu-user (see
+# tests/test_threads_linux.cpp).
 exec podman run --rm --arch arm64 --userns=keep-id \
-    -v "$repo":/src:Z -w /src \
+    -v "$repo":/src:Z -w /src -e SHNG_TEST_UNDER_QEMU=1 \
     "$image" \
     bash -euo pipefail -c '
         preset=$1 config=$2

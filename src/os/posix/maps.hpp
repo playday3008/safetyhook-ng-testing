@@ -2,6 +2,8 @@
 
 #include <cstdint>
 
+#include <algorithm>
+#include <bit>
 #include <expected>
 #include <sys/mman.h>
 
@@ -23,6 +25,21 @@ namespace shng::detail {
         }
         return prot;
     }
+
+    /// The highest address the library uses on AArch64 Linux, given the end of the highest
+    /// mapping of the process (0 if none is known): a user address space of the next power of
+    /// two at or above that end, at most 48 bits, less a page. TASK_SIZE is a power of two set
+    /// by the kernel's VA_BITS (39 on some 4 KiB-page kernels, 48 on most) and the stack is
+    /// mapped just below it. A kernel with 52-bit addresses maps nothing above 48 bits without
+    /// an address hint there, and the library never passes one.
+    constexpr auto arm64_max_address(std::uint64_t highest_end, std::uint64_t page) noexcept
+        -> std::uint64_t {
+        constexpr std::uint64_t cap = std::uint64_t {1} << 48;
+        if (highest_end == 0 || highest_end > cap) {
+            return cap - page;
+        }
+        return std::min(cap, std::bit_ceil(highest_end)) - page;
+    }
 } // namespace shng::detail
 
 namespace shng::detail::maps {
@@ -31,4 +48,8 @@ namespace shng::detail::maps {
     /// Streams `/proc/self/maps`, or `/proc/thread-self/maps` if that reads empty because the
     /// thread-group leader has exited, through a stack buffer and never touches the heap.
     auto find(std::uintptr_t address) -> std::expected<os::region, error>;
+
+    /// The end of the highest mapping of the process, or 0 if it lists none. Reads the maps
+    /// file as find() does.
+    auto highest_end() -> std::expected<std::uintptr_t, error>;
 } // namespace shng::detail::maps

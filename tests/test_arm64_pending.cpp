@@ -13,14 +13,8 @@ TEST_CASE("test_mid_hook.cpp: x86/x64 only until the ARM64 mid-hook stub", "[mid
     SKIP("needs the ARM64 mid-hook stub");
 }
 
-#ifdef SHNG_OS_LINUX
-TEST_CASE("test_threads_linux.cpp: x86/x64 only until the ARM64 signal_stop tests", "[threads]") {
-    SKIP("needs ARM64 code for the signal_stop tests");
-}
-#endif
-
 #ifdef SHNG_OS_WINDOWS
-TEST_CASE("test_threads_windows.cpp: x86/x64 only until ARM64 win_trap", "[threads]") {
-    SKIP("needs ARM64 win_trap");
+TEST_CASE("test_threads_windows.cpp: hooks x86 code", "[threads]") {
+    SKIP("needs ARM64 code for the Windows thread policy tests");
 }
 #endif

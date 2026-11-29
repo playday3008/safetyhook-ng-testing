@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include <algorithm>
 #include <array>
 #include <expected>
 #include <fcntl.h>
@@ -187,5 +188,17 @@ namespace shng::detail::maps {
                    .free = true};
         }
         return out;
+    }
+
+    auto highest_end() -> std::expected<std::uintptr_t, error> {
+        std::uintptr_t end = 0;
+        auto           r   = for_each_mapping([&](const mapping &m) -> bool {
+            end = std::max(end, m.end);
+            return true;
+        });
+        if (!r) {
+            return std::unexpected(r.error());
+        }
+        return end;
     }
 } // namespace shng::detail::maps
