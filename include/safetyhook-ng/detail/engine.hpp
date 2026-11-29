@@ -7,6 +7,7 @@
 #include <expected>
 
 #include <safetyhook-ng/config.hpp>
+#include <safetyhook-ng/detail/freeze_lock.hpp>
 #include <safetyhook-ng/detail/insn.hpp>
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/policy/alloc.hpp>

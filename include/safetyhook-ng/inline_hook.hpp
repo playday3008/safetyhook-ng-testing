@@ -17,6 +17,9 @@
 #include <safetyhook-ng/policy/default_policies.hpp>
 
 namespace shng {
+    template<policy_pack P>
+    class batch;
+
     namespace detail {
         /// Signature-independent part of inline_hook.
         template<policy_pack P>
@@ -118,6 +121,9 @@ namespace shng {
             }
 
           private:
+            template<policy_pack>
+            friend class shng::batch;
+
             struct state {
                 std::uintptr_t                   target {};
                 std::uintptr_t                   destination {};
@@ -249,6 +255,9 @@ namespace shng {
             typed_inline_hook() = default;
 
           private:
+            template<policy_pack>
+            friend class shng::batch;
+
             static auto create_at(std::uintptr_t target, fn_type destination, const options &o)
                 -> std::expected<Derived, error> {
                 auto hook =

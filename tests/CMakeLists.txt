@@ -8,7 +8,7 @@ add_executable(safetyhook-ng.tests
 )
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")
-    target_sources(safetyhook-ng.tests PRIVATE test_inline_hook.cpp test_x86_relocate.cpp)
+    target_sources(safetyhook-ng.tests PRIVATE test_batch.cpp test_inline_hook.cpp test_x86_relocate.cpp)
 endif()
 
 if(WIN32)
