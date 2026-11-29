@@ -1,7 +1,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -97,15 +99,18 @@ namespace {
         std::atomic<bool>        stop_ {false};
     };
 
-    /// Kills the process if `done` is not set within `limit`, so a deadlock fails the test
-    /// instead of hanging the run.
+    /// Kills the process if `limit` passes without a beat(), so a deadlock fails the test
+    /// instead of hanging the run while a merely slow run (wine under parallel load) does not.
     class watchdog {
       public:
         explicit watchdog(std::chrono::milliseconds limit)
-            : thread_([this, limit] {
-                  const auto deadline = std::chrono::steady_clock::now() + limit;
+            : limit_(limit),
+              last_(std::chrono::steady_clock::now().time_since_epoch().count()),
+              thread_([this] {
                   while (!done_.load()) {
-                      if (std::chrono::steady_clock::now() > deadline) {
+                      const auto last = std::chrono::steady_clock::time_point {
+                          std::chrono::steady_clock::duration {last_.load()}};
+                      if (std::chrono::steady_clock::now() > last + limit_) {
                           std::fputs("watchdog: deadlock, terminating\n", stderr);
                           std::fflush(stderr);
                           TerminateProcess(GetCurrentProcess(), 3);
@@ -120,9 +125,14 @@ namespace {
             thread_.join();
         }
 
+        /// Records progress.
+        void beat() { last_.store(std::chrono::steady_clock::now().time_since_epoch().count()); }
+
       private:
-        std::atomic<bool> done_ {false};
-        std::thread       thread_;
+        std::chrono::milliseconds                   limit_;
+        std::atomic<std::chrono::steady_clock::rep> last_;
+        std::atomic<bool>                           done_ {false};
+        std::thread                                 thread_;
     };
 
     /// Instruction pointer of `t`, read while it is briefly suspended.
@@ -245,9 +255,6 @@ TEMPLATE_TEST_CASE("ip inside stolen bytes is moved to trampoline",
         worker.join();
     }
     REQUIRE(spinning);
-    // ip_of suspended the worker; under wine it takes a while to run again after ResumeThread,
-    // and win_trap only catches threads that run while the pages are trapped.
-    std::this_thread::sleep_for(100ms);
 
     auto hook = inline_hook<spin_fn, with<TestType>>::create(target, &spin_seven);
     // Unhooking would move the worker back, so only the enable path is exercised here.
@@ -306,23 +313,29 @@ TEMPLATE_TEST_CASE("suspend_all no deadlock with heap-hammering threads",
         });
     }
 
-    const auto  start    = std::chrono::steady_clock::now();
-    std::size_t failures = 0;
-    // No watchdog: a deadlocked freeze would leave it suspended too.
+    // No watchdog: a deadlocked freeze would leave it suspended too. The 30 s bound applies to
+    // each cycle, not to all 100: under parallel load on wine every toolhelp snapshot is a
+    // wineserver round trip, and the total then runs past 30 s without anything deadlocking.
+    std::size_t                         failures = 0;
+    std::chrono::steady_clock::duration longest {};
     for (int i = 0; i < 100; ++i) {
-        auto hook = inline_hook<int(), with<TestType>>::create(target, &seven);
+        const auto start = std::chrono::steady_clock::now();
+        auto       hook  = inline_hook<int(), with<TestType>>::create(target, &seven);
         if (!hook || target() != 7) {
             ++failures;
         }
+        if (hook) {
+            hook->reset();
+        }
+        longest = (std::max)(longest, std::chrono::steady_clock::now() - start);
     }
-    const auto elapsed = std::chrono::steady_clock::now() - start;
     stop.store(true);
     for (auto &t : hammers) {
         t.join();
     }
 
     CHECK(failures == 0);
-    CHECK(elapsed < 30s);
+    CHECK(longest < 30s);
 }
 
 TEMPLATE_TEST_CASE("concurrent installs from two threads",
@@ -336,6 +349,7 @@ TEMPLATE_TEST_CASE("concurrent installs from two threads",
 
     std::array<std::atomic<int>, 2> ok {};
     std::atomic<int>                ready {0};
+    watchdog                        dog {30s};
     auto                            run = [&](std::size_t k) {
         auto *target = code[k].as<int()>();
         ready.fetch_add(1);
@@ -350,11 +364,11 @@ TEMPLATE_TEST_CASE("concurrent installs from two threads",
                     ok[k].fetch_add(1);
                 }
             }
+            dog.beat();
         }
     };
 
     {
-        watchdog    dog {30s};
         std::thread a(run, 0);
         std::thread b(run, 1);
         a.join();
@@ -374,4 +388,87 @@ TEST_CASE("unloading a module that used win_trap removes its handler - threads",
 
     // A handler left behind points into the unloaded image, so this would crash.
     CHECK(raise_is_handled());
+}
+
+TEST_CASE("win_trap moves a descheduled thread out of stolen bytes - threads", "[threads]") {
+    auto code = test::make_code(k_spin_until_flag);
+    REQUIRE(code.address() != 0);
+    auto *target = code.as<spin_fn>();
+
+    volatile std::uint8_t flag = 0;
+    std::atomic<int>      result {0};
+    std::thread           worker([&] { result.store(target(&flag)); });
+    const HANDLE          h = worker.native_handle();
+
+    // Park the worker inside the loop and keep it suspended across the install, so it can
+    // never fault on the trapped page: only the sweep can find it.
+    bool parked = false;
+    for (int i = 0; i < 1000 && !parked; ++i) {
+        REQUIRE(SuspendThread(h) != static_cast<DWORD>(-1));
+        CONTEXT ctx {};
+        ctx.ContextFlags = CONTEXT_CONTROL;
+        REQUIRE(GetThreadContext(h, &ctx) != 0);
+#if defined(SHNG_ARCH_X64)
+        const std::uintptr_t ip = ctx.Rip;
+#else
+        const std::uintptr_t ip = ctx.Eip;
+#endif
+        parked = ip >= code.address() + 2 && ip < code.address() + 6;
+        if (!parked) {
+            ResumeThread(h);
+            std::this_thread::sleep_for(1ms);
+        }
+    }
+    if (!parked) {
+        flag = 1;
+        worker.join();
+    }
+    REQUIRE(parked);
+
+    auto hook = inline_hook<spin_fn, with<threads::win_trap>>::create(target, &spin_seven);
+    // Still suspended: its instruction pointer must already have left the patched bytes.
+    CONTEXT after {};
+    after.ContextFlags = CONTEXT_CONTROL;
+    const bool read    = GetThreadContext(h, &after) != 0;
+    ResumeThread(h);
+    flag = 1;
+    worker.join();
+    REQUIRE(read);
+#if defined(SHNG_ARCH_X64)
+    const std::uintptr_t moved = after.Rip;
+#else
+    const std::uintptr_t moved = after.Eip;
+#endif
+    CHECK((moved < code.address() || moved >= code.address() + k_spin_until_flag.size()));
+
+    REQUIRE(hook.has_value());
+    CHECK(result.load() == 42);
+    CHECK(target(&flag) == 7);
+}
+
+TEST_CASE("win_trap fails cleanly when the freeze times out - threads", "[threads]") {
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    auto *target = code.as<int()>();
+
+    // Another thread, so the sweep has a thread to inspect after the deadline.
+    std::atomic<bool> stop {false};
+    std::thread       idle([&] {
+        while (!stop.load()) {
+            std::this_thread::sleep_for(1ms);
+        }
+    });
+
+    options o;
+    o.freeze_timeout_ms = 0;
+    auto hook           = inline_hook<int(), with<threads::win_trap>>::create(target, &seven, o);
+    stop.store(true);
+    idle.join();
+
+    REQUIRE_FALSE(hook.has_value());
+    CHECK(hook.error().code == errc::thread_freeze_failed);
+    CHECK(std::memcmp(reinterpret_cast<const void *>(code.address()),
+                      k_ret43.data(),
+                      k_ret43.size()) == 0);
+    CHECK(target() == 43);
 }

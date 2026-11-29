@@ -55,14 +55,22 @@ namespace shng::threads {
     /// that page its protection back and continues, so the install still succeeds when the
     /// installer runs code on a trapped page.
     ///
-    /// Best-effort, and opt-in rather than the default. Only threads that execute on a trapped
-    /// page during the freeze are caught: a thread that stays descheduled with its instruction
-    /// pointer inside the patched bytes is not remapped. A fault the system dispatches only after
+    /// Before `fn`, a sweep suspends each other thread just long enough to read its context and
+    /// keeps suspended only those standing on a `from` address, which no fault would reveal
+    /// because they are not running; they are remapped and resumed after `fn`. No thread is
+    /// frozen as a whole set, as win_suspend_all does.
+    ///
+    /// Best-effort, and opt-in rather than the default: a fault the system dispatches only after
     /// the trap has ended, beyond a grace period sized from the dispatch delays seen so far, is
-    /// retried without a remap, so that thread can run patched or freed bytes.
-    /// Pages of ntdll, of the module holding this library and of the module holding the memory
-    /// policy are never trapped, since the fault path runs their code. Waits for and holds the
-    /// freeze lock.
+    /// retried without a remap, so that thread can run patched or freed bytes. Pages of ntdll,
+    /// of the module holding this library and of the module holding the memory policy are never
+    /// trapped, since the fault path runs their code. Waits for and holds the freeze lock.
+    ///
+    /// Every wait is bounded by options::freeze_timeout_ms. If the sweep does not finish in
+    /// time, or meets a thread it cannot inspect, or more than 64 threads stand on `from`
+    /// addresses, everything is released and errc::thread_freeze_failed is returned with `fn`
+    /// not run. After `fn` a timeout only cuts the waiting short: the patch is in place, and a
+    /// thread still in the handler is left the trap's memory, which is then never freed.
     ///
     /// The vectored handler is registered by the first trap and stays registered, because a
     /// thread that faulted during a trap can reach it after the trap has ended. The first trap

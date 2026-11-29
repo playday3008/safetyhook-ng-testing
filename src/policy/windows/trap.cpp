@@ -7,6 +7,7 @@
 #include <atomic>
 #include <expected>
 #include <intrin.h>
+#include <memory>
 #include <new>
 #include <span>
 
@@ -22,9 +23,20 @@ namespace shng::detail {
         using nt_status   = long;
         using nt_yield_fn = nt_status(NTAPI *)();
         using rtl_qpc_fn  = BOOLEAN(NTAPI *)(LARGE_INTEGER *);
-        using protect_fn  = auto (*)(std::uintptr_t, std::size_t, os::access)
+        using nt_get_next_thread_fn =
+            nt_status(NTAPI *)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
+        using protect_fn = auto (*)(std::uintptr_t, std::size_t, os::access)
             -> std::expected<memory::restore_token, error>;
         using restore_fn = void (*)(const memory::restore_token &);
+
+        constexpr nt_status k_status_no_more_entries = static_cast<nt_status>(0x8000001AU);
+
+        constexpr DWORD k_thread_access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
+                                          THREAD_SET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION |
+                                          SYNCHRONIZE;
+
+        /// Most threads the sweep can hold on stolen-instruction boundaries at once.
+        constexpr std::size_t k_max_held = 64;
 
         /// One trapped page.
         struct page {
@@ -34,8 +46,15 @@ namespace shng::detail {
             bool trapped;
         };
 
-        /// One trap in progress, on the installing thread's stack. Lives until every thread
-        /// that found it in the handler has left.
+        /// A thread the sweep keeps suspended because it stands where the patch goes.
+        struct held_thread {
+            CONTEXT ctx;
+            HANDLE  handle;
+        };
+
+        /// One trap in progress. It owns copies of everything the handler reads, so a thread
+        /// still inside the handler when the installer gives up waiting for it can never read
+        /// freed memory: the installer leaks the section instead.
         struct section {
             std::span<const threads::ip_map> maps;
             std::span<page>                  pages;
@@ -45,6 +64,8 @@ namespace shng::detail {
             section                         *prev {};
             /// Performance counter just before the first page was trapped.
             LONGLONG trapped_at {};
+            /// options::freeze_timeout_ms in performance counter ticks.
+            LONGLONG timeout {};
             /// Set once `fn` has returned and the pages are restored.
             std::atomic<bool> done {false};
             /// Whether `fn` succeeded; written before `done`.
@@ -73,6 +94,7 @@ namespace shng::detail {
 
         constinit std::atomic<void *> g_nt_yield {nullptr};
         constinit std::atomic<void *> g_rtl_qpc {nullptr};
+        constinit std::atomic<void *> g_nt_get_next_thread {nullptr};
 
         /// Longest time, in performance counter ticks, from trapping a section's pages to a
         /// thread finding the section in the handler, over every trap so far. It bounds how long
@@ -97,6 +119,33 @@ namespace shng::detail {
             ~freeze_guard() { freeze_lock_release(); }
         };
 
+        /// `count` objects of T from the library heap, freed on destruction unless leaked.
+        template<class T>
+        class heap_array {
+          public:
+            explicit heap_array(std::size_t count)
+                : data_(count == 0 ? nullptr
+                                   : static_cast<T *>(
+                                         current_heap().allocate(count * sizeof(T), alignof(T)))),
+                  count_(data_ != nullptr ? count : 0) {}
+            heap_array(const heap_array &)                     = delete;
+            auto operator=(const heap_array &) -> heap_array & = delete;
+            ~heap_array() {
+                if (data_ != nullptr) {
+                    current_heap().deallocate(data_, count_ * sizeof(T), alignof(T));
+                }
+            }
+
+            [[nodiscard]] auto data() const -> T * { return data_; }
+            [[nodiscard]] auto size() const -> std::size_t { return count_; }
+            /// Gives up ownership; the memory is never freed.
+            void leak() { data_ = nullptr; }
+
+          private:
+            T          *data_;
+            std::size_t count_;
+        };
+
         /// Thread id straight from the TEB, so the handler calls no code outside ntdll and this
         /// module, either of which may sit on a trapped page.
         auto current_thread_id() -> DWORD {
@@ -119,16 +168,35 @@ namespace shng::detail {
             return p;
         }
 
-        /// Records how long the calling thread's fault took to reach the handler, at most.
-        /// Reads the counter through ntdll, so the handler runs no code outside ntdll and this
-        /// module.
-        void note_delay(const section &s) {
+        /// Performance counter through ntdll, so the handler runs no code outside ntdll and this
+        /// module. 0 if unavailable.
+        auto handler_ticks() -> LONGLONG {
             const auto    qpc = reinterpret_cast<rtl_qpc_fn>(g_rtl_qpc.load());
             LARGE_INTEGER now {};
             if (qpc == nullptr || qpc(&now) == 0) {
+                return 0;
+            }
+            return now.QuadPart;
+        }
+
+        auto ticks_now() -> LONGLONG {
+            LARGE_INTEGER t {};
+            QueryPerformanceCounter(&t);
+            return t.QuadPart;
+        }
+
+        auto ticks_per_second() -> LONGLONG {
+            LARGE_INTEGER f {};
+            QueryPerformanceFrequency(&f);
+            return f.QuadPart;
+        }
+
+        /// Records how long the calling thread's fault took to reach the handler, at most.
+        void note_delay(const section &s, LONGLONG now) {
+            if (now == 0) {
                 return;
             }
-            const LONGLONG delay = now.QuadPart - s.trapped_at;
+            const LONGLONG delay = now - s.trapped_at;
             LONGLONG       seen  = g_max_delay.load();
             while (delay > seen && !g_max_delay.compare_exchange_weak(seen, delay)) {
             }
@@ -158,6 +226,23 @@ namespace shng::detail {
 #else
             ctx.Eip = static_cast<DWORD>(ip);
 #endif
+        }
+
+        /// Moves `ctx` through `maps`; true if it moved.
+        auto remap(CONTEXT &ctx, std::span<const threads::ip_map> maps) -> bool {
+            const auto ip = ip_of(ctx);
+            for (const threads::ip_map &m : maps) {
+                if (m.from == ip) {
+                    set_ip(ctx, m.to);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        auto is_from(std::span<const threads::ip_map> maps, std::uintptr_t ip) -> bool {
+            return std::ranges::any_of(maps,
+                                       [&](const threads::ip_map &m) { return m.from == ip; });
         }
 
         /// A thread that faulted on a trapped page can reach the handler only after its trap is
@@ -206,7 +291,8 @@ namespace shng::detail {
             }
             s->users.fetch_add(1);
             s->arrivals.fetch_add(1);
-            note_delay(*s);
+            const LONGLONG arrived = handler_ticks();
+            note_delay(*s, arrived);
             g_walkers.fetch_sub(1);
 
             if (current_thread_id() == s->installer) {
@@ -222,23 +308,24 @@ namespace shng::detail {
                 return ours ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
             }
 
+            // Bounded by the freeze timeout: on expiry the instruction is retried, which faults
+            // and waits again while the page is still trapped.
             const nt_yield_fn yield = reinterpret_cast<nt_yield_fn>(g_nt_yield.load());
             for (unsigned spins = 1; !s->done.load(std::memory_order_acquire); ++spins) {
-                if (yield != nullptr && spins % k_spins_per_yield == 0) {
-                    yield();
+                if (spins % k_spins_per_yield == 0) {
+                    if (arrived != 0 && handler_ticks() - arrived > s->timeout) {
+                        s->users.fetch_sub(1, std::memory_order_release);
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                    if (yield != nullptr) {
+                        yield();
+                    }
                 } else {
                     YieldProcessor();
                 }
             }
             if (s->ok) {
-                CONTEXT   &ctx = *ep->ContextRecord;
-                const auto ip  = ip_of(ctx);
-                for (const threads::ip_map &m : s->maps) {
-                    if (m.from == ip) {
-                        set_ip(ctx, m.to);
-                        break;
-                    }
-                }
+                remap(*ep->ContextRecord, s->maps);
             }
             s->users.fetch_sub(1, std::memory_order_release);
             return EXCEPTION_CONTINUE_EXECUTION;
@@ -268,36 +355,13 @@ namespace shng::detail {
             }
         };
 
-        /// Heap block holding the pages of one trap, freed only while no thread is frozen.
-        class page_buffer {
-          public:
-            explicit page_buffer(std::size_t capacity)
-                : pages_(static_cast<page *>(
-                      current_heap().allocate(capacity * sizeof(page), alignof(page)))),
-                  capacity_(pages_ != nullptr ? capacity : 0) {}
-            page_buffer(const page_buffer &)                     = delete;
-            auto operator=(const page_buffer &) -> page_buffer & = delete;
-            ~page_buffer() {
-                if (pages_ != nullptr) {
-                    current_heap().deallocate(pages_, capacity_ * sizeof(page), alignof(page));
-                }
-            }
-
-            [[nodiscard]] auto data() const -> page * { return pages_; }
-
-          private:
-            page       *pages_;
-            std::size_t capacity_;
-        };
-
         /// Base of every page holding a `from` or `to` address, sorted, without duplicates or
         /// excluded pages.
         auto collect_pages(std::span<const threads::ip_map> maps,
                            std::uintptr_t                   mask,
                            const exclusions                &ex,
-                           page_buffer                     &buf) -> std::span<page> {
-            page       *out = buf.data();
-            std::size_t n   = 0;
+                           page                            *out) -> std::span<page> {
+            std::size_t n = 0;
             for (const threads::ip_map &m : maps) {
                 for (const std::uintptr_t a : {m.from, m.to}) {
                     std::construct_at(out + n++,
@@ -321,6 +385,163 @@ namespace shng::detail {
                     p.trapped = false;
                 }
             }
+        }
+
+        auto has_exited(HANDLE h) -> bool {
+            return WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+        }
+
+        /// Threads the sweep holds suspended, in storage allocated before anything is trapped.
+        class held_set {
+          public:
+            explicit held_set(std::span<held_thread> storage) : items_(storage) {}
+            held_set(const held_set &)                     = delete;
+            auto operator=(const held_set &) -> held_set & = delete;
+            ~held_set() { release(false); }
+
+            [[nodiscard]] auto full() const -> bool { return count_ == items_.size(); }
+
+            void add(HANDLE h, const CONTEXT &ctx) {
+                held_thread &t = items_[count_++];
+                t.ctx          = ctx;
+                t.handle       = h;
+            }
+
+            /// Resumes every held thread, first moving it through `maps` if `remap_ip`.
+            void release(bool remap_ip, std::span<const threads::ip_map> maps = {}) {
+                for (held_thread &t : items_.first(count_)) {
+                    if (remap_ip && remap(t.ctx, maps)) {
+                        SetThreadContext(t.handle, &t.ctx);
+                    }
+                    ResumeThread(t.handle);
+                    CloseHandle(t.handle);
+                }
+                count_ = 0;
+            }
+
+          private:
+            std::span<held_thread> items_;
+            std::size_t            count_ {};
+        };
+
+        /// What the sweep does with thread `h`: holds it suspended if it stands on a `from`
+        /// address, resumes it otherwise. Returns 0 or the error for a live thread it could not
+        /// inspect, or ERROR_TOO_MANY_THREADS if the held set is full.
+        auto inspect(HANDLE h, const section &s, held_set &held, bool &kept) -> std::uint32_t {
+            kept = false;
+            if (SuspendThread(h) == static_cast<DWORD>(-1)) {
+                return has_exited(h) ? 0 : GetLastError();
+            }
+            CONTEXT ctx {};
+            ctx.ContextFlags = CONTEXT_CONTROL;
+            // GetThreadContext also waits until the suspension has taken effect.
+            if (GetThreadContext(h, &ctx) == 0) {
+                const DWORD code = GetLastError();
+                ResumeThread(h);
+                return has_exited(h) ? 0 : code;
+            }
+            if (!is_from(s.maps, ip_of(ctx))) {
+                ResumeThread(h);
+                return 0;
+            }
+            if (held.full()) {
+                ResumeThread(h);
+                return ERROR_TOO_MANY_THREADS;
+            }
+            held.add(h, ctx);
+            kept = true;
+            return 0;
+        }
+
+        /// Finds every thread descheduled on a stolen-instruction boundary, which no fault would
+        /// ever reveal, and holds it. Every other thread is suspended only for the moment it is
+        /// inspected: one still running into the trapped pages faults and waits in the handler.
+        /// A thread created during the sweep starts outside the patched bytes. Returns 0, or the
+        /// error that has to fail the trap.
+        auto sweep(const section        &s,
+                   held_set             &held,
+                   nt_get_next_thread_fn next_thread,
+                   LONGLONG              deadline) -> std::uint32_t {
+            const DWORD   self  = GetCurrentThreadId();
+            HANDLE        cur   = nullptr;
+            bool          owned = false;
+            std::uint32_t code  = 0;
+            while (code == 0) {
+                HANDLE     next = nullptr;
+                const auto status =
+                    next_thread(GetCurrentProcess(), cur, k_thread_access, 0, 0, &next);
+                if (cur != nullptr && !owned) {
+                    CloseHandle(cur);
+                }
+                cur   = nullptr;
+                owned = false;
+                if (status == k_status_no_more_entries) {
+                    break;
+                }
+                if (status < 0) {
+                    code = static_cast<std::uint32_t>(status);
+                    break;
+                }
+                cur = next;
+                if (ticks_now() >= deadline) {
+                    code = ERROR_TIMEOUT;
+                    break;
+                }
+                const DWORD id = GetThreadId(next);
+                if (id == self) {
+                    continue;
+                }
+                if (id == 0) {
+                    code = has_exited(next) ? 0 : GetLastError();
+                    continue;
+                }
+                code = inspect(next, s, held, owned);
+            }
+            if (cur != nullptr && !owned) {
+                CloseHandle(cur);
+            }
+            return code;
+        }
+
+        /// Keeps a finished section linked until no thread has found it for a grace period and
+        /// none is still inside it, or until `deadline`. A fault is dispatched some time after
+        /// it happens (under wine the fault path even waits on the lock NtProtectVirtualMemory
+        /// holds), so a thread that faulted just before the pages were restored is still
+        /// remapped by the trap it faulted in. The grace follows the dispatch delays this
+        /// process has shown, so it stays short where faults are dispatched quickly.
+        void linger(const section &s, LONGLONG deadline) {
+            const LONGLONG freq  = ticks_per_second();
+            const LONGLONG lo    = freq * k_min_grace_us / 1'000'000;
+            const LONGLONG hi    = freq * k_max_grace_us / 1'000'000;
+            const LONGLONG grace = std::clamp(g_max_delay.load() * k_grace_factor, lo, hi);
+            std::uint32_t  seen  = s.arrivals.load();
+            LONGLONG       quiet = ticks_now();
+            for (;;) {
+                const std::uint32_t now_seen = s.arrivals.load();
+                const LONGLONG      now      = ticks_now();
+                if (now >= deadline) {
+                    return;
+                }
+                if (now_seen != seen || s.users.load() != 0) {
+                    seen  = now_seen;
+                    quiet = now;
+                } else if (now - quiet >= grace) {
+                    return;
+                }
+                YieldProcessor();
+            }
+        }
+
+        /// Waits until no thread can still read `s`, or until `deadline`. Returns false on
+        /// timeout, in which case the caller must leak the section.
+        auto drain(const section &s, LONGLONG deadline) -> bool {
+            while (g_walkers.load() != 0 || s.users.load(std::memory_order_acquire) != 0) {
+                if (ticks_now() >= deadline) {
+                    return false;
+                }
+                YieldProcessor();
+            }
+            return true;
         }
 
         /// Runs from this module's atexit table: at process exit, or at DLL_PROCESS_DETACH when
@@ -380,39 +601,6 @@ namespace shng::detail {
             return true;
 #endif
         }
-
-        auto ticks_now() -> LONGLONG {
-            LARGE_INTEGER t {};
-            QueryPerformanceCounter(&t);
-            return t.QuadPart;
-        }
-
-        /// Keeps a finished section linked until no thread has found it for a grace period and
-        /// none is still inside it. A fault is dispatched some time after it happens (under wine
-        /// the fault path even waits on the lock NtProtectVirtualMemory holds), so a thread that
-        /// faulted just before the pages were restored is still remapped by the trap it faulted
-        /// in. The grace follows the dispatch delays this process has shown, so it stays short
-        /// where faults are dispatched quickly.
-        void linger(const section &s) {
-            LARGE_INTEGER freq {};
-            QueryPerformanceFrequency(&freq);
-            const LONGLONG lo    = freq.QuadPart * k_min_grace_us / 1'000'000;
-            const LONGLONG hi    = freq.QuadPart * k_max_grace_us / 1'000'000;
-            const LONGLONG grace = std::clamp(g_max_delay.load() * k_grace_factor, lo, hi);
-            std::uint32_t  seen  = s.arrivals.load();
-            LONGLONG       quiet = ticks_now();
-            for (;;) {
-                const std::uint32_t now_seen = s.arrivals.load();
-                const LONGLONG      now      = ticks_now();
-                if (now_seen != seen || s.users.load() != 0) {
-                    seen  = now_seen;
-                    quiet = now;
-                } else if (now - quiet >= grace) {
-                    return;
-                }
-                YieldProcessor();
-            }
-        }
     } // namespace
 
     auto win_trap_run(std::span<const threads::ip_map>           maps,
@@ -427,16 +615,28 @@ namespace shng::detail {
         const auto        mask      = ~static_cast<std::uintptr_t>(page_size - 1);
         resolve(g_nt_yield, "NtYieldExecution");
         resolve(g_rtl_qpc, "RtlQueryPerformanceCounter");
+        const auto next_thread = reinterpret_cast<nt_get_next_thread_fn>(
+            resolve(g_nt_get_next_thread, "NtGetNextThread"));
+        if (next_thread == nullptr) {
+            return make_error(errc::thread_freeze_failed);
+        }
         const exclusions ex {.modules = {GetModuleHandleW(L"ntdll.dll"),
                                          module_of(reinterpret_cast<const void *>(&on_exception)),
                                          module_of(reinterpret_cast<const void *>(restore))}};
 
         freeze_guard guard;
-        page_buffer  buf {maps.size() * 2};
-        if (buf.data() == nullptr && !maps.empty()) {
+
+        // Everything the trap needs, allocated before anything is trapped or held.
+        heap_array<section>         sec {1};
+        heap_array<page>            page_mem {maps.size() * 2};
+        heap_array<threads::ip_map> map_mem {maps.size()};
+        heap_array<held_thread>     held_mem {k_max_held};
+        if (sec.data() == nullptr || held_mem.data() == nullptr ||
+            (!maps.empty() && (page_mem.data() == nullptr || map_mem.data() == nullptr))) {
             return make_error(errc::bad_allocation);
         }
-        const std::span<page> pages = collect_pages(maps, mask, ex, buf);
+        std::ranges::copy(maps, map_mem.data());
+        const std::span<page> pages = collect_pages(maps, mask, ex, page_mem.data());
         if (pages.empty()) {
             return fn();
         }
@@ -444,16 +644,20 @@ namespace shng::detail {
             return make_error(errc::thread_freeze_failed, 0, GetLastError());
         }
 
-        section s;
-        s.maps       = maps;
-        s.pages      = pages;
-        s.page_mask  = mask;
-        s.restore    = restore;
-        s.installer  = GetCurrentThreadId();
-        s.prev       = g_top.load();
-        s.trapped_at = ticks_now();
+        const LONGLONG start   = ticks_now();
+        const LONGLONG timeout = ticks_per_second() * o.freeze_timeout_ms / 1000;
+        section       &s       = *std::construct_at(sec.data());
+        s.maps                 = {map_mem.data(), maps.size()};
+        s.pages                = pages;
+        s.page_mask            = mask;
+        s.restore              = restore;
+        s.installer            = GetCurrentThreadId();
+        s.prev                 = g_top.load();
+        s.trapped_at           = start;
+        s.timeout              = timeout;
         g_top.store(&s);
 
+        held_set                   held {{held_mem.data(), held_mem.size()}};
         std::expected<void, error> result {};
         for (page &p : pages) {
             auto tok = protect(p.base, page_size, os::access::read | os::access::write);
@@ -465,17 +669,28 @@ namespace shng::detail {
             p.trapped = true;
         }
         if (result) {
+            if (const std::uint32_t code = sweep(s, held, next_thread, start + timeout);
+                code != 0) {
+                result = make_error(errc::thread_freeze_failed, 0, code);
+            }
+        }
+        if (result) {
             result = fn();
         }
         s.ok = result.has_value();
+        held.release(s.ok, s.maps);
         restore_pages(s);
         s.done.store(true, std::memory_order_release);
-        linger(s);
 
-        // Unlink, then wait out every thread that may still read the section.
+        // The patch, if any, is in place and every page is executable again, so from here on a
+        // timeout only cuts the waiting short; it cannot fail the install.
+        const LONGLONG tail = ticks_now() + timeout;
+        linger(s, tail);
         g_top.store(s.prev);
-        while (g_walkers.load() != 0 || s.users.load(std::memory_order_acquire) != 0) {
-            YieldProcessor();
+        if (!drain(s, tail)) {
+            sec.leak();
+            page_mem.leak();
+            map_mem.leak();
         }
         return result;
     }
