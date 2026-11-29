@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include <expected>
+#include <initializer_list>
 #include <span>
 #include <utility>
 #include <vector>
@@ -240,11 +241,74 @@ TEST_CASE("slot_cas32 swaps one 4-byte word", "[pointer]") {
     CHECK_FALSE(*stale);
     CHECK(words[1] == 0xAABBCCDDU);
 
+    // Bytes 2..5 of the run hold 0x3333AABB, so a misaligned compare against 0 misses.
     auto misaligned = detail::slot_cas32(slot + 2, 0U, 1U, io);
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+    REQUIRE(misaligned.has_value());
+    CHECK_FALSE(*misaligned);
+#else
     REQUIRE_FALSE(misaligned.has_value());
     CHECK(misaligned.error().code == errc::invalid_argument);
+#endif
     CHECK(words[1] == 0xAABBCCDDU);
+    CHECK(words[2] == 0x33333333U);
 }
+
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+// Catch2's assertion macros count as branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("slot_load and slot_cas32 take a misaligned word on a read-only page", "[pointer]") {
+    auto protect = [](std::uintptr_t address,
+                      std::size_t    size,
+                      os::access     prot) -> std::expected<memory::restore_token, error> {
+        return default_policies::memory::protect(address, size, prot);
+    };
+    auto restore = [](const memory::restore_token &token) -> void {
+        default_policies::memory::restore(token);
+    };
+    const detail::slot_io io {.protect = protect, .restore = restore};
+
+    const std::size_t page = os::info().page_size;
+    auto              base = os::allocate(page, os::access::read | os::access::write);
+    REQUIRE(base.has_value());
+
+    // Offset 1 stays inside the first 64-byte line; offset 62 covers bytes 62..65, so it
+    // crosses into the second line (a split lock for the exchange).
+    for (const std::size_t offset : {std::size_t {1}, std::size_t {62}}) {
+        INFO("offset " << offset);
+        REQUIRE(default_policies::memory::protect(*base, page, os::access::read | os::access::write)
+                    .has_value());
+        std::memset(reinterpret_cast<void *>(*base), 0xEE, 128);
+        const std::uintptr_t word     = *base + offset;
+        const std::uint32_t  original = 0x1234'5678U;
+        std::memcpy(reinterpret_cast<void *>(word), &original, sizeof(original));
+        REQUIRE(default_policies::memory::protect(*base, page, os::access::read).has_value());
+
+        CHECK(detail::slot_load(word, sizeof(std::uint32_t)) == original);
+        auto swapped = detail::slot_cas32(word, original, 0xA1B2'C3D4U, io);
+        REQUIRE(swapped.has_value());
+        CHECK(*swapped);
+        CHECK(detail::slot_load(word, sizeof(std::uint32_t)) == 0xA1B2'C3D4U);
+        auto stale = detail::slot_cas32(word, original, 0x5555'5555U, io);
+        REQUIRE(stale.has_value());
+        CHECK_FALSE(*stale);
+
+        std::uint32_t now = 0;
+        std::memcpy(&now, reinterpret_cast<const void *>(word), sizeof(now));
+        CHECK(now == 0xA1B2'C3D4U);
+        CHECK(*reinterpret_cast<const std::uint8_t *>(word - 1) == 0xEE);
+        CHECK(*reinterpret_cast<const std::uint8_t *>(word + 4) == 0xEE);
+        CHECK(prot_at(word) == os::access::read);
+    }
+
+    // Pointer-sized slots still need natural alignment, including on x86.
+    auto pointer = detail::slot_cas(*base + 2, 0U, 1U, io);
+    REQUIRE_FALSE(pointer.has_value());
+    CHECK(pointer.error().code == errc::invalid_argument);
+
+    os::free(*base, page);
+}
+#endif
 
 TEST_CASE("null slot or destination is rejected", "[pointer]") {
     g_callback   = &add_one;

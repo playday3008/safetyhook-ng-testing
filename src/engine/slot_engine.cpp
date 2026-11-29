@@ -2,62 +2,187 @@
 #include <cstdint>
 
 #include <atomic>
+#include <bit>
 #include <expected>
 
+#ifdef _MSC_VER
+#    include <intrin.h>
+#endif
+
+#include <safetyhook-ng/config.hpp>
 #include <safetyhook-ng/detail/slot.hpp>
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/os.hpp>
 
 namespace shng::detail {
     namespace {
-        template<class T>
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+        constexpr bool k_misaligned_word32 = true;
+#else
+        constexpr bool k_misaligned_word32 = false;
+#endif
+
+        constexpr std::uintptr_t k_cache_line = 64;
+
+        /// Protection shared by every page of [slot, slot + size), and the union of them.
+        struct word_access {
+            os::access all;
+            os::access any;
+        };
+
+        /// Fails with errc::invalid_argument if any byte of the word is in a free region. A
+        /// misaligned word can straddle two pages, so the region of its last byte is checked too.
+        auto query_word(std::uintptr_t slot, std::size_t size)
+            -> std::expected<word_access, error> {
+            const auto first = os::query(slot);
+            if (!first) {
+                return std::unexpected {first.error()};
+            }
+            if (first->free) {
+                return make_error(errc::invalid_argument, slot);
+            }
+            word_access          out {.all = first->prot, .any = first->prot};
+            const std::uintptr_t last = slot + size - 1;
+            if (last - first->base >= first->size) {
+                const auto second = os::query(last);
+                if (!second) {
+                    return std::unexpected {second.error()};
+                }
+                if (second->free) {
+                    return make_error(errc::invalid_argument, slot);
+                }
+                out.all = out.all & second->prot;
+                out.any = out.any | second->prot;
+            }
+            return out;
+        }
+
+        auto load32(std::uintptr_t address) -> std::uint32_t {
+            return std::atomic_ref<std::uint32_t> {*reinterpret_cast<std::uint32_t *>(address)}
+                .load(std::memory_order_acquire);
+        }
+
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+        /// Reads a 4-byte word that is not 4-byte aligned without tearing.
+        auto load32_misaligned(std::uintptr_t slot) -> std::uint32_t {
+            if (slot / k_cache_line == (slot + 3) / k_cache_line) {
+                // x86 performs a load that stays within one cache line atomically at any
+                // alignment (Intel SDM vol. 3A 9.1.1, AMD APM vol. 2 7.3.2).
+#    ifdef _MSC_VER
+                const auto value = static_cast<std::uint32_t>(
+                    __iso_volatile_load32(reinterpret_cast<const volatile __int32 *>(slot)));
+                std::atomic_thread_fence(std::memory_order_acquire);
+                return value;
+#    else
+                return __atomic_load_n(reinterpret_cast<const std::uint32_t *>(slot),
+                                       __ATOMIC_ACQUIRE);
+#    endif
+            }
+            // Across a line the hardware makes no such promise, and a locked read would need
+            // write access. The word straddles two aligned words; if the first reads the same
+            // before and after the second, the pair is what memory held when the second was
+            // read. Only an A-B-A change of the first word within these three loads could defeat
+            // that, and slot words change only through hook install and reset.
+            const std::uintptr_t lo    = slot & ~std::uintptr_t {3};
+            const unsigned       shift = static_cast<unsigned>(slot - lo) * 8U;
+            for (;;) {
+                const std::uint32_t a = load32(lo);
+                const std::uint32_t b = load32(lo + 4);
+                if (load32(lo) == a) {
+                    return (a >> shift) | (b << (32U - shift));
+                }
+            }
+        }
+
+        /// Locked compare-exchange on a 4-byte word that is not 4-byte aligned. x86 performs
+        /// `lock cmpxchg` atomically at any alignment; across a cache line it is a split lock,
+        /// which stalls the whole memory bus and which a Linux kernel booted with
+        /// split_lock_detect=fatal answers with SIGBUS. Slots are swapped only on install and
+        /// reset, so the cost is paid there and never on a call through the slot.
+        auto cas32_misaligned(std::uintptr_t slot, std::uint32_t expected, std::uint32_t desired)
+            -> bool {
+#    ifdef _MSC_VER
+            // NOLINTNEXTLINE(google-runtime-int): the intrinsic's type, 32 bits on Windows.
+            using word = long;
+            const word previous =
+                _InterlockedCompareExchange(reinterpret_cast<volatile word *>(slot),
+                                            std::bit_cast<word>(desired),
+                                            std::bit_cast<word>(expected));
+            return std::bit_cast<std::uint32_t>(previous) == expected;
+#    else
+            return __atomic_compare_exchange_n(reinterpret_cast<std::uint32_t *>(slot),
+                                               &expected,
+                                               desired,
+                                               false,
+                                               __ATOMIC_RELEASE,
+                                               __ATOMIC_RELAXED);
+#    endif
+        }
+#endif
+
+        /// `AnyAlignment` is set only for 4-byte words; pointer slots always need natural
+        /// alignment, including on x86 where they are 4 bytes too.
+        template<class T, bool AnyAlignment>
         auto cas(std::uintptr_t slot, T expected, T desired, const slot_io &io)
             -> std::expected<bool, error> {
-            if (slot == 0 || slot % std::atomic_ref<T>::required_alignment != 0) {
+            const bool aligned       = slot % std::atomic_ref<T>::required_alignment == 0;
+            const bool misaligned_ok = AnyAlignment && k_misaligned_word32 && !aligned;
+            if (slot == 0 || (!aligned && !misaligned_ok)) {
                 return make_error(errc::invalid_argument, slot);
+            }
+            const auto prot = query_word(slot, sizeof(T));
+            if (!prot) {
+                return std::unexpected {prot.error()};
             }
             // Write is added to the current protection rather than replacing it, so a slot that
             // shares a page with code never loses execute while it is written.
-            const auto region = os::query(slot);
-            if (!region) {
-                return std::unexpected {region.error()};
-            }
-            if (region->free) {
-                return make_error(errc::invalid_argument, slot);
-            }
             const auto token =
-                io.protect(slot, sizeof(T), region->prot | os::access::read | os::access::write);
+                io.protect(slot, sizeof(T), prot->any | os::access::read | os::access::write);
             if (!token) {
                 return std::unexpected {token.error()};
             }
-            const bool swapped =
-                std::atomic_ref<T> {*reinterpret_cast<T *>(slot)}.compare_exchange_strong(
+            bool swapped = false;
+            if (aligned) {
+                swapped = std::atomic_ref<T> {*reinterpret_cast<T *>(slot)}.compare_exchange_strong(
                     expected,
                     desired,
                     std::memory_order_release,
                     std::memory_order_relaxed);
+            } else {
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+                swapped = cas32_misaligned(slot,
+                                           static_cast<std::uint32_t>(expected),
+                                           static_cast<std::uint32_t>(desired));
+#endif
+            }
             io.restore(*token);
             return swapped;
         }
     } // namespace
 
     auto slot_load(std::uintptr_t slot, std::size_t width) -> std::expected<std::uintptr_t, error> {
-        if (slot == 0 || (width != sizeof(std::uint32_t) && width != sizeof(std::uintptr_t)) ||
-            slot % width != 0) {
+        if (slot == 0 || (width != sizeof(std::uint32_t) && width != sizeof(std::uintptr_t))) {
             return make_error(errc::invalid_argument, slot);
         }
-        const auto region = os::query(slot);
-        if (!region) {
-            return std::unexpected {region.error()};
+        const bool aligned       = slot % width == 0;
+        const bool misaligned_ok = k_misaligned_word32 && width == sizeof(std::uint32_t);
+        if (!aligned && !misaligned_ok) {
+            return make_error(errc::invalid_argument, slot);
         }
-        // A naturally aligned word never crosses a page, so the region holding its first byte
-        // holds all of it.
-        if (region->free || !os::has(region->prot, os::access::read)) {
+        const auto prot = query_word(slot, width);
+        if (!prot) {
+            return std::unexpected {prot.error()};
+        }
+        if (!os::has(prot->all, os::access::read)) {
             return make_error(errc::invalid_argument, slot);
         }
         if (width == sizeof(std::uint32_t)) {
-            return std::atomic_ref<std::uint32_t> {*reinterpret_cast<std::uint32_t *>(slot)}.load(
-                std::memory_order_acquire);
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+            if (!aligned) {
+                return load32_misaligned(slot);
+            }
+#endif
+            return load32(slot);
         }
         return std::atomic_ref<std::uintptr_t> {*reinterpret_cast<std::uintptr_t *>(slot)}.load(
             std::memory_order_acquire);
@@ -67,13 +192,13 @@ namespace shng::detail {
                   std::uintptr_t expected,
                   std::uintptr_t desired,
                   const slot_io &io) -> std::expected<bool, error> {
-        return cas(slot, expected, desired, io);
+        return cas<std::uintptr_t, false>(slot, expected, desired, io);
     }
 
     auto slot_cas32(std::uintptr_t slot,
                     std::uint32_t  expected,
                     std::uint32_t  desired,
                     const slot_io &io) -> std::expected<bool, error> {
-        return cas(slot, expected, desired, io);
+        return cas<std::uint32_t, true>(slot, expected, desired, io);
     }
 } // namespace shng::detail

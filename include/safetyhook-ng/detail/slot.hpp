@@ -22,9 +22,13 @@ namespace shng::detail {
     };
 
     /// Reads the `width`-byte word at `slot`, 4 or the size of a pointer, with an acquire load.
-    /// Fails with errc::invalid_argument for a null slot, another width, a slot not aligned to
-    /// `width`, or one that is not in a mapped, readable region, and with the query error if the
-    /// region cannot be queried.
+    /// On x86 and x64 a 4-byte word may be at any alignment (lld-link can leave an export
+    /// address table unaligned); it is read without tearing, by one load within a cache line
+    /// and by bracketing aligned loads across one. A pointer-sized word must be naturally
+    /// aligned; on x86, where both are 4 bytes, the caller checks pointer alignment. Fails with
+    /// errc::invalid_argument for a null slot, another width, a misaligned slot that is not
+    /// allowed, or one with a byte outside a mapped, readable region, and with the query error
+    /// if the region cannot be queried.
     SHNG_API auto slot_load(std::uintptr_t slot, std::size_t width)
         -> std::expected<std::uintptr_t, error>;
 
@@ -38,7 +42,12 @@ namespace shng::detail {
                            std::uintptr_t desired,
                            const slot_io &io) -> std::expected<bool, error>;
 
-    /// slot_cas for a 4-byte word, such as an export address table RVA.
+    /// slot_cas for a 4-byte word, such as an export address table RVA. On x86 and x64 the word
+    /// may be at any alignment; a misaligned one is swapped with `lock cmpxchg`, which is
+    /// atomic at any alignment. A word that crosses a 64-byte cache line makes that a split
+    /// lock: it stalls every core's memory access, and a Linux kernel booted with
+    /// split_lock_detect=fatal sends SIGBUS for it. That cost falls on hook install and reset
+    /// only. A word straddling two pages has both made writable.
     SHNG_API auto slot_cas32(std::uintptr_t slot,
                              std::uint32_t  expected,
                              std::uint32_t  desired,
