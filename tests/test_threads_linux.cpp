@@ -78,7 +78,8 @@ namespace {
                                                     0x52, 0x00, 0x00, 0x01, 0x0B, 0x1F, 0x20,
                                                     0x03, 0xD5, 0xC0, 0x03, 0x5F, 0xD6};
 
-    /// mov w0, #43; ret, then brk #0 padding.
+    /// mov w0, #43; ret, then brk #0 padding: B fits, the 16-byte absolute form does not,
+    /// because stealing stops at the ret (src/arch/arm64/inline_plan.cpp).
     constexpr std::array<std::uint8_t, 16> k_short43 {0x60,
                                                       0x05,
                                                       0x80,

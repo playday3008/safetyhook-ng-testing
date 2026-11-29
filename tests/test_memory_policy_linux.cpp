@@ -282,6 +282,10 @@ TEST_CASE("arm64 max_address follows the highest mapping", "[os]") {
     // 48-bit kernel, 16 KiB and 4 KiB pages.
     STATIC_REQUIRE(shng::detail::arm64_max_address(0xFFFFF7FFC000, k16) == b48 - k16);
     STATIC_REQUIRE(shng::detail::arm64_max_address(b48, k4) == b48 - k4);
+    // 42-bit kernel, 64 KiB pages.
+    constexpr std::uint64_t k64 = 0x10000;
+    constexpr std::uint64_t b42 = std::uint64_t {1} << 42;
+    STATIC_REQUIRE(shng::detail::arm64_max_address(b42 - (3 * k64), k64) == b42 - k64);
     // A mapping above 48 bits on a 52-bit kernel is capped.
     STATIC_REQUIRE(shng::detail::arm64_max_address(0xFFFFFFFFFF000, k4) == b48 - k4);
     // Nothing known.
