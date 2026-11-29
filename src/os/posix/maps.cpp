@@ -30,26 +30,11 @@ namespace shng::detail::maps {
             return std::uintptr_t {static_cast<unsigned char>(u | 0x20U)} - 'a' + 10;
         }
 
-        /// Calls `fn(const mapping &)` for each line of the maps file at `path` until it returns
-        /// false, and returns how many lines it was called for. Parses byte by byte, so a line
-        /// of any length fits the fixed buffer.
-        // One byte-wise state machine over a fixed buffer; the states share the buffer cursor.
-        template<class Fn>
-        // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-        auto scan_maps(const char *path, const Fn &fn) -> std::expected<std::size_t, error> {
-            const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
-            if (fd < 0) {
-                return make_error(errc::failed_to_query, 0, static_cast<std::uint32_t>(errno));
-            }
-            std::size_t lines = 0;
-
-            enum class field : std::uint8_t { start, end, perms, rest };
-
+        /// Feeds every byte of `fd` to `step(char)` until it returns false, then closes `fd`.
+        /// Reads through a fixed stack buffer, so a line of any length fits.
+        template<class Step>
+        auto stream(int fd, const Step &step) -> std::expected<void, error> {
             std::array<char, 4096> buf {};
-            field                  at   = field::start;
-            std::size_t            perm = 0;
-            mapping                cur {};
-
             for (;;) {
                 const ssize_t n = ::read(fd, buf.data(), buf.size());
                 if (n < 0) {
@@ -66,74 +51,121 @@ namespace shng::detail::maps {
                 for (std::size_t i = 0; std::cmp_less(i, n); ++i) {
                     // Index bounded by the loop or capacity guard.
                     // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
-                    const char c = buf[i];
-                    switch (at) {
-                        case field::start:
-                            if (c == '-') {
-                                at = field::end;
-                            } else {
-                                cur.start = (cur.start << 4) | hex_digit(c);
-                            }
-                            break;
-                        case field::end:
-                            if (c == ' ') {
-                                at   = field::perms;
-                                perm = 0;
-                            } else {
-                                cur.end = (cur.end << 4) | hex_digit(c);
-                            }
-                            break;
-                        case field::perms:
-                            if (perm == 0 && c == 'r') {
-                                cur.prot = cur.prot | os::access::read;
-                            } else if (perm == 1 && c == 'w') {
-                                cur.prot = cur.prot | os::access::write;
-                            } else if (perm == 2 && c == 'x') {
-                                cur.prot = cur.prot | os::access::execute;
-                            }
-                            if (++perm == 3) {
-                                at = field::rest;
-                            }
-                            break;
-                        case field::rest:
-                            if (c == '\n') {
-                                ++lines;
-                                if (!fn(cur)) {
-                                    ::close(fd);
-                                    return lines;
-                                }
-                                cur = {};
-                                at  = field::start;
-                            }
-                            break;
+                    if (!step(buf[i])) {
+                        ::close(fd);
+                        return {};
                     }
                 }
             }
             ::close(fd);
+            return {};
+        }
+
+        /// Calls `fn(const mapping &)` for each line of the maps file `fd` until it returns
+        /// false, and returns how many lines it was called for. Closes `fd`.
+        template<class Fn>
+        // One byte-wise state machine; the states share the field cursor.
+        // NOLINTNEXTLINE(readability-function-cognitive-complexity)
+        auto scan_maps(int fd, const Fn &fn) -> std::expected<std::size_t, error> {
+            enum class field : std::uint8_t { start, end, perms, rest };
+
+            std::size_t lines = 0;
+            field       at    = field::start;
+            std::size_t perm  = 0;
+            mapping     cur {};
+            auto        r = stream(fd, [&](char c) -> bool {
+                switch (at) {
+                    case field::start:
+                        if (c == '-') {
+                            at = field::end;
+                        } else {
+                            cur.start = (cur.start << 4) | hex_digit(c);
+                        }
+                        break;
+                    case field::end:
+                        if (c == ' ') {
+                            at   = field::perms;
+                            perm = 0;
+                        } else {
+                            cur.end = (cur.end << 4) | hex_digit(c);
+                        }
+                        break;
+                    case field::perms:
+                        if (perm == 0 && c == 'r') {
+                            cur.prot = cur.prot | os::access::read;
+                        } else if (perm == 1 && c == 'w') {
+                            cur.prot = cur.prot | os::access::write;
+                        } else if (perm == 2 && c == 'x') {
+                            cur.prot = cur.prot | os::access::execute;
+                        }
+                        if (++perm == 3) {
+                            at = field::rest;
+                        }
+                        break;
+                    case field::rest:
+                        if (c == '\n') {
+                            ++lines;
+                            if (!fn(cur)) {
+                                return false;
+                            }
+                            cur = {};
+                            at  = field::start;
+                        }
+                        break;
+                }
+                return true;
+            });
+            if (!r) {
+                return std::unexpected {r.error()};
+            }
             return lines;
+        }
+
+        /// Runs `scan(fd)` on from.self, or on from.thread as maps::sources describes. Returns
+        /// 0 once a file was scanned, or the errno of the last failed open if none could be
+        /// opened.
+        template<class Scan>
+        auto scan_sources(const sources &from, const Scan &scan) -> std::expected<int, error> {
+            int  open_error = 0;
+            bool scanned    = false;
+            for (const char *path : {from.self, from.thread}) {
+                if (path == nullptr) {
+                    break;
+                }
+                const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+                if (fd < 0) {
+                    open_error = errno;
+                    continue;
+                }
+                const auto n = scan(fd);
+                if (!n) {
+                    return std::unexpected {n.error()};
+                }
+                if (*n != 0) {
+                    return 0;
+                }
+                scanned = true;
+            }
+            return scanned ? 0 : open_error;
         }
 
         /// Calls `fn(const mapping &)` for each mapping of the process until it returns false.
         template<class Fn>
-        auto for_each_mapping(const Fn &fn) -> std::expected<void, error> {
-            // /proc/self names the thread-group leader, whose maps read empty once it has exited
-            // as a zombie while other threads run; /proc/thread-self (Linux 3.17) is read then.
-            // /proc/self comes first because qemu-user emulates only that one: its
-            // /proc/thread-self/maps lists the emulator's host mappings, where guest code is
-            // not executable.
-            const auto self = scan_maps("/proc/self/maps", fn);
-            if (self && *self != 0) {
-                return {};
+        auto for_each_mapping(const sources &from, const Fn &fn) -> std::expected<void, error> {
+            const auto r = scan_sources(from, [&](int fd) -> std::expected<std::size_t, error> {
+                return scan_maps(fd, fn);
+            });
+            if (!r) {
+                return std::unexpected {r.error()};
             }
-            const auto thread = scan_maps("/proc/thread-self/maps", fn);
-            if (thread || self) {
-                return {};
+            if (*r != 0) {
+                return make_error(errc::failed_to_query, 0, static_cast<std::uint32_t>(*r));
             }
-            return std::unexpected {thread.error()};
+            return {};
         }
     } // namespace
 
-    auto find(std::uintptr_t address) -> std::expected<os::region, error> {
+    auto find(std::uintptr_t address, const sources &from) -> std::expected<os::region, error> {
         enum class state : std::uint8_t { before, inside, done };
 
         // The run of touching, equally protected mappings that ends at the last line seen.
@@ -147,7 +179,7 @@ namespace shng::detail::maps {
             return have_run && run.end == m.start && run.prot == m.prot;
         };
 
-        auto r = for_each_mapping([&](const mapping &m) -> bool {
+        auto r = for_each_mapping(from, [&](const mapping &m) -> bool {
             if (st == state::inside) {
                 if (m.start == out.base + out.size && m.prot == out.prot) {
                     out.size = m.end - out.base;
@@ -192,7 +224,7 @@ namespace shng::detail::maps {
 
     auto highest_end() -> std::expected<std::uintptr_t, error> {
         std::uintptr_t end = 0;
-        auto           r   = for_each_mapping([&](const mapping &m) -> bool {
+        auto           r   = for_each_mapping(k_maps, [&](const mapping &m) -> bool {
             end = std::max(end, m.end);
             return true;
         });

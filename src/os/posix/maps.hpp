@@ -43,11 +43,25 @@ namespace shng::detail {
 } // namespace shng::detail
 
 namespace shng::detail::maps {
+    /// The proc files a query reads: `self`, or `thread` if `self` cannot be opened or lists
+    /// nothing, which happens once the thread-group leader has exited as a zombie while other
+    /// threads run. A read error after `self` opened is reported and `thread` is not tried, as
+    /// part of `self` may already have been seen. `thread` may be null.
+    struct sources {
+        const char *self;
+        const char *thread;
+    };
+
+    /// /proc/self first: qemu-user emulates only that one, and its /proc/thread-self/maps lists
+    /// the emulator's host mappings, where guest code is not executable. /proc/thread-self
+    /// needs Linux 3.17.
+    inline constexpr sources k_maps {.self = "/proc/self/maps", .thread = "/proc/thread-self/maps"};
+
     /// Describes the mapping that contains `address`, merged with neighbouring mappings that
     /// touch it and share its protection, or the gap around `address` as a free region.
-    /// Streams `/proc/self/maps`, or `/proc/thread-self/maps` if that reads empty because the
-    /// thread-group leader has exited, through a stack buffer and never touches the heap.
-    auto find(std::uintptr_t address) -> std::expected<os::region, error>;
+    /// Streams the maps file through a stack buffer and never touches the heap.
+    auto find(std::uintptr_t address, const sources &from = k_maps)
+        -> std::expected<os::region, error>;
 
     /// The end of the highest mapping of the process, or 0 if it lists none. Reads the maps
     /// file as find() does.

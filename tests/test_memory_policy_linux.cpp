@@ -117,6 +117,28 @@ namespace {
         }
         return n;
     }
+
+    /// A file under the temporary directory, removed on destruction.
+    class temp_file {
+      public:
+        explicit temp_file(const std::string &text)
+            : path_(std::filesystem::temp_directory_path() /
+                    ("shng-test-" + std::to_string(::getpid()) + "-" + std::to_string(next_++))) {
+            std::ofstream(path_) << text;
+        }
+        temp_file(const temp_file &)                     = delete;
+        auto operator=(const temp_file &) -> temp_file & = delete;
+        ~temp_file() {
+            std::error_code ec;
+            std::filesystem::remove(path_, ec);
+        }
+
+        [[nodiscard]] auto c_str() const -> const char * { return path_.c_str(); }
+
+      private:
+        static inline int     next_ = 0;
+        std::filesystem::path path_;
+    };
 } // namespace
 
 TEMPLATE_TEST_CASE("memory policy writes RX code and restores protection",
@@ -351,6 +373,26 @@ TEST_CASE("proc_self_mem prepare opens the descriptor, also after fork", "[memor
     REQUIRE(::waitpid(child, &status, 0) == child);
     REQUIRE(WIFEXITED(status));
     REQUIRE(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("maps falls back to thread-self only when self cannot be opened or reads empty",
+          "[memory][os]") {
+    using shng::detail::maps::find;
+    using shng::detail::maps::sources;
+    auto code = shng::test::make_code(k_ret);
+    REQUIRE(code.address() != 0);
+    const temp_file empty {""};
+
+    CHECK(find(code.address(), sources {.self = "/nonexistent/maps", .thread = "/proc/self/maps"})
+              .has_value());
+    CHECK(find(code.address(), sources {.self = empty.c_str(), .thread = "/proc/self/maps"})
+              .has_value());
+    // A read error after the file opened is reported, never retried on the other file: the
+    // callback may already have seen part of the first.
+    const auto dir = find(code.address(), sources {.self = "/", .thread = "/proc/self/maps"});
+    REQUIRE_FALSE(dir.has_value());
+    CHECK(dir.error().code == shng::errc::failed_to_query);
+    CHECK(dir.error().os_code == EISDIR);
 }
 
 #endif
