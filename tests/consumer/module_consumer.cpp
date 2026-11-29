@@ -53,11 +53,9 @@ namespace {
     static_assert(shng::patch::patch_policy<shng::patch::abs_only>);
 #endif
 
-#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
     void SHNG_MID_CC on_mid(shng::context & /*ctx*/, void * /*user*/) {}
 
     [[maybe_unused]] constexpr shng::mid_user_fn k_mid = &on_mid;
-#endif
 
     auto add_hooked(int a, int b) -> int {
         return g_hook.original()(a, b) * 10;

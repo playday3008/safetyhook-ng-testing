@@ -37,7 +37,6 @@ export namespace shng {
     using shng::with_threads;
 } // namespace shng
 
-#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
 export namespace shng {
     using shng::context;
     using shng::hook_mid;
@@ -45,8 +44,6 @@ export namespace shng {
     using shng::mid_hook;
     using shng::mid_user_fn;
 } // namespace shng
-
-#endif
 
 #if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
 export namespace shng::x86 {

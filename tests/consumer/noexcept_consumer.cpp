@@ -43,9 +43,7 @@ namespace {
         return g_hook.original()(a, b) * 10;
     }
 
-#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
     auto mid_noop(shng::context & /*ctx*/) -> void {}
-#endif
 
     // Never called: forces the typed vm_hook, pointer_hook and call_site_hook members and the
     // callable overloads to compile.
@@ -64,15 +62,11 @@ namespace {
         if (cs && (cs->original() == nullptr || !cs->disable() || !cs->enable())) {
             return false;
         }
-#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
         auto mh = shng::mid_hook<custom_policies>::create(target, &mid_noop);
         auto mc =
             shng::mid_hook<>::create(target, [object](shng::context &) -> void { (void)object; });
         return vm.has_value() && mh.has_value() && mc.has_value() && ph.has_value() &&
                cs.has_value();
-#else
-        return vm.has_value() && ph.has_value() && cs.has_value();
-#endif
     }
 } // namespace
 
@@ -86,10 +80,8 @@ template class shng::pointer_hook<int(int, int)>;
 template class shng::pointer_hook<int(int, int), custom_policies>;
 template class shng::call_site_hook<int(int, int)>;
 template class shng::call_site_hook<int(int, int), custom_policies>;
-#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
 template class shng::mid_hook<>;
 template class shng::mid_hook<custom_policies>;
-#endif
 #ifdef SHNG_OS_LINUX
 template class shng::got_hook<int(int, int)>;
 template class shng::got_hook<int(int, int), custom_policies>;
