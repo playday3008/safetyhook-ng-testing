@@ -252,15 +252,15 @@ TEST_CASE("decode marks where execution stops falling through", "[decode]") {
     }
 }
 
-#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
 TEST_CASE("native_isa matches the build", "[decode]") {
-#    if defined(SHNG_ARCH_X64)
+#if defined(SHNG_ARCH_X64)
     CHECK(native_isa() == isa::x86_64);
-#    else
+#elif defined(SHNG_ARCH_X86)
     CHECK(native_isa() == isa::x86_32);
-#    endif
-}
+#else
+    CHECK(native_isa() == isa::aarch64);
 #endif
+}
 
 TEST_CASE("decoder allocates through the installed heap", "[.isolated_decode]") {
     using shng::test::counting_heap;
@@ -274,3 +274,118 @@ TEST_CASE("decoder allocates through the installed heap", "[.isolated_decode]") 
     }
     CHECK(counting_heap::allocations.load() == counting_heap::deallocations.load());
 }
+
+#ifdef SHNG_CAPSTONE_AARCH64
+namespace {
+    struct a64_row {
+        std::uint32_t              word;
+        std::uintptr_t             pc;
+        shng::detail::decode::kind kind;
+        std::uintptr_t             target;
+        std::uint8_t               reg;
+        std::uint8_t               cond;
+        bool                       ends_flow;
+        bool                       simd_literal;
+    };
+
+    auto a64_bytes(std::uint32_t w) -> std::vector<std::uint8_t> {
+        return {static_cast<std::uint8_t>(w),
+                static_cast<std::uint8_t>(w >> 8),
+                static_cast<std::uint8_t>(w >> 16),
+                static_cast<std::uint8_t>(w >> 24)};
+    }
+} // namespace
+
+TEST_CASE("decode aarch64", "[decode]") {
+    using enum shng::detail::decode::kind;
+    const std::initializer_list<a64_row> rows {
+        // word, pc, kind, target, reg, cond, ends_flow, simd_literal
+        {0x1400'0002, 0x1000, rel_jump, 0x1008, 0, 0, true, false},
+        {0x17FF'FFFF, 0x1000, rel_jump, 0x0FFC, 0, 0, true, false},
+        {0x1600'0000, 0x1000'0000, rel_jump, 0x0800'0000, 0, 0, true, false},
+        {0x9400'0004, 0x1000, rel_call, 0x1010, 0, 0, false, false},
+        {0x5400'0041, 0x1000, cond_jump, 0x1008, 0, 1, false, false},
+        {0x54FF'FFC0, 0x1000, cond_jump, 0x0FF8, 0, 0, false, false},
+        {0x5400'004E, 0x1000, cond_jump, 0x1008, 0, 14, false, false},
+        {0xB400'0043, 0x1000, cond_jump, 0x1008, 3, 0, false, false},
+        {0x35FF'FFE5, 0x1000, cond_jump, 0x0FFC, 5, 0, false, false},
+        {0x3600'0041, 0x1000, cond_jump, 0x1008, 1, 0, false, false},
+        {0xB708'0042, 0x1000, cond_jump, 0x1008, 2, 0, false, false},
+        {0x3687'FFE3, 0x1000, cond_jump, 0x0FFC, 3, 0, false, false},
+        {0x1000'0080, 0x1000, pc_rel_addr, 0x1010, 0, 0, false, false},
+        {0x7000'0087, 0x1000, pc_rel_addr, 0x1013, 7, 0, false, false},
+        {0xB000'0001, 0x1234, pc_rel_addr, 0x2000, 1, 0, false, false},
+        {0xF0FF'FFE2, 0x5800, pc_rel_addr, 0x4000, 2, 0, false, false},
+        {0x5800'0040, 0x1000, pc_rel_load, 0x1008, 0, 0, false, false},
+        {0x1800'0043, 0x1000, pc_rel_load, 0x1008, 3, 0, false, false},
+        {0x9800'0024, 0x1000, pc_rel_load, 0x1004, 4, 0, false, false},
+        {0x1C00'0041, 0x1000, pc_rel_load, 0x1008, 1, 0, false, true},
+        {0x5C00'0041, 0x1000, pc_rel_load, 0x1008, 1, 0, false, true},
+        {0x9C00'0042, 0x1000, pc_rel_load, 0x1008, 2, 0, false, true},
+        {0xD800'0042, 0x1000, pc_rel_load, 0x1008, 2, 0, false, false},
+        {0xD61F'0200, 0x1000, indirect_branch, 0, 0, 0, true, false},
+        {0xD63F'0100, 0x1000, indirect_branch, 0, 0, 0, false, false},
+        {0xD61F'083F, 0x1000, indirect_branch, 0, 0, 0, true, false},
+        {0xD65F'03C0, 0x1000, ret, 0, 0, 0, true, false},
+        {0xD65F'0BFF, 0x1000, ret, 0, 0, 0, true, false},
+        {0xD503'201F, 0x1000, plain, 0, 0, 0, false, false},
+        {0x9100'0400, 0x1000, plain, 0, 0, 0, false, false},
+    };
+    auto d = decoder::open(isa::aarch64);
+    REQUIRE(d.has_value());
+    for (const auto &r : rows) {
+        CAPTURE(r.word, r.pc);
+        const auto bytes = a64_bytes(r.word);
+        const auto i     = d->decode(r.pc, bytes);
+        REQUIRE(i.has_value());
+        CHECK(i->address == r.pc);
+        CHECK(i->length == 4);
+        CHECK(i->raw == r.word);
+        CHECK(i->kind == r.kind);
+        CHECK(i->target == r.target);
+        CHECK(i->reg == r.reg);
+        CHECK(i->cond == r.cond);
+        CHECK(i->ends_flow == r.ends_flow);
+        CHECK(i->simd_literal == r.simd_literal);
+        for (std::size_t n = 0; n < 4; ++n) {
+            CHECK(i->bytes[n] == bytes[n]);
+        }
+    }
+}
+
+#    if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
+TEST_CASE("decode aarch64 high addresses keep full width", "[decode]") {
+    auto d = decoder::open(isa::aarch64);
+    REQUIRE(d.has_value());
+    const auto b = a64_bytes(0x1400'0002);
+    const auto i = d->decode(0x7FFF'0000'1000, b);
+    REQUIRE(i.has_value());
+    CHECK(i->target == 0x7FFF'0000'1008);
+    const auto p = a64_bytes(0xB000'0001);
+    const auto j = d->decode(0x7FFF'0000'1234, p);
+    REQUIRE(j.has_value());
+    CHECK(j->target == 0x7FFF'0000'2000);
+}
+#    endif
+
+TEST_CASE("decode aarch64 errors", "[decode]") {
+    auto d = decoder::open(isa::aarch64);
+    REQUIRE(d.has_value());
+    SECTION("unallocated word") {
+        const auto b = a64_bytes(0xDC00'0000);
+        const auto r = d->decode(0x1000, b);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().code == shng::errc::failed_to_decode);
+        CHECK(r.error().address == 0x1000);
+    }
+    SECTION("truncated word") {
+        const std::uint8_t cut[] = {0x1F, 0x20, 0x03};
+        const auto         r     = d->decode(0x2000, cut);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().code == shng::errc::failed_to_decode);
+    }
+    SECTION("empty input") {
+        CHECK_FALSE(d->decode(0x3000, {}).has_value());
+    }
+}
+#endif

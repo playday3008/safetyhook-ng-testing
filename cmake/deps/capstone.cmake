@@ -1,5 +1,9 @@
 include_guard(GLOBAL)
 
+# Set when the Capstone in use carries the AArch64 module. A system Capstone is assumed not to,
+# unless the caller passes -DSHNG_CAPSTONE_AARCH64=ON for a 6.x install.
+option(SHNG_CAPSTONE_AARCH64 "Capstone provides the AArch64 module" OFF)
+
 if(SHNG_SYSTEM_CAPSTONE)
     find_package(capstone CONFIG REQUIRED)
     if(NOT TARGET shng::capstone)
@@ -32,6 +36,9 @@ if(SHNG_BUILD_TESTS OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64
 endif()
 if(SHNG_BUILD_TESTS OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|AARCH64|arm64|ARM64)$")
     set(_shng_cs_aarch64 ON)
+endif()
+if(_shng_cs_aarch64)
+    set(SHNG_CAPSTONE_AARCH64 ON)
 endif()
 set(CAPSTONE_X86_SUPPORT     ${_shng_cs_x86}     CACHE BOOL "" FORCE)
 set(CAPSTONE_AARCH64_SUPPORT ${_shng_cs_aarch64} CACHE BOOL "" FORCE)

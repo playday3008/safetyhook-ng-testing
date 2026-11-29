@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include <algorithm>
+#include <bit>
 #include <iterator>
 #include <span>
 #include <tuple>
@@ -95,14 +96,88 @@ namespace shng::detail::decode {
                 }
             }
         }
+
+#ifdef SHNG_CAPSTONE_AARCH64
+        /// Sign-extends the low `bits` of `v`.
+        constexpr auto sext(std::uint32_t v, unsigned bits) -> std::int64_t {
+            const std::uint64_t sign = 1ULL << (bits - 1);
+            return static_cast<std::int64_t>((static_cast<std::uint64_t>(v) ^ sign) - sign);
+        }
+
+        constexpr auto field(std::uint32_t w, unsigned lo, unsigned bits) -> std::uint32_t {
+            return (w >> lo) & ((1U << bits) - 1U);
+        }
+
+        auto add_offset(std::uintptr_t pc, std::int64_t off) -> std::uintptr_t {
+            return static_cast<std::uintptr_t>(static_cast<std::uint64_t>(pc) +
+                                               static_cast<std::uint64_t>(off));
+        }
+
+        // The word is already known to be a valid encoding (Capstone accepted it); this only
+        // sorts it into relocation classes, from the bits rather than from operand values.
+        // NOLINTNEXTLINE(readability-function-cognitive-complexity)
+        auto classify_aarch64(std::uint32_t w, std::uintptr_t pc, insn &out) -> void {
+            const auto rt = static_cast<std::uint8_t>(field(w, 0, 5));
+
+            if ((w & 0x7C00'0000U) == 0x1400'0000U) {
+                out.kind      = (w & 0x8000'0000U) != 0 ? kind::rel_call : kind::rel_jump;
+                out.target    = add_offset(pc, sext(field(w, 0, 26), 26) * 4);
+                out.ends_flow = out.kind == kind::rel_jump;
+            } else if ((w & 0xFF00'0000U) == 0x5400'0000U) {
+                out.kind   = kind::cond_jump;
+                out.target = add_offset(pc, sext(field(w, 5, 19), 19) * 4);
+                out.cond   = static_cast<std::uint8_t>(field(w, 0, 4));
+            } else if ((w & 0x7E00'0000U) == 0x3400'0000U) {
+                out.kind   = kind::cond_jump;
+                out.target = add_offset(pc, sext(field(w, 5, 19), 19) * 4);
+                out.reg    = rt;
+            } else if ((w & 0x7E00'0000U) == 0x3600'0000U) {
+                out.kind   = kind::cond_jump;
+                out.target = add_offset(pc, sext(field(w, 5, 14), 14) * 4);
+                out.reg    = rt;
+            } else if ((w & 0x1F00'0000U) == 0x1000'0000U) {
+                const std::int64_t imm = sext((field(w, 5, 19) << 2) | field(w, 29, 2), 21);
+                out.kind               = kind::pc_rel_addr;
+                out.reg                = rt;
+                if ((w & 0x8000'0000U) != 0) {
+                    out.target = add_offset(pc & ~static_cast<std::uintptr_t>(0xFFF), imm * 4096);
+                } else {
+                    out.target = add_offset(pc, imm);
+                }
+            } else if ((w & 0x3B00'0000U) == 0x1800'0000U) {
+                out.kind         = kind::pc_rel_load;
+                out.target       = add_offset(pc, sext(field(w, 5, 19), 19) * 4);
+                out.reg          = rt;
+                out.simd_literal = (w & 0x0400'0000U) != 0;
+            } else if ((w & 0xFFFF'FC1FU) == 0xD61F'0000U || (w & 0xFEFF'F800U) == 0xD61F'0800U) {
+                out.kind      = kind::indirect_branch;
+                out.ends_flow = true;
+            } else if ((w & 0xFFFF'FC1FU) == 0xD63F'0000U || (w & 0xFEFF'F800U) == 0xD63F'0800U) {
+                out.kind = kind::indirect_branch;
+            } else if ((w & 0xFFFF'FC1FU) == 0xD65F'0000U || (w & 0xFFFF'FBFFU) == 0xD65F'0BFFU) {
+                out.kind      = kind::ret;
+                out.ends_flow = true;
+            }
+        }
+#endif
     } // namespace
 
     auto decoder::open(isa mode) -> std::expected<decoder, error> {
         mark_heap_in_use();
 
+        cs_arch cs_architecture = CS_ARCH_X86;
+        cs_mode cs_flags        = mode == isa::x86_64 ? CS_MODE_64 : CS_MODE_32;
+        if (mode == isa::aarch64) {
+#ifdef SHNG_CAPSTONE_AARCH64
+            cs_architecture = CS_ARCH_AARCH64;
+            cs_flags        = CS_MODE_LITTLE_ENDIAN;
+#else
+            return make_error(errc::invalid_argument);
+#endif
+        }
+
         csh          handle = 0;
-        const cs_err cs =
-            cs_open(CS_ARCH_X86, mode == isa::x86_64 ? CS_MODE_64 : CS_MODE_32, &handle);
+        const cs_err cs     = cs_open(cs_architecture, cs_flags, &handle);
         if (cs != CS_ERR_OK) {
             return make_error(errc::bad_allocation, 0, static_cast<std::uint32_t>(cs));
         }
@@ -131,14 +206,24 @@ namespace shng::detail::decode {
         }
 
         insn out {};
-        out.address     = address;
-        out.length      = static_cast<std::uint8_t>(ci->size);
-        out.kind        = kind::plain;
+        out.address = address;
+        out.length  = static_cast<std::uint8_t>(ci->size);
+        out.kind    = kind::plain;
+        std::memcpy(out.bytes.data(), std::data(ci->bytes), ci->size);
+#ifdef SHNG_CAPSTONE_AARCH64
+        if (mode_ == isa::aarch64) {
+            std::memcpy(&out.raw, out.bytes.data(), sizeof out.raw);
+            if constexpr (std::endian::native == std::endian::big) {
+                out.raw = std::byteswap(out.raw);
+            }
+            classify_aarch64(out.raw, address, out);
+            return out;
+        }
+#endif
         out.disp_offset = ci->detail->x86.encoding.disp_offset;
         out.disp_size   = ci->detail->x86.encoding.disp_size;
         out.imm_offset  = ci->detail->x86.encoding.imm_offset;
         out.imm_size    = ci->detail->x86.encoding.imm_size;
-        std::memcpy(out.bytes.data(), std::data(ci->bytes), ci->size);
         classify(*ci, out);
         if (mode_ == isa::x86_32) {
             out.target = static_cast<std::uint32_t>(out.target);

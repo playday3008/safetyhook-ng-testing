@@ -58,6 +58,9 @@ target_include_directories(safetyhook-ng.tests PRIVATE
 )
 
 target_compile_options(safetyhook-ng.tests PRIVATE ${SHNG_WARNING_OPTIONS})
+if(SHNG_CAPSTONE_AARCH64)
+    target_compile_definitions(safetyhook-ng.tests PRIVATE SHNG_CAPSTONE_AARCH64)
+endif()
 
 set_target_properties(safetyhook-ng.tests PROPERTIES
     CXX_STANDARD 23
