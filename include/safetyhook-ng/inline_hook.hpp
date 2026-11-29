@@ -20,9 +20,13 @@ namespace shng {
     template<policy_pack P>
     class batch;
 
+    template<policy_pack P>
+    class mid_hook;
+
     namespace detail {
-        /// Signature-independent part of inline_hook.
-        template<policy_pack P>
+        /// Signature-independent part of inline_hook. `Kind` is what the observer is told the
+        /// patch belongs to.
+        template<policy_pack P, patch_kind Kind = patch_kind::inline_hook>
         class basic_inline_hook {
           public:
             basic_inline_hook()                                              = default;
@@ -84,10 +88,7 @@ namespace shng {
                     return r;
                 }
                 s_.enabled = true;
-                P::observer::on_patch(s_.patch_address,
-                                      original_bytes(),
-                                      bytes,
-                                      patch_kind::inline_hook);
+                P::observer::on_patch(s_.patch_address, original_bytes(), bytes, Kind);
                 return {};
             }
 
@@ -103,9 +104,7 @@ namespace shng {
                     return r;
                 }
                 s_.enabled = false;
-                P::observer::on_unpatch(s_.patch_address,
-                                        original_bytes(),
-                                        patch_kind::inline_hook);
+                P::observer::on_unpatch(s_.patch_address, original_bytes(), Kind);
                 return {};
             }
 
@@ -123,6 +122,8 @@ namespace shng {
           private:
             template<policy_pack>
             friend class shng::batch;
+            template<policy_pack>
+            friend class shng::mid_hook;
 
             struct state {
                 std::uintptr_t                   target {};
