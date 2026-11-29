@@ -1,0 +1,81 @@
+// Built with -fno-exceptions -fno-rtti (MSVC: /EHs-c- /GR-). Only the umbrella header is
+// included, and every hook template is instantiated with the default and a custom policy pack.
+#include <safetyhook-ng.hpp>
+
+namespace {
+    using custom_policies = shng::with_threads<shng::default_policies, shng::threads::none>;
+
+    class widget {
+      public:
+        virtual ~widget() = default;
+        virtual auto value() -> int { return 1; }
+    };
+
+    auto hooked_value(widget * /*self*/) -> int {
+        return 2;
+    }
+
+    volatile int g_sink;
+
+#if defined(_MSC_VER)
+    __declspec(noinline)
+#elif defined(__clang__)
+    [[gnu::noinline]]
+#else
+    [[gnu::noipa]]
+#endif
+    auto add(int a, int b) -> int {
+        g_sink = a;
+        g_sink = b;
+        return a + b;
+    }
+
+    int (*volatile g_add)(int, int) = &add;
+
+    shng::inline_hook<int(int, int), custom_policies> g_hook;
+
+    auto add_hooked(int a, int b) -> int {
+        return g_hook.original()(a, b) * 10;
+    }
+
+    auto mid_noop(shng::context & /*ctx*/) -> void {}
+} // namespace
+
+template class shng::inline_hook<int(int, int)>;
+template class shng::inline_hook<int(int, int), custom_policies>;
+template class shng::mid_hook<>;
+template class shng::mid_hook<custom_policies>;
+template class shng::vmt_hook<>;
+template class shng::vmt_hook<custom_policies>;
+template class shng::batch<>;
+template class shng::batch<custom_policies>;
+
+// Never called: forces the typed vm_hook members and the callable overloads to compile.
+[[maybe_unused]] auto instantiate_only(void *target, widget *object) -> bool {
+    auto vmt = shng::vmt_hook<custom_policies>::create(object);
+    if (!vmt) {
+        return false;
+    }
+    auto vm = vmt->hook_method(0, &hooked_value);
+    auto mh = shng::mid_hook<custom_policies>::create(target, &mid_noop);
+    auto mc = shng::mid_hook<>::create(target, [object](shng::context &) { (void)object; });
+    return vm.has_value() && mh.has_value() && mc.has_value();
+}
+
+auto main() -> int {
+    auto hook = shng::inline_hook<int(int, int), custom_policies>::create(&add, &add_hooked);
+    if (!hook) {
+        return 1;
+    }
+    g_hook = std::move(*hook);
+    if (g_add(2, 3) != 50) {
+        return 2;
+    }
+    if (g_hook.original()(2, 3) != 5) {
+        return 3;
+    }
+    if (!g_hook.disable() || g_add(2, 3) != 5) {
+        return 4;
+    }
+    return 0;
+}

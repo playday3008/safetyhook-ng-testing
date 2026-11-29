@@ -68,3 +68,26 @@ add_test(NAME isolated.vtable_block COMMAND safetyhook-ng.tests "[isolated_vmt]"
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")
     add_test(NAME isolated.mid_hook_box COMMAND safetyhook-ng.tests "[isolated_mid]")
 endif()
+
+# Header-only consumers must build without exceptions and RTTI, the way the library does.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")
+    add_executable(safetyhook-ng.noexcept-consumer consumer/noexcept_consumer.cpp)
+    target_link_libraries(safetyhook-ng.noexcept-consumer PRIVATE safetyhook-ng)
+    target_compile_options(safetyhook-ng.noexcept-consumer PRIVATE
+        ${SHNG_WARNING_OPTIONS}
+        $<$<COMPILE_LANGUAGE:CXX>:
+            $<${SHNG_MSVC_FRONTEND}:/EHs-c- /GR->
+            $<$<NOT:${SHNG_MSVC_FRONTEND}>:-fno-exceptions -fno-rtti>
+        >
+    )
+    target_compile_definitions(safetyhook-ng.noexcept-consumer PRIVATE
+        $<$<BOOL:${WIN32}>:_HAS_EXCEPTIONS=0 WIN32_LEAN_AND_MEAN NOMINMAX>
+    )
+    set_target_properties(safetyhook-ng.noexcept-consumer PROPERTIES
+        CXX_STANDARD 23
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
+    )
+    add_test(NAME noexcept_consumer COMMAND safetyhook-ng.noexcept-consumer)
+endif()
