@@ -337,6 +337,51 @@ TEST_CASE("hook over an internal branch into the stolen range runs", "[inline]")
 }
 
 #if defined(SHNG_ARCH_X64)
+namespace {
+    auto forty_three() -> int {
+        return 43;
+    }
+
+    /// Two adjacent `jmp [rip+0]` thunks, each followed by its 8-byte slot holding `fn`.
+    auto make_thunks(int (*fn)()) -> test::code_buffer {
+        std::array<std::uint8_t, 28> bytes {};
+        const auto                   slot_value = reinterpret_cast<std::uintptr_t>(fn);
+        for (std::size_t base : {std::size_t {0}, std::size_t {14}}) {
+            bytes[base]     = 0xFF;
+            bytes[base + 1] = 0x25;
+            std::memcpy(bytes.data() + base + 6, &slot_value, sizeof(slot_value));
+        }
+        return test::make_code(bytes);
+    }
+} // namespace
+
+TEST_CASE("abs form stops at jmp through rip-relative memory", "[inline]") {
+    using hook_t = inline_hook<int(), patched<patch::abs_only>>;
+    auto code    = make_thunks(&forty_three);
+    REQUIRE(code.address() != 0);
+    const auto before = bytes_at(code.address(), 28);
+    const auto h      = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100);
+    REQUIRE_FALSE(h.has_value());
+    CHECK(h.error().code == errc::not_enough_space);
+    CHECK(bytes_at(code.address(), 28) == before);
+    CHECK(code.as<int()>()() == 43);
+}
+
+TEST_CASE("rel32 form steals only the jmp through rip-relative memory", "[inline]") {
+    using hook_t = inline_hook<int(), patched<patch::rel32_only>>;
+    auto code    = make_thunks(&forty_three);
+    REQUIRE(code.address() != 0);
+    auto h = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100);
+    REQUIRE(h.has_value());
+    slot<hook_t>::hook = std::move(*h);
+    CHECK(slot<hook_t>::hook.original_bytes().size() == 6);
+    CHECK(code.as<int()>()() == 143);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): the second thunk.
+    CHECK(reinterpret_cast<int (*)()>(code.address() + 14)() == 43);
+    slot<hook_t>::hook.reset();
+    CHECK(code.as<int()>()() == 43);
+}
+
 TEST_CASE("rip-relative target relocates", "[inline]") {
     using hook_t                   = inline_hook<int(), test_policies>;
     constexpr std::uint32_t k_word = 0x1234'5678;

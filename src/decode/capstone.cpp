@@ -29,6 +29,10 @@ namespace shng::detail::decode {
         auto classify(const cs_insn &ci, insn &out) -> void {
             const cs_detail &d   = *ci.detail;
             const cs_x86    &x86 = d.x86;
+            const unsigned   id  = ci.id;
+
+            // Execution never falls through an unconditional jump, whatever its operand.
+            out.ends_flow = id == X86_INS_JMP || id == X86_INS_LJMP;
 
             for (const cs_x86_op &op : std::span {x86.operands}.first(x86.op_count)) {
                 if (op.type == X86_OP_MEM &&
@@ -45,9 +49,9 @@ namespace shng::detail::decode {
                 }
             }
 
-            const unsigned id = ci.id;
             if (id == X86_INS_RET || id == X86_INS_RETF || id == X86_INS_RETFQ) {
-                out.kind = kind::ret;
+                out.kind      = kind::ret;
+                out.ends_flow = true;
                 return;
             }
 
@@ -59,7 +63,8 @@ namespace shng::detail::decode {
             if (id == X86_INS_JMP || id == X86_INS_CALL || id == X86_INS_LJMP ||
                 id == X86_INS_LCALL) {
                 if (!has_imm_target) {
-                    out.kind = kind::indirect_branch;
+                    out.kind      = kind::indirect_branch;
+                    out.ends_flow = true;
                     return;
                 }
                 // Far pointer forms (EA, 9A) also carry an immediate and stay plain.

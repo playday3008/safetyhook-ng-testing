@@ -142,10 +142,9 @@ namespace shng::detail {
             if (form == jump_form::hot_patch && i->length < x86::k_hot_patch_size) {
                 return make_error(errc::not_enough_space, i->address);
             }
-            // Execution never falls through to the bytes after these, so they may belong to
-            // something else.
-            if (covered < need && (i->kind == kind::ret || i->kind == kind::indirect_branch ||
-                                   i->kind == kind::rel_jump)) {
+            // The bytes after a flow end may belong to something else, such as the slot of a
+            // `jmp [rip+x]` thunk or the next function.
+            if (covered < need && i->ends_flow) {
                 return make_error(errc::not_enough_space, i->address);
             }
         }

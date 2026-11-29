@@ -31,7 +31,10 @@ namespace shng::detail::decode {
         std::uint8_t   imm_offset {};
         std::uint8_t   imm_size {};
         /// x86 condition code 0..15, meaningful for cond_jump only.
-        std::uint8_t                 cond {};
+        std::uint8_t cond {};
+        /// Inline analysis stops here: set for ret, for unconditional jumps of every operand
+        /// form (rel, register, memory and RIP-relative memory) and for indirect calls.
+        bool                         ends_flow {};
         std::array<std::uint8_t, 15> bytes {};
     };
 } // namespace shng::detail::decode

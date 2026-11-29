@@ -220,6 +220,38 @@ TEST_CASE("decode x86") {
         });
 }
 
+TEST_CASE("decode marks where execution stops falling through", "[decode]") {
+    struct flow_row {
+        isa                       mode;
+        std::vector<std::uint8_t> bytes;
+        bool                      ends_flow;
+    };
+    const std::initializer_list<flow_row> rows {
+        {isa::x86_64, {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00}, true},
+        {isa::x86_64, {0xFF, 0x15, 0x00, 0x00, 0x00, 0x00}, false},
+        {isa::x86_64, {0x48, 0x8B, 0x05, 0x10, 0x00, 0x00, 0x00}, false},
+        {isa::x86_64, {0xC3}, true},
+        {isa::x86_64, {0xEB, 0x05}, true},
+        {isa::x86_64, {0xE9, 0x00, 0x01, 0x00, 0x00}, true},
+        {isa::x86_64, {0xE8, 0x10, 0x00, 0x00, 0x00}, false},
+        {isa::x86_64, {0x74, 0x02}, false},
+        {isa::x86_64, {0xFF, 0xE0}, true},
+        {isa::x86_64, {0xFF, 0x20}, true},
+        {isa::x86_64, {0x55}, false},
+        {isa::x86_32, {0xFF, 0x25, 0x78, 0x56, 0x34, 0x12}, true},
+        {isa::x86_32, {0xC3}, true},
+        {isa::x86_32, {0x55}, false},
+    };
+    for (const auto &r : rows) {
+        CAPTURE(r.mode == isa::x86_64, r.bytes.front(), r.bytes[1 % r.bytes.size()]);
+        auto d = decoder::open(r.mode);
+        REQUIRE(d.has_value());
+        const auto i = d->decode(0x1000, r.bytes);
+        REQUIRE(i.has_value());
+        CHECK(i->ends_flow == r.ends_flow);
+    }
+}
+
 TEST_CASE("native_isa matches the build", "[decode]") {
 #if defined(SHNG_ARCH_X64)
     CHECK(native_isa() == isa::x86_64);
