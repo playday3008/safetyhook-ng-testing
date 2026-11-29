@@ -5,11 +5,20 @@ add_executable(safetyhook-ng.tests
     test_error.cpp
     test_heap.cpp
     test_policy_concepts.cpp
+    test_umbrella.cpp
+    test_vmt_hook.cpp
+    test_vmt_rtti.cpp
+)
+
+# The library builds without RTTI; this test checks typeid and dynamic_cast on a hooked object.
+set_source_files_properties(test_vmt_rtti.cpp PROPERTIES
+    COMPILE_OPTIONS "$<IF:${SHNG_MSVC_FRONTEND},/GR,-frtti>"
 )
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")
     target_sources(safetyhook-ng.tests PRIVATE
         test_batch.cpp
+        test_easy.cpp
         test_inline_hook.cpp
         test_mid_hook.cpp
         test_x86_relocate.cpp
@@ -54,6 +63,7 @@ add_test(NAME isolated.set_heap COMMAND safetyhook-ng.tests "[isolated]")
 add_test(NAME isolated.set_heap_after_use COMMAND safetyhook-ng.tests "[isolated_mark]")
 add_test(NAME isolated.alloc_free_no_heap COMMAND safetyhook-ng.tests "[isolated_alloc]")
 add_test(NAME isolated.decoder_heap COMMAND safetyhook-ng.tests "[isolated_decode]")
+add_test(NAME isolated.vtable_block COMMAND safetyhook-ng.tests "[isolated_vmt]")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")
     add_test(NAME isolated.mid_hook_box COMMAND safetyhook-ng.tests "[isolated_mid]")
 endif()
