@@ -282,7 +282,7 @@ TEST_CASE("callback reads argument register", "[mid]") {
     CHECK(calls::count == 1);
 }
 
-TEST_CASE("xmm0.f32[0] is writable", "[mid]") {
+TEST_CASE("f32[0] of the first vector register (xmm0, q0) is writable", "[mid]") {
     auto code = test::make_code(k_float);
     REQUIRE(code.address() != 0);
     calls::xmm0 = 0.0F;
@@ -752,43 +752,67 @@ namespace {
                                                offsetof(context, q0) + (n * 16));
     }
 
-    /// Checks the context against `in`, then overwrites every register but x18 with `want`.
+    /// x18 holds the TEB pointer on Windows, so only other systems give it a new value.
+#    ifdef SHNG_OS_WINDOWS
+    constexpr bool k_write_x18 = false;
+#    else
+    constexpr bool k_write_x18 = true;
+#    endif
+
+    /// Checks the context against `in`, then overwrites every register with `want` (x18 only
+    /// where k_write_x18) and ctx.sp with garbage, which the stub must ignore.
     struct round_trip {
-        static inline reg_image     in {};
-        static inline reg_image     want {};
-        static inline int           mismatches {};
+        static inline reg_image in {};
+        static inline reg_image want {};
+        static inline int       mismatches {};
+        /// Field of the first mismatch: x0-x30 as 0-30, q0-q31 as 31-62, then nzcv, fpsr,
+        /// fpcr and the fp/lr aliases as 63-66; -1 if none.
+        static inline int           first_mismatch {-1};
         static inline std::uint64_t seen_x18 {};
         static inline std::uint64_t seen_sp {};
         static inline std::uint64_t seen_pc {};
         /// Assigned to ctx.pc when nonzero.
         static inline std::uintptr_t redirect {};
 
+        static void mismatch(int field) {
+            if (mismatches++ == 0) {
+                first_mismatch = field;
+            }
+        }
+
         static void callback(context &ctx) {
             for (std::size_t n = 0; n < 31; ++n) {
                 if (n != 18 && *xreg(ctx, n) != in.x.at(n)) {
-                    ++mismatches;
+                    mismatch(static_cast<int>(n));
                 }
             }
             for (std::size_t n = 0; n < 32; ++n) {
                 if (std::memcmp(qreg_at(ctx, n), &in.q.at(n), sizeof(arm64::qreg)) != 0) {
-                    ++mismatches;
+                    mismatch(31 + static_cast<int>(n));
                 }
             }
-            if (ctx.nzcv != in.nzcv || ctx.fpsr != in.fpsr || ctx.fpcr != in.fpcr) {
-                ++mismatches;
+            if (ctx.nzcv != in.nzcv) {
+                mismatch(63);
+            }
+            if (ctx.fpsr != in.fpsr) {
+                mismatch(64);
+            }
+            if (ctx.fpcr != in.fpcr) {
+                mismatch(65);
             }
             if (ctx.fp != ctx.x29 || ctx.lr != ctx.x30) {
-                ++mismatches;
+                mismatch(66);
             }
             seen_x18 = ctx.x18;
             seen_sp  = ctx.sp;
             seen_pc  = ctx.pc;
 
             for (std::size_t n = 0; n < 31; ++n) {
-                if (n != 18) {
+                if (n != 18 || k_write_x18) {
                     *xreg(ctx, n) = want.x.at(n);
                 }
             }
+            ctx.sp = 0xDEAD'BEEF'0BAD'F00DULL;
             for (std::size_t n = 0; n < 32; ++n) {
                 *qreg_at(ctx, n) = want.q.at(n);
             }
@@ -818,13 +842,14 @@ namespace {
             in.fpsr   = 0x0800'0010U;
             want.fpsr = 0x0000'0003U;
             // DN in; FZ and round towards plus infinity out.
-            in.fpcr    = 0x0200'0000U;
-            want.fpcr  = 0x0140'0000U;
-            mismatches = 0;
-            seen_x18   = 0;
-            seen_sp    = 0;
-            seen_pc    = 0;
-            redirect   = to;
+            in.fpcr        = 0x0200'0000U;
+            want.fpcr      = 0x0140'0000U;
+            mismatches     = 0;
+            first_mismatch = -1;
+            seen_x18       = 0;
+            seen_sp        = 0;
+            seen_pc        = 0;
+            redirect       = to;
         }
     };
 
@@ -1002,6 +1027,7 @@ TEST_CASE("ARM64 every register round-trips through the context", "[mid]") {
         auto h = mid_hook<test_policies>::create(at(code, hs.hook_at), &round_trip::callback);
         REQUIRE(h.has_value());
         code.as<fn>()(&round_trip::in, &out);
+        CAPTURE(round_trip::first_mismatch);
         CHECK(round_trip::mismatches == 0);
         // ctx.pc starts at the relocated nop, after the trampoline's BTI jc.
         REQUIRE(round_trip::seen_pc != 0);
@@ -1015,12 +1041,13 @@ TEST_CASE("ARM64 every register round-trips through the context", "[mid]") {
         auto h = mid_hook<test_policies>::create(at(code, hs.hook_at), &round_trip::callback);
         REQUIRE(h.has_value());
         code.as<fn>()(&round_trip::in, &out);
+        CAPTURE(round_trip::first_mismatch);
         CHECK(round_trip::mismatches == 0);
         CHECK(out.x.at(16) == hook + 4);
     }
     for (std::size_t n = 0; n < 31; ++n) {
         CAPTURE(n);
-        if (n == 18) {
+        if (n == 18 && !k_write_x18) {
             CHECK(out.x.at(n) == out.x18_entry);
         } else if (n != 16) {
             CHECK(out.x.at(n) == round_trip::want.x.at(n));
