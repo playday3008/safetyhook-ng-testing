@@ -33,6 +33,20 @@ namespace shng::threads {
             T::template run_frozen<memory::detail::archetype>(maps, fn, o)
         } -> std::same_as<std::expected<void, error>>;
     };
+
+    /// Runs `fn` directly: no thread is frozen, no instruction pointer is remapped and no lock is
+    /// taken. Gives no thread safety, so another thread executing the target while it is patched,
+    /// or another install running at the same time, is a race the caller must rule out.
+    struct none {
+        template<memory::memory_policy M>
+        static auto run_frozen(std::span<const ip_map> /*maps*/,
+                               detail::function_ref<std::expected<void, error>()> fn,
+                               const options & /*opts*/) -> std::expected<void, error> {
+            return fn();
+        }
+    };
+
+    static_assert(thread_policy<none>);
 } // namespace shng::threads
 
 #if defined(SHNG_OS_WINDOWS)

@@ -1,0 +1,265 @@
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+#include <algorithm>
+#include <array>
+#include <expected>
+#include <span>
+
+#include <safetyhook-ng/config.hpp>
+#include <safetyhook-ng/detail/engine.hpp>
+#include <safetyhook-ng/error.hpp>
+#include <safetyhook-ng/os.hpp>
+
+#include "arch/x86/jumps.hpp"
+#include "arch/x86/relocate.hpp"
+#include "decode/decoder.hpp"
+
+namespace shng::detail {
+    namespace {
+        using decode::kind;
+
+        /// Padding a hot patch puts its rel32 jump into.
+        constexpr std::size_t k_hot_pad = 5;
+        /// `EB F9` at the target lands on the rel32 jump at target - 5.
+        constexpr std::int8_t k_hot_back =
+            -static_cast<std::int8_t>(k_hot_pad + x86::k_hot_patch_size);
+        /// Enough for 8 instructions covering up to 14 bytes, the last one up to 15 long.
+        constexpr std::size_t k_window = 64;
+        /// Widest relocation of one branch (x64 call or jcc through an absolute jump).
+        constexpr std::size_t k_max_branch_reloc = 16;
+#if defined(SHNG_ARCH_X64)
+        constexpr std::size_t k_jump_back_max = x86::k_abs_size;
+#else
+        constexpr std::size_t k_jump_back_max = x86::k_rel32_size;
+#endif
+
+        /// Number of bytes from `address` (at most `max`) that lie in readable pages.
+        auto readable(std::uintptr_t address, std::size_t max) -> std::size_t {
+            std::size_t n = 0;
+            while (n < max) {
+                const auto r = os::query(address + n);
+                if (!r || r->free || !os::has(r->prot, os::access::read)) {
+                    break;
+                }
+                const std::uintptr_t end = r->base + r->size;
+                if (end <= address + n) {
+                    break;
+                }
+                n = end - address;
+            }
+            return std::min(n, max);
+        }
+
+        auto patch_size_of(jump_form form) -> std::size_t {
+            switch (form) {
+                case jump_form::rel32:
+                    return x86::k_rel32_size;
+                case jump_form::abs_indirect:
+#if defined(SHNG_ARCH_X64)
+                    return x86::k_abs_size;
+#else
+                    return 0;
+#endif
+                case jump_form::hot_patch:
+                    return x86::k_hot_patch_size;
+            }
+            return 0;
+        }
+
+        auto relocated_bound(const decode::insn &i) -> std::size_t {
+            switch (i.kind) {
+                case kind::rel_jump:
+                case kind::rel_call:
+                case kind::cond_jump:
+                    return std::max<std::size_t>(i.length, k_max_branch_reloc);
+                default:
+                    return i.length;
+            }
+        }
+
+        auto has_hot_patch_padding(std::uintptr_t target) -> bool {
+            if (target < k_hot_pad || readable(target - k_hot_pad, k_hot_pad) != k_hot_pad) {
+                return false;
+            }
+            std::array<std::uint8_t, k_hot_pad> pad {};
+            std::memcpy(pad.data(), reinterpret_cast<const void *>(target - k_hot_pad), pad.size());
+            const auto all = [&](std::uint8_t b) {
+                return std::ranges::all_of(pad, [b](std::uint8_t v) { return v == b; });
+            };
+            return all(0xCC) || all(0x90);
+        }
+
+        auto stolen_size(const inline_analysis &a) -> std::size_t {
+            std::size_t n = 0;
+            for (std::size_t i = 0; i < a.insn_count; ++i) {
+                n += a.insns[i].length;
+            }
+            return n;
+        }
+    } // namespace
+
+    auto analyze_inline(std::uintptr_t target, jump_form form)
+        -> std::expected<inline_analysis, error> {
+        const std::size_t need = patch_size_of(form);
+        if (target == 0 || need == 0) {
+            return make_error(errc::invalid_argument, target);
+        }
+        if (form == jump_form::hot_patch && !has_hot_patch_padding(target)) {
+            return make_error(errc::not_enough_space, target);
+        }
+
+        std::array<std::uint8_t, k_window> window {};
+        const std::size_t                  avail = readable(target, window.size());
+        if (avail == 0) {
+            return make_error(errc::failed_to_query, target);
+        }
+        std::memcpy(window.data(), reinterpret_cast<const void *>(target), avail);
+
+        auto dec = decode::decoder::open(decode::native_isa());
+        if (!dec) {
+            return std::unexpected {dec.error()};
+        }
+
+        inline_analysis out {.target = target, .form = form, .patch_size = need};
+        std::size_t     covered = 0;
+        while (covered < need) {
+            if (out.insn_count == out.insns.size()) {
+                return make_error(errc::not_enough_space, target + covered);
+            }
+            const auto i =
+                dec->decode(target + covered, std::span {window}.first(avail).subspan(covered));
+            if (!i) {
+                return std::unexpected {i.error()};
+            }
+            out.insns[out.insn_count++] = *i;
+            covered += i->length;
+            if (form == jump_form::hot_patch && i->length < x86::k_hot_patch_size) {
+                return make_error(errc::not_enough_space, i->address);
+            }
+            // Execution never falls through to the bytes after these, so they may belong to
+            // something else.
+            if (covered < need && (i->kind == kind::ret || i->kind == kind::indirect_branch ||
+                                   i->kind == kind::rel_jump)) {
+                return make_error(errc::not_enough_space, i->address);
+            }
+        }
+
+        std::size_t size = k_jump_back_max;
+        for (std::size_t n = 0; n < out.insn_count; ++n) {
+            size += relocated_bound(out.insns[n]);
+        }
+#if defined(SHNG_ARCH_X64)
+        // Absolute thunk to a destination out of rel32 reach of the patch.
+        if (form != jump_form::abs_indirect) {
+            size += x86::k_abs_size;
+        }
+#endif
+        out.trampoline_size = size;
+
+        out.trampoline_range = alloc::anywhere;
+#if defined(SHNG_ARCH_X64)
+        const std::uintptr_t reach  = (std::uintptr_t {1} << 31) - size;
+        const auto           narrow = [&](std::uintptr_t around) {
+            const auto r            = alloc::range_around(around, around, reach);
+            out.trampoline_range.lo = std::max(out.trampoline_range.lo, r.lo);
+            out.trampoline_range.hi = std::min(out.trampoline_range.hi, r.hi);
+        };
+        // The absolute form jumps to the trampoline and back without a rel32 field.
+        if (form != jump_form::abs_indirect) {
+            narrow(target);
+        }
+        for (std::size_t n = 0; n < out.insn_count; ++n) {
+            if (out.insns[n].kind == kind::pc_rel_mem) {
+                narrow(out.insns[n].target);
+            }
+        }
+        if (out.trampoline_range.lo >= out.trampoline_range.hi) {
+            return make_error(errc::ip_relative_out_of_range, target);
+        }
+#endif
+        return out;
+    }
+
+    auto plan_inline(const inline_analysis   &a,
+                     std::uintptr_t           destination,
+                     const alloc::allocation &trampoline) -> std::expected<inline_plan, error> {
+        if (a.insn_count == 0 || destination == 0 || trampoline.exec == 0) {
+            return make_error(errc::invalid_argument, a.target);
+        }
+        const std::size_t stolen = stolen_size(a);
+        inline_plan       p {};
+        if (a.form == jump_form::hot_patch) {
+            p.patch_address = a.target - k_hot_pad;
+            p.patch_size    = k_hot_pad + x86::k_hot_patch_size;
+        } else {
+            p.patch_address = a.target;
+            p.patch_size    = stolen;
+        }
+        std::memcpy(p.original.data(),
+                    reinterpret_cast<const void *>(p.patch_address),
+                    p.patch_size);
+        // Stolen bytes past the jump are never executed; int3 makes a stray jump into them fault.
+        std::ranges::fill(p.patch, std::uint8_t {0xCC});
+
+        std::size_t off = 0;
+        if (a.form == jump_form::abs_indirect) {
+#if defined(SHNG_ARCH_X64)
+            const auto jmp = x86::encode_jmp_abs(destination);
+            std::ranges::copy(jmp, p.patch.begin());
+#else
+            return make_error(errc::invalid_argument, a.target);
+#endif
+        } else {
+            std::uintptr_t to = destination;
+#if defined(SHNG_ARCH_X64)
+            if (!x86::fits_rel32(p.patch_address + x86::k_rel32_size, destination)) {
+                const auto thunk = x86::encode_jmp_abs(destination);
+                std::ranges::copy(thunk, p.trampoline.begin());
+                off = thunk.size();
+                to  = trampoline.exec;
+            }
+#endif
+            const auto jmp = x86::encode_jmp_rel32(p.patch_address, to);
+            if (!jmp) {
+                return std::unexpected {jmp.error()};
+            }
+            std::ranges::copy(*jmp, p.patch.begin());
+            if (a.form == jump_form::hot_patch) {
+                const auto back = x86::encode_short_jmp(k_hot_back);
+                std::ranges::copy(back, p.patch.begin() + k_hot_pad);
+            }
+        }
+
+        p.original_entry = trampoline.exec + off;
+        const auto rel   = x86::relocate(std::span {a.insns}.first(a.insn_count), p.original_entry);
+        if (!rel) {
+            return std::unexpected {rel.error()};
+        }
+        std::memcpy(p.trampoline.data() + off, rel->code.data(), rel->size);
+        off += rel->size;
+
+        const std::uintptr_t resume = a.target + stolen;
+        if (const auto back = x86::encode_jmp_rel32(trampoline.exec + off, resume)) {
+            std::ranges::copy(*back, p.trampoline.begin() + static_cast<std::ptrdiff_t>(off));
+            off += back->size();
+        } else {
+#if defined(SHNG_ARCH_X64)
+            const auto abs = x86::encode_jmp_abs(resume);
+            std::ranges::copy(abs, p.trampoline.begin() + static_cast<std::ptrdiff_t>(off));
+            off += abs.size();
+#else
+            return std::unexpected {back.error()};
+#endif
+        }
+        if (off > trampoline.size) {
+            return make_error(errc::not_enough_space, trampoline.exec);
+        }
+        p.trampoline_size = off;
+
+        std::ranges::copy(std::span {rel->maps}.first(rel->map_count), p.maps.begin());
+        p.map_count = rel->map_count;
+        return p;
+    }
+} // namespace shng::detail

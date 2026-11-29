@@ -1,0 +1,306 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+#include <array>
+#include <expected>
+#include <span>
+#include <utility>
+
+#include <safetyhook-ng/config.hpp>
+#include <safetyhook-ng/detail/engine.hpp>
+#include <safetyhook-ng/error.hpp>
+#include <safetyhook-ng/options.hpp>
+#include <safetyhook-ng/os.hpp>
+#include <safetyhook-ng/policy/default_policies.hpp>
+
+namespace shng {
+    namespace detail {
+        /// Signature-independent part of inline_hook.
+        template<policy_pack P>
+        class basic_inline_hook {
+          public:
+            basic_inline_hook()                                              = default;
+            basic_inline_hook(const basic_inline_hook &)                     = delete;
+            auto operator=(const basic_inline_hook &) -> basic_inline_hook & = delete;
+            basic_inline_hook(basic_inline_hook &&other) noexcept
+                : s_(std::exchange(other.s_, {})) {}
+            auto operator=(basic_inline_hook &&other) noexcept -> basic_inline_hook & {
+                if (this != &other) {
+                    reset();
+                    s_ = std::exchange(other.s_, {});
+                }
+                return *this;
+            }
+            ~basic_inline_hook() { reset(); }
+
+            /// Tries each form of P::patch in order; see inline_hook::create.
+            [[nodiscard]] static auto
+                create(std::uintptr_t target, std::uintptr_t destination, const options &o)
+                    -> std::expected<basic_inline_hook, error> {
+                if (target == 0 || destination == 0) {
+                    return make_error(errc::invalid_argument, target);
+                }
+                error total {};
+                for (const jump_form form : std::span<const jump_form> {P::patch::forms}) {
+                    auto hook = create_form(form, target, destination, o);
+                    if (hook) {
+                        return hook;
+                    }
+                    record_attempt(total, form, hook.error());
+                }
+                if (total.attempt_count == 0) {
+                    return make_error(errc::invalid_argument, target);
+                }
+                return std::unexpected {total};
+            }
+
+            [[nodiscard]] auto target() const -> std::uintptr_t { return s_.target; }
+            [[nodiscard]] auto destination() const -> std::uintptr_t { return s_.destination; }
+            [[nodiscard]] auto original_entry() const -> std::uintptr_t {
+                return s_.original_entry;
+            }
+            [[nodiscard]] auto original_bytes() const -> std::span<const std::uint8_t> {
+                return {s_.original.data(), s_.patch_size};
+            }
+            [[nodiscard]] auto form() const -> jump_form { return s_.form; }
+            [[nodiscard]] auto enabled() const -> bool { return s_.enabled; }
+            explicit           operator bool() const { return s_.target != 0; }
+
+            [[nodiscard]] auto enable() -> std::expected<void, error> {
+                if (s_.target == 0) {
+                    return make_error(errc::invalid_argument);
+                }
+                if (s_.enabled) {
+                    return make_error(errc::already_enabled, s_.target);
+                }
+                const std::span<const std::uint8_t> bytes {s_.patch.data(), s_.patch_size};
+                if (auto r = write_frozen({s_.maps.data(), s_.map_count}, bytes); !r) {
+                    return r;
+                }
+                s_.enabled = true;
+                P::observer::on_patch(s_.patch_address,
+                                      original_bytes(),
+                                      bytes,
+                                      patch_kind::inline_hook);
+                return {};
+            }
+
+            [[nodiscard]] auto disable() -> std::expected<void, error> {
+                if (s_.target == 0) {
+                    return make_error(errc::invalid_argument);
+                }
+                if (!s_.enabled) {
+                    return make_error(errc::not_enabled, s_.target);
+                }
+                // Threads inside the trampoline go back to the matching original instruction.
+                decltype(inline_plan::maps) back {};
+                for (std::size_t i = 0; i < s_.map_count; ++i) {
+                    back[i] = {.from = s_.maps[i].to, .to = s_.maps[i].from};
+                }
+                if (auto r = write_frozen({back.data(), s_.map_count}, original_bytes()); !r) {
+                    return r;
+                }
+                s_.enabled = false;
+                P::observer::on_unpatch(s_.patch_address,
+                                        original_bytes(),
+                                        patch_kind::inline_hook);
+                return {};
+            }
+
+            void reset() {
+                if (s_.target == 0) {
+                    return;
+                }
+                // A patch that cannot be removed still jumps into the trampoline, so it leaks.
+                if (!s_.enabled || disable()) {
+                    P::alloc::free(s_.trampoline);
+                }
+                s_ = {};
+            }
+
+          private:
+            struct state {
+                std::uintptr_t               target {};
+                std::uintptr_t               destination {};
+                std::uintptr_t               original_entry {};
+                std::uintptr_t               patch_address {};
+                alloc::allocation            trampoline {};
+                std::array<std::uint8_t, 32> patch {};
+                std::array<std::uint8_t, 32> original {};
+                std::size_t                  patch_size {};
+                decltype(inline_plan::maps)  maps {};
+                std::uint8_t                 map_count {};
+                jump_form                    form {};
+                bool                         enabled {};
+                options                      opts {};
+            };
+
+            static auto create_form(jump_form      form,
+                                    std::uintptr_t target,
+                                    std::uintptr_t destination,
+                                    const options &o) -> std::expected<basic_inline_hook, error> {
+                const auto a = analyze_inline(target, form);
+                if (!a) {
+                    return std::unexpected {a.error()};
+                }
+                const auto mem = P::alloc::allocate(a->trampoline_size, a->trampoline_range, o);
+                if (!mem) {
+                    return std::unexpected {mem.error()};
+                }
+                const auto plan = plan_inline(*a, destination, *mem);
+                if (!plan) {
+                    P::alloc::free(*mem);
+                    return std::unexpected {plan.error()};
+                }
+                std::memcpy(reinterpret_cast<void *>(mem->write),
+                            plan->trampoline.data(),
+                            plan->trampoline_size);
+                os::flush_icache(mem->exec, plan->trampoline_size);
+
+                basic_inline_hook hook;
+                hook.s_ = state {.target         = target,
+                                 .destination    = destination,
+                                 .original_entry = plan->original_entry,
+                                 .patch_address  = plan->patch_address,
+                                 .trampoline     = *mem,
+                                 .patch          = plan->patch,
+                                 .original       = plan->original,
+                                 .patch_size     = plan->patch_size,
+                                 .maps           = plan->maps,
+                                 .map_count      = plan->map_count,
+                                 .form           = form,
+                                 .enabled        = false,
+                                 .opts           = o};
+                if (!o.start_disabled) {
+                    // On failure the hook is destroyed unpatched, which frees the trampoline.
+                    if (auto r = hook.enable(); !r) {
+                        return std::unexpected {r.error()};
+                    }
+                }
+                return hook;
+            }
+
+            auto write_frozen(std::span<const threads::ip_map> maps,
+                              std::span<const std::uint8_t> bytes) -> std::expected<void, error> {
+                if constexpr (requires { P::memory::prepare(); }) {
+                    P::memory::prepare();
+                }
+                auto write = [&]() -> std::expected<void, error> {
+                    return P::memory::write(s_.patch_address, bytes);
+                };
+                return P::threads::template run_frozen<typename P::memory>(maps, write, s_.opts);
+            }
+
+            state s_ {};
+        };
+
+        /// Typed interface shared by every inline_hook specialization. `Derived` is the
+        /// specialization, `Sig` its function type with any calling convention.
+        template<class Derived, class Sig, policy_pack P>
+        class typed_inline_hook {
+          public:
+            using fn_type = Sig *;
+
+            /// Hooks `target` so it jumps to `destination`. Each form in P::patch::forms is tried
+            /// in order; a form that fails leaves no allocation behind and the next is tried. If
+            /// every form fails, the error of the last one is returned with every attempt
+            /// recorded. Unless `o.start_disabled`, the hook is enabled before it is returned.
+            [[nodiscard]] static auto
+                create(fn_type target, fn_type destination, const options &o = {})
+                    -> std::expected<Derived, error> {
+                return create_at(reinterpret_cast<std::uintptr_t>(target), destination, o);
+            }
+
+            /// Same as the typed overload, for a target known only by address.
+            [[nodiscard]] static auto
+                create(void *target, fn_type destination, const options &o = {})
+                    -> std::expected<Derived, error> {
+                return create_at(reinterpret_cast<std::uintptr_t>(target), destination, o);
+            }
+
+            /// Calls the original function through the trampoline; null for an empty hook.
+            [[nodiscard]] auto original() const -> fn_type {
+                return reinterpret_cast<fn_type>(hook_.original_entry());
+            }
+            [[nodiscard]] auto target() const -> std::uintptr_t { return hook_.target(); }
+            [[nodiscard]] auto destination() const -> fn_type {
+                return reinterpret_cast<fn_type>(hook_.destination());
+            }
+            /// The bytes the patch replaces, from patch address onward.
+            [[nodiscard]] auto original_bytes() const -> std::span<const std::uint8_t> {
+                return hook_.original_bytes();
+            }
+            [[nodiscard]] auto form() const -> jump_form { return hook_.form(); }
+            /// Writes the patch. errc::already_enabled if it is in place.
+            [[nodiscard]] auto enable() -> std::expected<void, error> { return hook_.enable(); }
+            /// Writes the original bytes back. errc::not_enabled if the patch is not in place.
+            [[nodiscard]] auto disable() -> std::expected<void, error> { return hook_.disable(); }
+            [[nodiscard]] auto enabled() const -> bool { return hook_.enabled(); }
+            /// Disables, then frees the trampoline, leaving an empty hook. If disabling fails the
+            /// trampoline is leaked, since the target still jumps into it.
+            void reset() { hook_.reset(); }
+            /// True unless the hook is empty (default-constructed, moved from or reset).
+            explicit operator bool() const { return static_cast<bool>(hook_); }
+
+          protected:
+            typed_inline_hook() = default;
+
+          private:
+            static auto create_at(std::uintptr_t target, fn_type destination, const options &o)
+                -> std::expected<Derived, error> {
+                auto hook =
+                    basic_inline_hook<P>::create(target,
+                                                 reinterpret_cast<std::uintptr_t>(destination),
+                                                 o);
+                if (!hook) {
+                    return std::unexpected {hook.error()};
+                }
+                Derived out;
+                static_cast<typed_inline_hook &>(out).hook_ = std::move(*hook);
+                return out;
+            }
+
+            basic_inline_hook<P> hook_;
+        };
+    } // namespace detail
+
+    /// Redirects a function to another with the same signature, keeping a trampoline that runs
+    /// the original. `Sig` is a function type `R(A...)`; on x86 it may carry a calling convention
+    /// (`R __stdcall(A...)`, or the GCC/Clang attribute form). Destroying the hook disables it,
+    /// then frees the trampoline.
+    template<class Sig, policy_pack Policies = default_policies>
+    class inline_hook;
+
+// One specialization per calling convention keyword. A plain `R(A...)` already is the default
+// convention (__cdecl), so building with a different default (/Gz, /Gr, /Gv) makes the plain
+// specialization collide with the matching keyword one.
+#define SHNG_DETAIL_INLINE_HOOK(CC)              \
+    template<class R, class... A, policy_pack P> \
+    class inline_hook<R CC(A...), P>             \
+        : public detail::typed_inline_hook<inline_hook<R CC(A...), P>, R CC(A...), P> {};
+
+    SHNG_DETAIL_INLINE_HOOK()
+#if defined(SHNG_ARCH_X86)
+#    if defined(_MSC_VER)
+    SHNG_DETAIL_INLINE_HOOK(__stdcall)
+    SHNG_DETAIL_INLINE_HOOK(__fastcall)
+    SHNG_DETAIL_INLINE_HOOK(__vectorcall)
+// MSVC and GCC accept thiscall only on member functions.
+#        if defined(__clang__)
+    SHNG_DETAIL_INLINE_HOOK(__thiscall)
+#        endif
+#    else
+    SHNG_DETAIL_INLINE_HOOK(__attribute__((stdcall)))
+    SHNG_DETAIL_INLINE_HOOK(__attribute__((fastcall)))
+#        if defined(__clang__)
+    SHNG_DETAIL_INLINE_HOOK(__attribute__((thiscall)))
+    SHNG_DETAIL_INLINE_HOOK(__attribute__((vectorcall)))
+#        endif
+#    endif
+#endif
+
+#undef SHNG_DETAIL_INLINE_HOOK
+} // namespace shng

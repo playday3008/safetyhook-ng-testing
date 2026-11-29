@@ -20,5 +20,18 @@ namespace shng {
                 { O::on_patch(a, b, b, k) } -> std::same_as<void>;
                 { O::on_unpatch(a, b, k) } -> std::same_as<void>;
             };
+
+        /// Ignores every patch. The default.
+        struct none {
+            static void on_patch(std::uintptr_t /*address*/,
+                                 std::span<const std::uint8_t> /*original*/,
+                                 std::span<const std::uint8_t> /*replacement*/,
+                                 patch_kind /*kind*/) {}
+            static void on_unpatch(std::uintptr_t /*address*/,
+                                   std::span<const std::uint8_t> /*restored*/,
+                                   patch_kind /*kind*/) {}
+        };
+
+        static_assert(observer_policy<none>);
     } // namespace observer
 } // namespace shng
