@@ -49,7 +49,7 @@ namespace shng::detail {
         };
 
         auto ip_of(const CONTEXT &ctx) -> std::uintptr_t {
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
             return ctx.Rip;
 #else
             return ctx.Eip;
@@ -57,7 +57,7 @@ namespace shng::detail {
         }
 
         void set_ip(CONTEXT &ctx, std::uintptr_t ip) {
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
             ctx.Rip = ip;
 #else
             ctx.Eip = static_cast<DWORD>(ip);

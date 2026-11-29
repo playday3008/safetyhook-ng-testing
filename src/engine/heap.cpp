@@ -5,9 +5,10 @@
 #include <cstdlib>
 #include <cstring>
 
+#include <algorithm>
 #include <atomic>
 
-#if defined(_WIN32)
+#ifdef _WIN32
 #    include <malloc.h>
 #endif
 
@@ -20,31 +21,32 @@
 namespace shng {
     namespace {
         auto default_allocate(std::size_t size, std::size_t alignment) noexcept -> void * {
-#if defined(_WIN32)
+#ifdef _WIN32
             return _aligned_malloc(size, alignment);
 #else
-            if (alignment < alignof(void *)) {
-                alignment = alignof(void *);
-            }
+            alignment = std::max(alignment, alignof(void *));
             // aligned_alloc requires size to be a multiple of alignment.
             size = (size + alignment - 1) / alignment * alignment;
             if (size == 0) {
                 size = alignment;
             }
+            // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): this is the heap's allocator.
             return std::aligned_alloc(alignment, size);
 #endif
         }
 
-        auto default_deallocate(void *ptr, std::size_t, std::size_t) noexcept -> void {
-#if defined(_WIN32)
+        auto default_deallocate(void *ptr, std::size_t /*size*/, std::size_t /*alignment*/) noexcept
+            -> void {
+#ifdef _WIN32
             _aligned_free(ptr);
 #else
+            // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cppcoreguidelines-no-malloc)
             std::free(ptr);
 #endif
         }
 
-        constinit heap                      g_default {&default_allocate, &default_deallocate};
-        constinit heap                      g_user {};
+        constinit heap g_default {.allocate = &default_allocate, .deallocate = &default_deallocate};
+        constinit heap g_user {};
         constinit std::atomic<const heap *> g_heap {&g_default};
         constinit std::atomic<bool>         g_in_use {false};
         constinit std::atomic<bool>         g_set_called {false};

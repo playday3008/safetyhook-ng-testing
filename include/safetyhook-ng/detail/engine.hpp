@@ -74,6 +74,8 @@ namespace shng::detail {
         total.address = e.address;
         total.os_code = e.os_code;
         if (total.attempt_count < total.attempts.size()) {
+            // Index bounded by the loop or capacity guard.
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             total.attempts[total.attempt_count++] =
                 attempt {.form = form, .code = e.code, .address = e.address};
         }

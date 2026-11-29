@@ -10,7 +10,7 @@
 namespace shng {
     /// The policy pack every hook uses unless told otherwise.
     struct default_policies {
-#if defined(SHNG_OS_WINDOWS)
+#ifdef SHNG_OS_WINDOWS
         using memory = shng::memory::win_nt_fallback;
 #else
         using memory = shng::memory::posix_mprotect;

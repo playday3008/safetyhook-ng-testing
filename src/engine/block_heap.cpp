@@ -51,6 +51,8 @@ namespace shng::detail {
 
         std::size_t run = 0;
         for (std::size_t i = lo; i < hi; ++i) {
+            // Index bounded by the loop or capacity guard.
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             if ((bits[i / 64] & bit(i)) != 0) {
                 run = 0;
             } else if (++run == n) {
@@ -64,9 +66,12 @@ namespace shng::detail {
         const std::size_t end = index + ((size + granule - 1) / granule);
         for (std::size_t i = index; i < end && i < count; ++i) {
             if (used) {
+                // Index bounded by the loop or capacity guard.
+                // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                 bits[i / 64] |= bit(i);
             } else {
                 bits[i / 64] &= ~bit(i);
+                // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             }
         }
     }
@@ -81,6 +86,8 @@ namespace shng::detail {
 
     auto granule_map::empty() const -> bool {
         for (std::size_t i = first; i < count; ++i) {
+            // Index bounded by the loop or capacity guard.
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             if ((bits[i / 64] & bit(i)) != 0) {
                 return false;
             }
@@ -110,7 +117,10 @@ namespace shng::detail {
             constinit chunk *g_chunks = nullptr;
 
             auto map_of(chunk &c) -> granule_map {
-                return {c.bits, c.exec_base, header_granules, chunk_granules};
+                return {.bits      = c.bits,
+                        .exec_base = c.exec_base,
+                        .first     = header_granules,
+                        .count     = chunk_granules};
             }
 
             auto at(chunk &c, std::size_t index, std::size_t size) -> alloc::allocation {
@@ -131,6 +141,8 @@ namespace shng::detail {
 
             // Maps one chunk at an address aligned to the allocation granularity, searching
             // outward from the middle of `range` after clamping it to the user address space.
+            // The outward search keeps its two cursors and the retry loop together.
+            // NOLINTNEXTLINE(readability-function-cognitive-complexity)
             auto map_near(alloc::near_range range) -> std::expected<std::uintptr_t, error> {
                 const auto          &sys = os::info();
                 const std::uintptr_t g   = std::max<std::uintptr_t>(sys.allocation_granularity, 1);
@@ -211,6 +223,7 @@ namespace shng::detail {
                     return std::unexpected(base.error());
                 }
                 // In RWX mode the write view is the exec view.
+                // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): chunks live until process exit.
                 auto *c      = new (reinterpret_cast<void *>(*base)) chunk {};
                 c->magic     = chunk_magic;
                 c->exec_base = *base;

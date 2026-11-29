@@ -1,6 +1,7 @@
 // /proc/self/mem offsets are addresses, which overflow a 32-bit off_t on i386 glibc.
-#if !defined(_FILE_OFFSET_BITS)
-#    define _FILE_OFFSET_BITS 64 // NOLINT(bugprone-reserved-identifier)
+#ifndef _FILE_OFFSET_BITS
+// NOLINTNEXTLINE(bugprone-reserved-identifier,cppcoreguidelines-macro-usage)
+#    define _FILE_OFFSET_BITS 64
 #endif
 
 #include <cerrno>
@@ -32,6 +33,8 @@ namespace shng::memory {
         using mprotect_fn = int (*)(std::uintptr_t, std::size_t, int);
 
         auto libc_mprotect(std::uintptr_t address, std::size_t size, int prot) -> int {
+            // The caller picks the protection, and a library that places code needs RWX at times.
+            // NOLINTNEXTLINE(clang-analyzer-security.MmapWriteExec)
             if (::mprotect(reinterpret_cast<void *>(address), size, prot) == 0) {
                 return 0;
             }
@@ -39,13 +42,15 @@ namespace shng::memory {
         }
 
         auto raw_mprotect(std::uintptr_t address, std::size_t size, int prot) -> int {
-            long ret = SYS_mprotect;
-#if defined(SHNG_ARCH_X64)
+            // The asm statements below modify `ret`, which the check does not see.
+            // NOLINTNEXTLINE(misc-const-correctness)
+            std::intptr_t ret = SYS_mprotect;
+#ifdef SHNG_ARCH_X64
             __asm__ __volatile__("syscall"
                                  : "+a"(ret)
-                                 : "D"(address), "S"(size), "d"(static_cast<long>(prot))
+                                 : "D"(address), "S"(size), "d"(static_cast<std::intptr_t>(prot))
                                  : "rcx", "r11", "memory");
-#elif defined(SHNG_ARCH_X86)
+#elifdef SHNG_ARCH_X86
             // ebx may hold the PIC base, so the first argument travels in edi and is swapped
             // into ebx only around the trap.
             __asm__ __volatile__("xchgl %%ebx, %%edi\n\t"
@@ -65,6 +70,8 @@ namespace shng::memory {
         template<mprotect_fn Mprotect>
         void restore_with(const restore_token &token) {
             for (std::uint8_t i = 0; i < token.count; ++i) {
+                // Index bounded by the loop or capacity guard.
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                 const auto &e = token.entries[i];
                 Mprotect(e.base, e.size, static_cast<int>(e.native));
             }
@@ -89,7 +96,9 @@ namespace shng::memory {
                 if (token.count == token.entries.size()) {
                     return make_error(errc::failed_to_protect, cur);
                 }
-                const auto run_end           = std::min(r->base + r->size, end);
+                const auto run_end = std::min(r->base + r->size, end);
+                // Index bounded by the loop or capacity guard.
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                 token.entries[token.count++] = {
                     .base   = cur,
                     .size   = run_end - cur,
@@ -187,7 +196,7 @@ namespace shng::memory {
 
     void linux_proc_self_mem::prepare() {
         static_cast<void>(os::info());
-        static_cast<void>(mem_fd());
+        [[maybe_unused]] const auto warmed = mem_fd();
     }
 
     auto posix_mprotect::protect(std::uintptr_t address, std::size_t size, os::access prot)

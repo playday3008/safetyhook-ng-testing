@@ -20,7 +20,7 @@ namespace shng {
     namespace detail {
         /// Slots the ABI keeps before a vtable's address point: the complete-object locator
         /// under MSVC, offset-to-top and the type_info pointer under Itanium.
-#if defined(_MSC_VER)
+#ifdef _MSC_VER
         inline constexpr std::size_t k_vtable_prefix = 1;
 #else
         inline constexpr std::size_t k_vtable_prefix = 2;
@@ -138,6 +138,7 @@ namespace shng {
     class vm_hook;
 
 // One specialization per calling convention keyword, as for inline_hook.
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #define SHNG_DETAIL_VM_HOOK(CC)                                        \
     template<class R, class S, class... A, policy_pack P>              \
     class vm_hook<R CC(S *, A...), P> : public detail::basic_vm_hook { \
@@ -154,18 +155,18 @@ namespace shng {
     };
 
     SHNG_DETAIL_VM_HOOK()
-#if defined(SHNG_ARCH_X86)
-#    if defined(_MSC_VER)
+#ifdef SHNG_ARCH_X86
+#    ifdef _MSC_VER
     SHNG_DETAIL_VM_HOOK(__stdcall)
     SHNG_DETAIL_VM_HOOK(__fastcall)
     SHNG_DETAIL_VM_HOOK(__vectorcall)
-#        if defined(__clang__)
+#        ifdef __clang__
     SHNG_DETAIL_VM_HOOK(__thiscall)
 #        endif
 #    else
     SHNG_DETAIL_VM_HOOK(__attribute__((stdcall)))
     SHNG_DETAIL_VM_HOOK(__attribute__((fastcall)))
-#        if defined(__clang__)
+#        ifdef __clang__
     SHNG_DETAIL_VM_HOOK(__attribute__((thiscall)))
     SHNG_DETAIL_VM_HOOK(__attribute__((vectorcall)))
 #        endif
@@ -272,6 +273,8 @@ namespace shng {
                 return make_error(errc::invalid_argument, address);
             }
             for (std::size_t i = 0; i < count_; ++i) {
+                // Index bounded by the loop or capacity guard.
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                 if (objects_[i] == object) {
                     return make_error(errc::already_enabled, address);
                 }
@@ -288,6 +291,8 @@ namespace shng {
                                                          std::memory_order_relaxed)) {
                 return make_error(errc::invalid_argument, address);
             }
+            // Index bounded by the loop or capacity guard.
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             objects_[count_++] = object;
             Policies::observer::on_patch(address,
                                          bytes(original),
@@ -300,6 +305,8 @@ namespace shng {
         /// it back at the original vtable. Does nothing for an object that is not applied.
         void remove(void *object) {
             for (std::size_t i = 0; i < count_; ++i) {
+                // Index bounded by the loop or capacity guard.
+                // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                 if (objects_[i] == object) {
                     restore(object);
                     objects_[i] = objects_[--count_];
@@ -313,6 +320,7 @@ namespace shng {
         void reset() {
             while (count_ > 0) {
                 restore(objects_[--count_]);
+                // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             }
             if (block_ != nullptr) {
                 detail::vtable_release(std::exchange(block_, nullptr));

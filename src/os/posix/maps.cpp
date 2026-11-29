@@ -8,6 +8,7 @@
 #include <expected>
 #include <fcntl.h>
 #include <unistd.h>
+#include <utility>
 
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/os.hpp>
@@ -30,7 +31,9 @@ namespace shng::detail::maps {
 
         /// Calls `fn(const mapping &)` for each line of the maps file until it returns false.
         /// Parses byte by byte, so a line of any length fits the fixed buffer.
+        // One byte-wise state machine over a fixed buffer; the states share the buffer cursor.
         template<class Fn>
+        // NOLINTNEXTLINE(readability-function-cognitive-complexity)
         auto for_each_mapping(const Fn &fn) -> std::expected<void, error> {
             // /proc/self names the thread-group leader, whose maps read empty once it has exited
             // as a zombie while other threads run. Kernels before 3.17 lack thread-self.
@@ -62,7 +65,9 @@ namespace shng::detail::maps {
                 if (n == 0) {
                     break;
                 }
-                for (std::size_t i = 0; i < static_cast<std::size_t>(n); ++i) {
+                for (std::size_t i = 0; std::cmp_less(i, n); ++i) {
+                    // Index bounded by the loop or capacity guard.
+                    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                     const char c = buf[i];
                     switch (at) {
                         case field::start:

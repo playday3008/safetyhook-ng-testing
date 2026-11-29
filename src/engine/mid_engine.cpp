@@ -15,9 +15,9 @@ namespace shng::detail {
     namespace {
 #if defined(SHNG_ARCH_X64) && defined(SHNG_OS_WINDOWS)
         constexpr x86::stubs::stub k_native = x86::stubs::k_win64;
-#elif defined(SHNG_ARCH_X64)
+#elifdef SHNG_ARCH_X64
         constexpr x86::stubs::stub k_native = x86::stubs::k_sysv64;
-#elif defined(SHNG_OS_WINDOWS)
+#elifdef SHNG_OS_WINDOWS
         constexpr x86::stubs::stub k_native = x86::stubs::k_win32;
 #else
         constexpr x86::stubs::stub k_native = x86::stubs::k_sysv32;

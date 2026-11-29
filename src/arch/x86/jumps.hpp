@@ -23,7 +23,7 @@ namespace shng::detail::x86 {
     auto encode_jmp_rel32(std::uintptr_t at, std::uintptr_t to)
         -> std::expected<std::array<std::uint8_t, k_rel32_size>, error>;
 
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
     /// `jmp [rip+0]` followed by the u64 target; position independent.
     auto encode_jmp_abs(std::uintptr_t to) -> std::array<std::uint8_t, k_abs_size>;
 #endif

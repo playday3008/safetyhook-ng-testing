@@ -2,6 +2,7 @@
 
 #include <cstring>
 
+#include <array>
 #include <optional>
 #include <tuple>
 
@@ -22,7 +23,7 @@ namespace shng::detail::x86 {
             jmp,
             call,
             jcc,
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
             jmp_abs,
             call_abs,
             jcc_abs,
@@ -46,7 +47,7 @@ namespace shng::detail::x86 {
         constexpr std::size_t k_jmp_size  = 5;
         constexpr std::size_t k_call_size = 5;
         constexpr std::size_t k_jcc_size  = 6;
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
         // FF 15 02 00 00 00; EB 08; u64
         constexpr std::size_t k_call_abs_size       = 16;
         constexpr std::size_t k_call_abs_jmp_offset = 6;
@@ -125,7 +126,7 @@ namespace shng::detail::x86 {
                     return k_call_size;
                 case form::jcc:
                     return k_jcc_size;
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
                 case form::jmp_abs:
                     return k_abs_size;
                 case form::call_abs:
@@ -179,6 +180,8 @@ namespace shng::detail::x86 {
         }
     } // namespace
 
+    // Plans every instruction, then emits them; the plan and the emission share the slot table.
+    // NOLINTNEXTLINE(readability-function-cognitive-complexity)
     auto relocate(std::span<const decode::insn> insns, std::uintptr_t dest)
         -> std::expected<relocated, error> {
         if (insns.empty()) {
@@ -197,8 +200,11 @@ namespace shng::detail::x86 {
         std::array<slot, k_max_insns> slots {};
         std::size_t                   size = 0;
         for (std::size_t n = 0; n < insns.size(); ++n) {
-            const insn          &i    = insns[n];
-            slot                &s    = slots[n];
+            // Index bounded by the loop or capacity guard.
+            // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+            const insn &i = insns[n];
+            slot       &s = slots[n];
+            // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             const std::uintptr_t here = dest + size;
 
             // A 66-prefixed branch (rel16, or rel8 with 16-bit operand size, x86_32 only)
@@ -207,7 +213,7 @@ namespace shng::detail::x86 {
                 (is_branch(i.kind) && i.imm_size == 2)) {
                 return make_error(errc::unsupported_instruction, i.address);
             }
-#if !defined(SHNG_ARCH_X64)
+#ifndef SHNG_ARCH_X64
             if (is_branch(i.kind) && has_operand_size_prefix(i)) {
                 return make_error(errc::unsupported_instruction, i.address);
             }
@@ -216,6 +222,8 @@ namespace shng::detail::x86 {
             bool internal = false;
             if (is_branch(i.kind) && i.target >= begin && i.target < end) {
                 for (std::size_t t = 0; t < insns.size(); ++t) {
+                    // Index bounded by the loop or capacity guard.
+                    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                     if (insns[t].address == i.target) {
                         s.internal = t;
                         break;
@@ -239,7 +247,7 @@ namespace shng::detail::x86 {
                     break;
                 case kind::rel_jump:
                     s.shape = form::jmp;
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
                     if (!reaches(k_jmp_size)) {
                         s.shape = form::jmp_abs;
                     }
@@ -247,7 +255,7 @@ namespace shng::detail::x86 {
                     break;
                 case kind::rel_call:
                     s.shape = form::call;
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
                     if (!reaches(k_call_size)) {
                         s.shape = form::call_abs;
                     }
@@ -263,7 +271,7 @@ namespace shng::detail::x86 {
                     break;
                 case kind::cond_jump:
                     s.shape = form::jcc;
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
                     if (!reaches(k_jcc_size)) {
                         s.shape = form::jcc_abs;
                     }
@@ -286,6 +294,8 @@ namespace shng::detail::x86 {
         relocated out {};
         out.size = size;
         for (std::size_t n = 0; n < insns.size(); ++n) {
+            // Index bounded by the loop or capacity guard.
+            // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             const insn          &i    = insns[n];
             const slot          &s    = slots[n];
             const std::uintptr_t here = dest + s.offset;
@@ -296,6 +306,7 @@ namespace shng::detail::x86 {
             out.maps[n]     = threads::ip_map {.from = i.address, .to = here};
             const auto back = [&](std::size_t at, std::uintptr_t original) -> void {
                 out.back_maps[out.back_count++] =
+                    // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                     threads::ip_map {.from = here + at, .to = original};
             };
             back(0, i.address);
@@ -305,10 +316,10 @@ namespace shng::detail::x86 {
                     w.bytes(i.bytes.data(), i.length);
                     break;
                 case form::pc_rel_mem: {
-                    std::uint8_t copy[sizeof(i.bytes)];
-                    std::memcpy(copy, i.bytes.data(), i.length);
-                    writer {copy + i.disp_offset}.rel32(here, i.length, i.target);
-                    w.bytes(copy, i.length);
+                    std::array<std::uint8_t, sizeof(i.bytes)> copy {};
+                    std::memcpy(copy.data(), i.bytes.data(), i.length);
+                    writer {copy.data() + i.disp_offset}.rel32(here, i.length, i.target);
+                    w.bytes(copy.data(), i.length);
                     break;
                 }
                 case form::jmp:
@@ -324,7 +335,7 @@ namespace shng::detail::x86 {
                     w.u8(static_cast<std::uint8_t>(0x80 | i.cond));
                     w.rel32(here, k_jcc_size, to);
                     break;
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
                 case form::jmp_abs: {
                     const auto abs = encode_jmp_abs(to);
                     w.bytes(abs.data(), abs.size());

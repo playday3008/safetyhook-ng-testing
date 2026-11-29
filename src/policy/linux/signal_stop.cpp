@@ -18,6 +18,7 @@
 #include <sys/types.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
+#include <utility>
 
 #include <safetyhook-ng/detail/freeze_lock.hpp>
 #include <safetyhook-ng/detail/function_ref.hpp>
@@ -70,7 +71,7 @@ namespace shng::detail {
 
         void remap(void *context) {
             auto *uc = static_cast<ucontext_t *>(context);
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
             greg_t &ip = uc->uc_mcontext.gregs[REG_RIP];
 #else
             greg_t &ip = uc->uc_mcontext.gregs[REG_EIP];
@@ -104,6 +105,8 @@ namespace shng::detail {
                                                     std::memory_order_acquire,
                                                     std::memory_order_relaxed));
 
+            // Index bounded by the loop or capacity guard.
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             g_states[slot].store(slot_state::arrived, std::memory_order_release);
             const std::atomic_ref<std::uint32_t> release {g_release};
             while (release.load(std::memory_order_acquire) == 0) {
@@ -176,10 +179,13 @@ namespace shng::detail {
             std::array<char, 16>       digits {};
             std::size_t                nd = 0;
             for (auto v = static_cast<std::uint32_t>(tid); nd == 0 || v != 0; v /= 10) {
+                // Index bounded by the loop or capacity guard.
+                // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                 digits[nd++] = static_cast<char>('0' + (v % 10));
             }
             while (nd > 0) {
                 path[len++] = digits[--nd];
+                // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             }
             suffix.copy(path.data() + len, suffix.size());
 
@@ -193,9 +199,12 @@ namespace shng::detail {
             const auto            n = ::read(fd, buf.data(), buf.size());
             ::close(fd);
             for (auto i = n; i-- > 0;) {
+                // Index bounded by the loop or capacity guard.
+                // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                 if (buf[static_cast<std::size_t>(i)] == ')') {
                     const auto at = static_cast<std::size_t>(i) + 2;
-                    return at < static_cast<std::size_t>(n) && (buf[at] == 'Z' || buf[at] == 'X');
+                    return std::cmp_less(at, n) && (buf[at] == 'Z' || buf[at] == 'X');
+                    // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                 }
             }
             return false;
@@ -218,8 +227,11 @@ namespace shng::detail {
         /// A tid whose slot is gone may have been reused by a new thread, so it counts as unknown.
         auto known(const freeze &f, pid_t tid) -> bool {
             for (std::size_t i = 0; i < f.count; ++i) {
+                // Index bounded by the loop or capacity guard.
+                // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                 if (g_tids[i] == tid &&
                     g_states[i].load(std::memory_order_relaxed) != slot_state::gone) {
+                    // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                     return true;
                 }
             }
@@ -253,7 +265,7 @@ namespace shng::detail {
                 if (n == 0) {
                     break;
                 }
-                for (std::size_t at = 0; at < static_cast<std::size_t>(n);) {
+                for (std::size_t at = 0; std::cmp_less(at, n);) {
                     std::uint16_t reclen = 0;
                     std::memcpy(&reclen, buf.data() + at + k_reclen_offset, sizeof(reclen));
                     const pid_t tid = parse_tid(buf.data() + at + k_name_offset);
@@ -266,11 +278,14 @@ namespace shng::detail {
                         return make_error(errc::thread_freeze_failed);
                     }
                     const std::size_t slot = f.count++;
-                    g_tids[slot]           = tid;
+                    // Index bounded by the loop or capacity guard.
+                    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                    g_tids[slot] = tid;
                     g_states[slot].store(slot_state::pending, std::memory_order_release);
                     const int e = send(f, tid, (f.gen << 16) | static_cast<std::uint32_t>(slot));
                     if (e == ESRCH) {
                         g_states[slot].store(slot_state::gone, std::memory_order_relaxed);
+                        // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                     } else if (e != 0) {
                         ::close(fd);
                         return make_error(errc::thread_freeze_failed,
@@ -289,6 +304,8 @@ namespace shng::detail {
             for (;;) {
                 bool done = true;
                 for (std::size_t i = 0; i < f.count; ++i) {
+                    // Index bounded by the loop or capacity guard.
+                    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                     slot_state st = g_states[i].load(std::memory_order_acquire);
                     if (st == slot_state::pending) {
                         slot_state to = slot_state::pending;
@@ -300,6 +317,7 @@ namespace shng::detail {
                         if (to != slot_state::pending) {
                             g_states[i].compare_exchange_strong(st, to, std::memory_order_relaxed);
                             st = g_states[i].load(std::memory_order_acquire);
+                            // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                         }
                     }
                     if (st == slot_state::pending) {

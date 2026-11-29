@@ -10,6 +10,8 @@
 
 namespace shng::detail::x86::stubs {
     /// A mid-hook stub blob and the offsets of its absolute-immediate patch slots.
+    // Only mid_engine.cpp includes this file, so the type never crosses a translation unit.
+    // NOLINTNEXTLINE(misc-use-internal-linkage)
     struct stub {
         std::span<const std::uint8_t> bytes;
         std::size_t                   slot_callback;
@@ -53,7 +55,7 @@ namespace shng::detail::x86::stubs {
         0x5f, 0x5e, 0x5a, 0x59, 0x5b, 0x58, 0x5d, 0x48, 0x8d, 0x64, 0x24, 0x08,
         0x5c, 0xc3,
     };
-    inline constexpr stub k_win64{k_win64_bytes, 235, 225, 160};
+    inline constexpr stub k_win64{.bytes = k_win64_bytes, .slot_callback = 235, .slot_user = 225, .slot_resume = 160};
 
     /// Context field offsets the win64 stub builds its frame with.
     namespace win64_frame {
@@ -98,7 +100,7 @@ namespace shng::detail::x86::stubs {
         0xa4, 0x24, 0x80, 0x00, 0x00, 0x00, 0x9d, 0x5f, 0x5e, 0x5a, 0x59, 0x5b,
         0x58, 0x5d, 0x8d, 0x64, 0x24, 0x04, 0x5c, 0xc3,
     };
-    inline constexpr stub k_win32{k_win32_bytes, 120, 114, 64};
+    inline constexpr stub k_win32{.bytes = k_win32_bytes, .slot_callback = 120, .slot_user = 114, .slot_resume = 64};
 
     /// Context field offsets the win32 stub builds its frame with.
     namespace win32_frame {
@@ -167,7 +169,7 @@ namespace shng::detail::x86::stubs {
         0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58, 0x5f, 0x5e, 0x5a, 0x59,
         0x5b, 0x58, 0x5d, 0x48, 0x8d, 0x64, 0x24, 0x08, 0x5c, 0xc3,
     };
-    inline constexpr stub k_sysv64{k_sysv64_bytes, 236, 226, 165};
+    inline constexpr stub k_sysv64{.bytes = k_sysv64_bytes, .slot_callback = 236, .slot_user = 226, .slot_resume = 165};
 
     /// Context field offsets the sysv64 stub builds its frame with.
     namespace sysv64_frame {
@@ -212,7 +214,7 @@ namespace shng::detail::x86::stubs {
         0xa4, 0x24, 0x80, 0x00, 0x00, 0x00, 0x9d, 0x5f, 0x5e, 0x5a, 0x59, 0x5b,
         0x58, 0x5d, 0x8d, 0x64, 0x24, 0x04, 0x5c, 0xc3,
     };
-    inline constexpr stub k_sysv32{k_sysv32_bytes, 120, 114, 64};
+    inline constexpr stub k_sysv32{.bytes = k_sysv32_bytes, .slot_callback = 120, .slot_user = 114, .slot_resume = 64};
 
     /// Context field offsets the sysv32 stub builds its frame with.
     namespace sysv32_frame {

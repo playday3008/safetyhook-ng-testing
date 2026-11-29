@@ -4,7 +4,7 @@
 #include <atomic>
 #include <immintrin.h>
 
-#if defined(_WIN32)
+#ifdef _WIN32
 #    include <windows.h>
 #else
 #    include <sched.h>
@@ -28,7 +28,7 @@ namespace shng::detail {
         constexpr unsigned k_spins_per_yield = 64;
 
         auto current_thread() -> std::uint32_t {
-#if defined(_WIN32)
+#ifdef _WIN32
             return GetCurrentThreadId();
 #else
             return static_cast<std::uint32_t>(syscall(SYS_gettid));
@@ -36,7 +36,7 @@ namespace shng::detail {
         }
 
         void yield_thread() {
-#if defined(_WIN32)
+#ifdef _WIN32
             SwitchToThread();
 #else
             sched_yield();

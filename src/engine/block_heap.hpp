@@ -23,9 +23,13 @@ namespace shng::detail {
         ~alloc_lock();
         alloc_lock(const alloc_lock &)                     = delete;
         auto operator=(const alloc_lock &) -> alloc_lock & = delete;
+        alloc_lock(alloc_lock &&)                          = delete;
+        auto operator=(alloc_lock &&) -> alloc_lock &      = delete;
     };
 
     // Granule bitmap over the `count` granules starting at `exec_base`; bit set means in use.
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes): an aggregate built with
+    // designated initializers.
     struct granule_map {
         std::span<std::uint64_t> bits;
         std::uintptr_t           exec_base;
@@ -41,9 +45,10 @@ namespace shng::detail {
         // True if no granule from `first` on is in use.
         [[nodiscard]] auto empty() const -> bool;
     };
+    // NOLINTEND(misc-non-private-member-variables-in-classes)
 
     namespace block_heap {
-        inline constexpr std::size_t chunk_size = 64 * 1024;
+        inline constexpr std::size_t chunk_size = std::size_t {64} * 1024;
 
         // Allocates from existing chunks inside `range`, then, unless `pinned_only`, maps a new
         // unpinned chunk there. Call without the alloc lock held.

@@ -18,7 +18,7 @@ namespace shng::alloc {
         std::uintptr_t hi;
     };
 
-    inline constexpr near_range anywhere {0, ~std::uintptr_t {0}};
+    inline constexpr near_range anywhere {.lo = 0, .hi = ~std::uintptr_t {0}};
 
     /// Write and execute addresses are equal in RWX mode.
     struct allocation {
@@ -84,7 +84,7 @@ namespace shng {
     class arena {
       public:
         /// Largest region an arena manages; bytes past it are ignored.
-        static constexpr std::size_t max_size = 64 * 1024;
+        static constexpr std::size_t max_size = std::size_t {64} * 1024;
 
         /// `exec_base` and `write_base` map the same `size` bytes (equal in RWX mode).
         SHNG_API arena(std::uintptr_t exec_base, std::uintptr_t write_base, std::size_t size);
@@ -92,6 +92,8 @@ namespace shng {
 
         arena(const arena &)                     = delete;
         auto operator=(const arena &) -> arena & = delete;
+        arena(arena &&)                          = delete;
+        auto operator=(arena &&) -> arena &      = delete;
 
       private:
         friend struct alloc::user;

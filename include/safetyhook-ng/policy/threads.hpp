@@ -49,8 +49,8 @@ namespace shng::threads {
     static_assert(thread_policy<none>);
 } // namespace shng::threads
 
-#if defined(SHNG_OS_WINDOWS)
+#ifdef SHNG_OS_WINDOWS
 #    include <safetyhook-ng/policy/threads_windows.hpp>
-#elif defined(SHNG_OS_LINUX)
+#elifdef SHNG_OS_LINUX
 #    include <safetyhook-ng/policy/threads_linux.hpp>
 #endif

@@ -10,7 +10,7 @@ namespace shng::detail::x86 {
     } // namespace
 
     auto fits_rel32(std::uintptr_t from_next, std::uintptr_t to) -> bool {
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
         const auto delta = static_cast<std::int64_t>(to - from_next);
         return delta >= std::numeric_limits<std::int32_t>::min() &&
                delta <= std::numeric_limits<std::int32_t>::max();
@@ -34,10 +34,12 @@ namespace shng::detail::x86 {
                                                        static_cast<std::uint8_t>(rel >> 24)};
     }
 
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
     auto encode_jmp_abs(std::uintptr_t to) -> std::array<std::uint8_t, k_abs_size> {
         std::array<std::uint8_t, k_abs_size> out {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};
         for (std::size_t i = 0; i < 8; ++i) {
+            // Index bounded by the loop or capacity guard.
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             out[6 + i] = static_cast<std::uint8_t>(to >> (8 * i));
         }
         return out;

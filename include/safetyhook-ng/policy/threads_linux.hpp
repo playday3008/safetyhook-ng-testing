@@ -11,6 +11,8 @@
 #include <safetyhook-ng/options.hpp>
 #include <safetyhook-ng/os.hpp>
 #include <safetyhook-ng/policy/memory.hpp>
+// Only reached from threads.hpp, whose include guard makes this a no-op.
+// NOLINTNEXTLINE(misc-header-include-cycle)
 #include <safetyhook-ng/policy/threads.hpp>
 
 namespace shng::detail {

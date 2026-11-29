@@ -22,6 +22,8 @@ namespace shng {
                         ? std::min(size - (exec_base_ - exec_base), max_size) / detail::granule
                         : 0) {
         const detail::alloc_lock lock;
+        // Read under the lock, so it cannot be a member initializer.
+        // NOLINTNEXTLINE(cppcoreguidelines-prefer-member-initializer)
         next_    = g_arenas;
         g_arenas = this;
     }
@@ -63,7 +65,10 @@ namespace shng::alloc {
             return make_error(errc::invalid_argument);
         }
         const detail::alloc_lock  lock;
-        const detail::granule_map map {a->bits_, a->exec_base_, 0, a->granules_};
+        const detail::granule_map map {.bits      = a->bits_,
+                                       .exec_base = a->exec_base_,
+                                       .first     = 0,
+                                       .count     = a->granules_};
         const auto                i = map.find(size, range);
         if (i == detail::no_run) {
             return make_error(errc::no_memory_in_range, range.lo);
@@ -78,7 +83,10 @@ namespace shng::alloc {
     void user::free(const allocation &a) {
         const detail::alloc_lock lock;
         for (arena *ar = g_arenas; ar != nullptr; ar = ar->next_) {
-            const detail::granule_map map {ar->bits_, ar->exec_base_, 0, ar->granules_};
+            const detail::granule_map map {.bits      = ar->bits_,
+                                           .exec_base = ar->exec_base_,
+                                           .first     = 0,
+                                           .count     = ar->granules_};
             if (map.contains(a.exec)) {
                 map.mark(map.index_of(a.exec), a.size, false);
                 return;

@@ -53,8 +53,8 @@ namespace shng::memory {
     static_assert(memory_policy<detail::archetype>);
 } // namespace shng::memory
 
-#if defined(SHNG_OS_WINDOWS)
+#ifdef SHNG_OS_WINDOWS
 #    include <safetyhook-ng/policy/memory_windows.hpp>
-#elif defined(SHNG_OS_LINUX)
+#elifdef SHNG_OS_LINUX
 #    include <safetyhook-ng/policy/memory_linux.hpp>
 #endif

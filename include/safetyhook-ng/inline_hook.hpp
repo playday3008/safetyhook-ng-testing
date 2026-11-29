@@ -252,10 +252,10 @@ namespace shng {
             /// True unless the hook is empty (default-constructed, moved from or reset).
             explicit operator bool() const { return static_cast<bool>(hook_); }
 
-          protected:
+          private:
+            friend Derived;
             typed_inline_hook() = default;
 
-          private:
             template<policy_pack>
             friend class shng::batch;
 
@@ -287,25 +287,27 @@ namespace shng {
 // One specialization per calling convention keyword. A plain `R(A...)` already is the default
 // convention (__cdecl), so building with a different default (/Gz, /Gr, /Gv) makes the plain
 // specialization collide with the matching keyword one.
+// The calling convention is a keyword or attribute, which only a macro can paste into a type.
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #define SHNG_DETAIL_INLINE_HOOK(CC)              \
     template<class R, class... A, policy_pack P> \
     class inline_hook<R CC(A...), P>             \
         : public detail::typed_inline_hook<inline_hook<R CC(A...), P>, R CC(A...), P> {};
 
     SHNG_DETAIL_INLINE_HOOK()
-#if defined(SHNG_ARCH_X86)
-#    if defined(_MSC_VER)
+#ifdef SHNG_ARCH_X86
+#    ifdef _MSC_VER
     SHNG_DETAIL_INLINE_HOOK(__stdcall)
     SHNG_DETAIL_INLINE_HOOK(__fastcall)
     SHNG_DETAIL_INLINE_HOOK(__vectorcall)
 // MSVC and GCC accept thiscall only on member functions.
-#        if defined(__clang__)
+#        ifdef __clang__
     SHNG_DETAIL_INLINE_HOOK(__thiscall)
 #        endif
 #    else
     SHNG_DETAIL_INLINE_HOOK(__attribute__((stdcall)))
     SHNG_DETAIL_INLINE_HOOK(__attribute__((fastcall)))
-#        if defined(__clang__)
+#        ifdef __clang__
     SHNG_DETAIL_INLINE_HOOK(__attribute__((thiscall)))
     SHNG_DETAIL_INLINE_HOOK(__attribute__((vectorcall)))
 #        endif

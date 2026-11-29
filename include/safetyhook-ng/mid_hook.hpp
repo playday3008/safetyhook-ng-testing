@@ -22,8 +22,8 @@
 
 /// Calling convention the mid-hook stub calls its callback with: cdecl on x86, so a build whose
 /// default convention differs (/Gz, /Gr, /Gv, -mregparm) still matches the stub. Empty on x64.
-#if defined(SHNG_ARCH_X86)
-#    if defined(_MSC_VER)
+#ifdef SHNG_ARCH_X86
+#    ifdef _MSC_VER
 #        define SHNG_MID_CC __cdecl
 #    else
 #        define SHNG_MID_CC __attribute__((cdecl))
@@ -121,11 +121,15 @@ namespace shng {
             requires std::invocable<F &, context &>
         [[nodiscard]] static auto create(void *target, F &&callable, const options &o = {})
             -> std::expected<mid_hook, error> {
-            using T     = std::remove_cvref_t<F>;
+            using T = std::remove_cvref_t<F>;
+            // Placement new writes through `space`, which the check does not see.
+            // NOLINTNEXTLINE(misc-const-correctness)
             void *space = current_heap().allocate(sizeof(T), alignof(T));
             if (space == nullptr) {
                 return make_error(errc::bad_allocation);
             }
+            // The box owns the object and destroys it through destroy_box.
+            // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
             T *obj = ::new (space) T(std::forward<F>(callable));
             return create_with(target, &call_box<T>, obj, box {obj, &destroy_box<T>}, o);
         }

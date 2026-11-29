@@ -164,6 +164,8 @@ def render(stubs: list[Stub]) -> str:
     out.append("")
     out.append("namespace shng::detail::x86::stubs {")
     out.append("    /// A mid-hook stub blob and the offsets of its absolute-immediate patch slots.")
+    out.append("    // Only mid_engine.cpp includes this file, so the type never crosses a translation unit.")
+    out.append("    // NOLINTNEXTLINE(misc-use-internal-linkage)")
     out.append("    struct stub {")
     out.append("        std::span<const std::uint8_t> bytes;")
     out.append("        std::size_t                   slot_callback;")
@@ -179,8 +181,9 @@ def render(stubs: list[Stub]) -> str:
             out.append(f"        {chunk},")
         out.append("    };")
         out.append(
-            f"    inline constexpr stub k_{name}{{k_{name}_bytes, {slots['callback']}, "
-            f"{slots['user']}, {slots['resume']}}};"
+            f"    inline constexpr stub k_{name}{{.bytes = k_{name}_bytes, "
+            f".slot_callback = {slots['callback']}, .slot_user = {slots['user']}, "
+            f".slot_resume = {slots['resume']}}};"
         )
         out.append("")
         out.append(f"    /// Context field offsets the {name} stub builds its frame with.")

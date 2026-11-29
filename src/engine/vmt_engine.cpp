@@ -97,11 +97,14 @@ namespace shng::detail {
 
         const std::size_t slots = k_vtable_prefix + count;
         const std::size_t size  = block_bytes(slots);
-        void             *mem   = current_heap().allocate(size, alignof(vtable_block));
+        // Placement new writes through `mem`, which the check does not see.
+        // NOLINTNEXTLINE(misc-const-correctness)
+        void *mem = current_heap().allocate(size, alignof(vtable_block));
         if (mem == nullptr) {
             return make_error(errc::bad_allocation);
         }
         mark_heap_in_use();
+        // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): released through vtable_release.
         auto *block = ::new (mem)
             vtable_block {.refs = 1, .original = vptr, .prefix = k_vtable_prefix, .count = count};
         std::memcpy(static_cast<void *>(slots_of(block)),

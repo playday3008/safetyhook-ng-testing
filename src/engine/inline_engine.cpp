@@ -29,7 +29,7 @@ namespace shng::detail {
         constexpr std::size_t k_window = 64;
         /// Widest relocation of one branch (x64 call or jcc through an absolute jump).
         constexpr std::size_t k_max_branch_reloc = 16;
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
         constexpr std::size_t k_jump_back_max = x86::k_abs_size;
 #else
         constexpr std::size_t k_jump_back_max = x86::k_rel32_size;
@@ -57,7 +57,7 @@ namespace shng::detail {
                 case jump_form::rel32:
                     return x86::k_rel32_size;
                 case jump_form::abs_indirect:
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
                     return x86::k_abs_size;
 #else
                     return 0;
@@ -85,8 +85,8 @@ namespace shng::detail {
             }
             std::array<std::uint8_t, k_hot_pad> pad {};
             std::memcpy(pad.data(), reinterpret_cast<const void *>(target - k_hot_pad), pad.size());
-            const auto all = [&](std::uint8_t b) {
-                return std::ranges::all_of(pad, [b](std::uint8_t v) { return v == b; });
+            const auto all = [&](std::uint8_t b) -> bool {
+                return std::ranges::all_of(pad, [b](std::uint8_t v) -> bool { return v == b; });
             };
             return all(0xCC) || all(0x90);
         }
@@ -94,6 +94,8 @@ namespace shng::detail {
         auto stolen_size(const inline_analysis &a) -> std::size_t {
             std::size_t n = 0;
             for (std::size_t i = 0; i < a.insn_count; ++i) {
+                // Index bounded by the loop or capacity guard.
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                 n += a.insns[i].length;
             }
             return n;
@@ -133,6 +135,8 @@ namespace shng::detail {
             if (!i) {
                 return std::unexpected {i.error()};
             }
+            // Index bounded by the loop or capacity guard.
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             out.insns[out.insn_count++] = *i;
             covered += i->length;
             if (form == jump_form::hot_patch && i->length < x86::k_hot_patch_size) {
@@ -148,9 +152,11 @@ namespace shng::detail {
 
         std::size_t size = k_jump_back_max;
         for (std::size_t n = 0; n < out.insn_count; ++n) {
+            // Index bounded by the loop or capacity guard.
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             size += relocated_bound(out.insns[n]);
         }
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
         // Absolute thunk to a destination out of rel32 reach of the patch.
         if (form != jump_form::abs_indirect) {
             size += x86::k_abs_size;
@@ -159,9 +165,9 @@ namespace shng::detail {
         out.trampoline_size = size;
 
         out.trampoline_range = alloc::anywhere;
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
         const std::uintptr_t reach  = (std::uintptr_t {1} << 31) - size;
-        const auto           narrow = [&](std::uintptr_t around) {
+        const auto           narrow = [&](std::uintptr_t around) -> void {
             const auto r            = alloc::range_around(around, around, reach);
             out.trampoline_range.lo = std::max(out.trampoline_range.lo, r.lo);
             out.trampoline_range.hi = std::min(out.trampoline_range.hi, r.hi);
@@ -171,8 +177,11 @@ namespace shng::detail {
             narrow(target);
         }
         for (std::size_t n = 0; n < out.insn_count; ++n) {
+            // Index bounded by the loop or capacity guard.
+            // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             if (out.insns[n].kind == kind::pc_rel_mem) {
                 narrow(out.insns[n].target);
+                // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             }
         }
         if (out.trampoline_range.lo >= out.trampoline_range.hi) {
@@ -205,7 +214,7 @@ namespace shng::detail {
 
         std::size_t off = 0;
         if (a.form == jump_form::abs_indirect) {
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
             const auto jmp = x86::encode_jmp_abs(destination);
             std::ranges::copy(jmp, p.patch.begin());
 #else
@@ -213,7 +222,7 @@ namespace shng::detail {
 #endif
         } else {
             std::uintptr_t to = destination;
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
             if (!x86::fits_rel32(p.patch_address + x86::k_rel32_size, destination)) {
                 const auto thunk = x86::encode_jmp_abs(destination);
                 std::ranges::copy(thunk, p.trampoline.begin());
@@ -246,7 +255,7 @@ namespace shng::detail {
             std::ranges::copy(*back, p.trampoline.begin() + static_cast<std::ptrdiff_t>(off));
             off += back->size();
         } else {
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
             const auto abs = x86::encode_jmp_abs(resume);
             std::ranges::copy(abs, p.trampoline.begin() + static_cast<std::ptrdiff_t>(off));
             off += abs.size();
@@ -263,6 +272,8 @@ namespace shng::detail {
         p.map_count = rel->map_count;
 
         const auto back = [&](std::uintptr_t from, std::uintptr_t to) -> void {
+            // Index bounded by the loop or capacity guard.
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             p.back_maps[p.back_count++] = threads::ip_map {.from = from, .to = to};
         };
         // A thread on the destination thunk has not entered the hook yet.

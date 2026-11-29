@@ -12,7 +12,7 @@
 #include "os/posix/maps.hpp"
 
 // glibc 2.28 and musl 1.1.20 define it; the value is part of the kernel ABI.
-#if !defined(MAP_FIXED_NOREPLACE)
+#ifndef MAP_FIXED_NOREPLACE
 #    define MAP_FIXED_NOREPLACE 0x100000
 #endif
 
@@ -27,9 +27,9 @@ namespace shng::os {
     } // namespace
 
     auto info() -> const system_info & {
-        static const system_info i = [] {
+        static const system_info i = []() -> system_info {
             const auto page = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
             // Without an address hint above it, the kernel never maps past 47 bits, and the
             // library never passes one.
             const std::uintptr_t top = (std::uintptr_t {1} << 47) - page;
@@ -51,6 +51,8 @@ namespace shng::os {
     }
 
     auto allocate(std::size_t size, access prot) -> std::expected<std::uintptr_t, error> {
+        // The caller picks the protection, and a library that places code needs RWX at times.
+        // NOLINTNEXTLINE(clang-analyzer-security.MmapWriteExec)
         void *p = ::mmap(nullptr, size, detail::to_prot(prot), MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) {
             return make_error(errc::bad_allocation, 0, errno_code());
@@ -61,12 +63,13 @@ namespace shng::os {
     auto allocate_at(std::uintptr_t address, std::size_t size, access prot)
         -> std::expected<std::uintptr_t, error> {
         void *want = reinterpret_cast<void *>(address);
-        void *p    = ::mmap(want,
-                            size,
-                            detail::to_prot(prot),
-                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
-                            -1,
-                            0);
+        // NOLINTNEXTLINE(clang-analyzer-security.MmapWriteExec)
+        void *p = ::mmap(want,
+                         size,
+                         detail::to_prot(prot),
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                         -1,
+                         0);
         if (p == MAP_FAILED) {
             return make_error(errc::no_memory_in_range, address, errno_code());
         }

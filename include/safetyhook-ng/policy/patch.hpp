@@ -28,7 +28,7 @@ namespace shng {
 
         /// rel32, then (x64) the absolute form when no memory is in rel32 reach. The default.
         struct prefer_rel32 {
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
             static constexpr std::array forms {jump_form::rel32, jump_form::abs_indirect};
 #else
             static constexpr std::array forms {jump_form::rel32};
@@ -39,7 +39,7 @@ namespace shng {
             static constexpr std::array forms {jump_form::rel32};
         };
 
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
         struct abs_only {
             static constexpr std::array forms {jump_form::abs_indirect};
         };
@@ -47,7 +47,7 @@ namespace shng {
 
         /// hot_patch where the target has padding before it, otherwise as prefer_rel32.
         struct hot_patch_first {
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
             static constexpr std::array forms {
                 jump_form::hot_patch, jump_form::rel32, jump_form::abs_indirect};
 #else

@@ -2,6 +2,9 @@
 #include <cstdint>
 #include <cstring>
 
+#include <algorithm>
+#include <iterator>
+#include <span>
 #include <tuple>
 
 #include <capstone/capstone.h>
@@ -17,20 +20,17 @@ namespace shng::detail::decode {
         }
 
         auto has_group(const cs_detail &d, std::uint8_t group) -> bool {
-            for (std::uint8_t i = 0; i < d.groups_count; ++i) {
-                if (d.groups[i] == group) {
-                    return true;
-                }
-            }
-            return false;
+            const auto groups = std::span {d.groups}.first(d.groups_count);
+            return std::ranges::find(groups, group) != groups.end();
         }
 
+        // A flat dispatch over instruction ids; splitting it would scatter one decision table.
+        // NOLINTNEXTLINE(readability-function-cognitive-complexity)
         auto classify(const cs_insn &ci, insn &out) -> void {
             const cs_detail &d   = *ci.detail;
             const cs_x86    &x86 = d.x86;
 
-            for (std::uint8_t i = 0; i < x86.op_count; ++i) {
-                const cs_x86_op &op = x86.operands[i];
+            for (const cs_x86_op &op : std::span {x86.operands}.first(x86.op_count)) {
                 if (op.type == X86_OP_MEM &&
                     (op.mem.base == X86_REG_RIP || op.mem.base == X86_REG_EIP)) {
                     // A 67-prefixed EIP base wraps at 32 bits, which the relocator cannot rewrite.
@@ -39,7 +39,7 @@ namespace shng::detail::decode {
                     out.target     = static_cast<std::uintptr_t>(
                         static_cast<std::int64_t>(ci.address + ci.size) + op.mem.disp);
                     if (eip) {
-                        out.target &= 0xFFFF'FFFFu;
+                        out.target &= 0xFFFF'FFFFU;
                     }
                     return;
                 }
@@ -52,7 +52,7 @@ namespace shng::detail::decode {
             }
 
             const bool has_imm_target = x86.op_count > 0 && x86.operands[0].type == X86_OP_IMM;
-            const auto target         = [&] {
+            const auto target         = [&]() -> std::uintptr_t {
                 return static_cast<std::uintptr_t>(x86.operands[0].imm);
             };
 
@@ -133,7 +133,7 @@ namespace shng::detail::decode {
         out.disp_size   = ci->detail->x86.encoding.disp_size;
         out.imm_offset  = ci->detail->x86.encoding.imm_offset;
         out.imm_size    = ci->detail->x86.encoding.imm_size;
-        std::memcpy(out.bytes.data(), ci->bytes, ci->size);
+        std::memcpy(out.bytes.data(), std::data(ci->bytes), ci->size);
         classify(*ci, out);
         if (mode_ == isa::x86_32) {
             out.target = static_cast<std::uint32_t>(out.target);

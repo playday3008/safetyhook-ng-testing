@@ -18,6 +18,8 @@ namespace shng::os {
     };
 
     constexpr auto operator|(access a, access b) noexcept -> access {
+        // The value is a combination of the flag bits, which the enum range check does not model.
+        // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
         return static_cast<access>(static_cast<std::uint8_t>(a) | static_cast<std::uint8_t>(b));
     }
 

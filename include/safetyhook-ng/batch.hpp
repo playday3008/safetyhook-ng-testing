@@ -51,6 +51,9 @@ namespace shng {
             return {h.s_.patch.data(), h.s_.patch_size};
         }
 
+        // One freeze covers the validation, the writes and the rollback, and the rollback reads
+        // state the writes set, so the steps stay in one body.
+        // NOLINTNEXTLINE(readability-function-cognitive-complexity)
         auto apply(bool enabling) -> std::expected<void, error> {
             if (count_ == 0) {
                 return {};
@@ -89,6 +92,8 @@ namespace shng {
             std::array<bool, capacity> written {};
             auto                       write = [&]() -> std::expected<void, error> {
                 for (std::size_t k = 0; k < count_; ++k) {
+                    // Index bounded by the loop or capacity guard.
+                    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                     const hook_type &h = *hooks_[k];
                     const auto       r =
                         Policies::memory::write(h.s_.patch_address,
@@ -105,6 +110,7 @@ namespace shng {
                         return r;
                     }
                     written[k] = true;
+                    // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                 }
                 return {};
             };
@@ -115,6 +121,8 @@ namespace shng {
             const auto result = Policies::threads::template run_frozen<typename Policies::memory>(
                 std::span<const threads::ip_map> {maps, map_count},
                 write,
+                // Index bounded by the loop or capacity guard.
+                // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                 hooks_[0]->s_.opts);
             hp.deallocate(maps, map_count * sizeof(threads::ip_map), alignof(threads::ip_map));
 
@@ -124,6 +132,7 @@ namespace shng {
                     continue;
                 }
                 hook_type &h = *hooks_[k];
+                // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                 h.s_.enabled = enabling;
                 if (enabling) {
                     Policies::observer::on_patch(h.s_.patch_address,

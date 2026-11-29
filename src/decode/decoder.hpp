@@ -20,7 +20,7 @@ namespace shng::detail::decode {
 
         /// Decodes one instruction at the start of `bytes`, which lives at `address`.
         /// Never reads past `bytes.size()`.
-        auto decode(std::uintptr_t address, std::span<const std::uint8_t> bytes) const
+        [[nodiscard]] auto decode(std::uintptr_t address, std::span<const std::uint8_t> bytes) const
             -> std::expected<insn, error>;
 
         decoder(const decoder &)                     = delete;
@@ -41,7 +41,7 @@ namespace shng::detail::decode {
     };
 
     constexpr auto native_isa() -> isa {
-#if defined(SHNG_ARCH_X64)
+#ifdef SHNG_ARCH_X64
         return isa::x86_64;
 #else
         return isa::x86_32;
