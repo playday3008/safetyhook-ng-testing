@@ -9,9 +9,11 @@
 #    include <cstring>
 
 #    include <array>
+#    include <atomic>
 #    include <expected>
 #    include <span>
 #    include <string_view>
+#    include <tuple>
 #    include <type_traits>
 #    include <utility>
 
@@ -27,16 +29,22 @@
 
 namespace shng {
     namespace detail {
-        /// The jump an export address table entry is pointed at, and the RVA that reaches it.
+        /// Bytes allocated for an export thunk.
+        inline constexpr std::size_t export_thunk_alloc = 16;
+        /// Offset of the pointer-sized jump target inside the thunk; aligned because thunks
+        /// are.
+        inline constexpr std::size_t export_thunk_target = 8;
+
+        /// The thunk an export address table entry is pointed at, and the RVA that reaches it.
+        /// x64: `FF 25 02 00 00 00` (jmp [rip+2]), `CC CC`, then the u64 target at +8. x86:
+        /// `FF 25 <thunk + 8>` (jmp [abs32]), `CC CC`, then the u32 target at +8. The target
+        /// is a separate aligned word, so the thunk can be retargeted with one atomic store
+        /// while other threads run it.
         struct export_thunk {
-            std::array<std::uint8_t, 16> bytes {};
-            std::size_t                  size {};
+            std::array<std::uint8_t, export_thunk_alloc> bytes {};
             /// `thunk.exec - module`, modulo 2^32 on x86.
             std::uint32_t rva {};
         };
-
-        /// Bytes allocated for an export thunk.
-        inline constexpr std::size_t export_thunk_alloc = 16;
 
         /// Where an export thunk may be allocated so its RVA fits in 32 bits: [module,
         /// module + 4 GiB) on x64. On x86 an RVA is added modulo 2^32, so anywhere works.
@@ -52,29 +60,17 @@ namespace shng {
 #    endif
         }
 
-        /// Encodes a jump from `thunk` to `destination` and the RVA from `module` that reaches
-        /// it. Fails with errc::invalid_argument for a null module or destination, with
-        /// errc::ip_relative_out_of_range if the thunk's RVA would be 0 or not fit in 32 bits,
-        /// and with errc::not_enough_space if `thunk` is smaller than the jump. Writes nothing.
+        /// Encodes the thunk at `thunk`, jumping to `destination`, and the RVA from `module`
+        /// that reaches it. Fails with errc::invalid_argument for a null module or destination,
+        /// a module without a valid export directory, or a thunk whose exec or write address is
+        /// not pointer-aligned; with errc::ip_relative_out_of_range if the RVA would be 0, would
+        /// not fit in 32 bits, or would fall inside the export directory (where it would read
+        /// as a forwarder); and with errc::not_enough_space if `thunk` is smaller than
+        /// export_thunk_alloc. Writes nothing.
         SHNG_API auto plan_export_thunk(std::uintptr_t           module,
                                         const alloc::allocation &thunk,
                                         std::uintptr_t           destination)
             -> std::expected<export_thunk, error>;
-
-        /// Reads the export address table entry at `entry`, which need not be 4-byte aligned
-        /// since lld-link can lay the table out unaligned: an acquire load if it is aligned, a
-        /// plain copy otherwise. Fails with errc::invalid_argument for a null entry or one that
-        /// is not mapped and readable.
-        SHNG_API auto export_entry_load(std::uintptr_t entry)
-            -> std::expected<std::uint32_t, error>;
-
-        /// slot_cas32 for an export address table entry that need not be 4-byte aligned. An
-        /// unaligned entry is swapped with a locked compare-exchange, which x86 and x64 perform
-        /// atomically at any alignment.
-        SHNG_API auto export_entry_cas(std::uintptr_t entry,
-                                       std::uint32_t  expected,
-                                       std::uint32_t  desired,
-                                       const slot_io &io) -> std::expected<bool, error>;
 
         /// Signature-independent part of eat_hook.
         template<policy_pack P>
@@ -108,7 +104,7 @@ namespace shng {
                     return std::unexpected {entry.error()};
                 }
                 const auto slot     = reinterpret_cast<std::uintptr_t>(*entry);
-                const auto original = export_entry_load(slot);
+                const auto original = slot_load(slot, sizeof(std::uint32_t));
                 if (!original) {
                     return std::unexpected {original.error()};
                 }
@@ -122,19 +118,21 @@ namespace shng {
                     P::alloc::free(*mem);
                     return std::unexpected {plan.error()};
                 }
-                std::memcpy(reinterpret_cast<void *>(mem->write), plan->bytes.data(), plan->size);
-                os::flush_icache(mem->exec, plan->size);
+                std::memcpy(reinterpret_cast<void *>(mem->write),
+                            plan->bytes.data(),
+                            plan->bytes.size());
+                os::flush_icache(mem->exec, plan->bytes.size());
 
                 basic_eat_hook hook;
                 hook.s_ = state {.module      = module,
                                  .slot        = slot,
-                                 .old_rva     = *original,
+                                 .old_rva     = static_cast<std::uint32_t>(*original),
                                  .new_rva     = plan->rva,
                                  .destination = destination,
                                  .thunk       = *mem,
                                  .enabled     = false,
-                                 .thunk_held  = false};
-                // On failure the hook is destroyed unpatched, which frees the thunk.
+                                 .published   = false};
+                // On failure the hook is destroyed never published, which frees the thunk.
                 if (!o.start_disabled) {
                     if (auto r = hook.enable(); !r) {
                         return std::unexpected {r.error()};
@@ -166,7 +164,9 @@ namespace shng {
                 if (!*swapped) {
                     return make_error(errc::invalid_argument, s_.slot);
                 }
-                s_.enabled = true;
+                retarget(s_.destination);
+                s_.enabled   = true;
+                s_.published = true;
                 P::observer::on_patch(s_.slot,
                                       bytes(s_.old_rva),
                                       bytes(s_.new_rva),
@@ -186,12 +186,11 @@ namespace shng {
                     return std::unexpected {swapped.error()};
                 }
                 s_.enabled = false;
+                // Addresses resolved while enabled, and a later hook chained to this one, keep
+                // reaching the thunk; they now pass straight through to the original.
+                retarget(original());
                 if (*swapped) {
                     P::observer::on_unpatch(s_.slot, bytes(s_.old_rva), patch_kind::export_slot);
-                } else {
-                    // Whatever replaced the entry may have resolved, and may still call, the
-                    // thunk.
-                    s_.thunk_held = true;
                 }
                 return {};
             }
@@ -200,8 +199,14 @@ namespace shng {
                 if (s_.slot == 0) {
                     return;
                 }
-                // An entry that cannot be put back still points at the thunk, so it leaks.
-                if ((!s_.enabled || disable()) && !s_.thunk_held) {
+                if (s_.enabled) {
+                    std::ignore = disable();
+                }
+                if (s_.published) {
+                    // Even if the entry could not be written back, the thunk now forwards to
+                    // the original. It may still be reached, so it is never freed.
+                    retarget(original());
+                } else {
                     P::alloc::free(s_.thunk);
                 }
                 s_ = {};
@@ -216,11 +221,19 @@ namespace shng {
                 std::uintptr_t    destination {};
                 alloc::allocation thunk {};
                 bool              enabled {};
-                bool              thunk_held {};
+                /// The entry has held the thunk's RVA at least once.
+                bool published {};
             };
 
             static auto bytes(const std::uint32_t &rva) -> std::span<const std::uint8_t> {
                 return {reinterpret_cast<const std::uint8_t *>(&rva), sizeof(rva)};
+            }
+
+            /// Points the thunk's jump at `to`; plan_export_thunk checked the word is aligned.
+            void retarget(std::uintptr_t to) const {
+                std::atomic_ref<std::uintptr_t> {
+                    *reinterpret_cast<std::uintptr_t *>(s_.thunk.write + export_thunk_target)}
+                    .store(to, std::memory_order_release);
             }
 
             [[nodiscard]] auto exchange(std::uint32_t from, std::uint32_t to) const
@@ -236,10 +249,10 @@ namespace shng {
                 auto restore = [](const memory::restore_token &token) -> void {
                     P::memory::restore(token);
                 };
-                return export_entry_cas(s_.slot,
-                                        from,
-                                        to,
-                                        slot_io {.protect = protect, .restore = restore});
+                return slot_cas32(s_.slot,
+                                  from,
+                                  to,
+                                  slot_io {.protect = protect, .restore = restore});
             }
 
             state s_ {};
@@ -255,21 +268,24 @@ namespace shng {
     /// one. original() is the export's address before the hook, so the destination can call
     /// it. Forwarded exports are rejected. Windows only.
     ///
-    /// Lifetime: move-only; destroying or resetting the hook disables it, then frees the thunk.
-    /// Addresses resolved while the hook was enabled point at the thunk and are dangling after
-    /// reset, so resolve the export again. If the entry cannot be written back, or something
-    /// else replaced it since, the thunk is leaked instead, since it may still be reached. The
-    /// module must stay loaded while the hook is enabled.
+    /// Lifetime: move-only; destroying or resetting the hook disables it. Addresses resolved
+    /// while the hook was enabled (GetProcAddress results, IAT slots of modules loaded
+    /// meanwhile) point at the thunk, so once the hook has been enabled its 16-byte thunk is
+    /// never freed: disabling or resetting retargets it to original(), and such callers keep
+    /// working. A thunk that was never published (a failed create, or start_disabled without
+    /// an enable) is freed on reset. The module must stay loaded while the hook is enabled,
+    /// and the destination callable until calls already in it are done.
     ///
     /// Stacking: hooks created on one export must be reset or destroyed in reverse order of
     /// creation. Disabling writes the old RVA back only if the entry still holds this hook's
     /// RVA, so an entry something else replaced since is left alone.
     ///
-    /// Threading: no thread is frozen. The entry is written with a 32-bit compare-exchange
-    /// (std::atomic_ref when the entry is aligned, a locked cmpxchg when lld-link left it
-    /// unaligned) between P::memory::protect and P::memory::restore, so a concurrent
-    /// lookup sees either the old or the new RVA, and the page's protection is the same
-    /// afterwards as before. The observer sees patch_kind::export_slot with the old and new
+    /// Threading: no thread is frozen. The entry is written with slot_cas32 between
+    /// P::memory::protect and P::memory::restore, so a concurrent lookup sees either the old or
+    /// the new RVA, and the page's protection is the same afterwards as before; lld-link can
+    /// leave the table unaligned, which slot_cas32 handles. The thunk's target is swapped with
+    /// one aligned atomic store, so a thread running the thunk jumps to either the old or the
+    /// new target. The observer sees patch_kind::export_slot with the old and new
     /// RVA bytes. A hook object itself is not thread-safe.
     template<class Sig, policy_pack P = default_policies>
         requires std::is_function_v<Sig>
@@ -314,15 +330,17 @@ namespace shng {
         [[nodiscard]] auto destination() const -> fn_type {
             return reinterpret_cast<fn_type>(hook_.destination());
         }
-        /// Points the entry at the thunk. errc::already_enabled if the hook is enabled,
-        /// errc::invalid_argument if the entry no longer holds the old RVA.
+        /// Points the entry at the thunk and the thunk at the destination. errc::already_enabled if
+        /// the hook is enabled, errc::invalid_argument if the entry no longer holds the old RVA.
         [[nodiscard]] auto enable() -> std::expected<void, error> { return hook_.enable(); }
         /// Puts the old RVA back if the entry still holds the thunk's; otherwise leaves it
-        /// alone and still succeeds. The thunk is kept for a later enable. errc::not_enabled if
-        /// the hook is not enabled.
+        /// alone and still succeeds. Either way the thunk then jumps to original(), until a
+        /// later enable points it back at the destination. errc::not_enabled if the hook is not
+        /// enabled.
         [[nodiscard]] auto disable() -> std::expected<void, error> { return hook_.disable(); }
         [[nodiscard]] auto enabled() const -> bool { return hook_.enabled(); }
-        /// Disables, then frees the thunk unless it may still be reached, leaving an empty hook.
+        /// Disables, leaving an empty hook. A thunk that was ever published stays allocated and
+        /// jumps to original(); one that never was is freed.
         void reset() { hook_.reset(); }
         /// True unless the hook is empty (default-constructed, moved from or reset).
         explicit operator bool() const { return static_cast<bool>(hook_); }

@@ -5,21 +5,17 @@
 #include <cstring>
 
 #include <algorithm>
-#include <bit>
+#include <array>
 #include <expected>
-#include <intrin.h>
 #include <string_view>
 
 #include <windows.h>
 
-#include <safetyhook-ng/detail/slot.hpp>
 #include <safetyhook-ng/eat_hook.hpp>
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/iat_hook.hpp>
 #include <safetyhook-ng/os.hpp>
 #include <safetyhook-ng/policy/alloc.hpp>
-
-#include "arch/x86/jumps.hpp"
 
 namespace shng::detail::pe {
     namespace {
@@ -187,14 +183,15 @@ namespace shng::pe {
             if (!dir) {
                 return std::unexpected {dir.error()};
             }
-            // The descriptor array ends with a zeroed entry; the directory size is not trusted
-            // to cover it, but SizeOfImage bounds the walk.
+            // The descriptor array ends with a zeroed entry, and the loader stops at the first
+            // without a name or IAT; the directory size is not trusted to cover it, but
+            // SizeOfImage bounds the walk.
             for (std::uint64_t d = dir->rva;; d += sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
                 const auto desc = dpe::read<IMAGE_IMPORT_DESCRIPTOR>(*img, d);
                 if (!desc) {
                     return std::unexpected {desc.error()};
                 }
-                if (desc->Name == 0 && desc->FirstThunk == 0) {
+                if (desc->Name == 0 || desc->FirstThunk == 0) {
                     return make_error(errc::invalid_argument, module);
                 }
                 const auto name = dpe::string_at(*img, desc->Name);
@@ -308,104 +305,48 @@ namespace shng::pe {
 } // namespace shng::pe
 
 namespace shng::detail {
-    namespace {
-        /// The region holding `entry`, if both its first and last byte are mapped and readable.
-        auto entry_region(std::uintptr_t entry) -> std::expected<os::region, error> {
-            const auto first = os::query(entry);
-            if (!first) {
-                return std::unexpected {first.error()};
-            }
-            const auto last = os::query(entry + sizeof(std::uint32_t) - 1);
-            if (!last) {
-                return std::unexpected {last.error()};
-            }
-            if (first->free || last->free || !os::has(first->prot, os::access::read) ||
-                !os::has(last->prot, os::access::read)) {
-                return make_error(errc::invalid_argument, entry);
-            }
-            return *first;
-        }
-    } // namespace
-
-    auto export_entry_load(std::uintptr_t entry) -> std::expected<std::uint32_t, error> {
-        if (entry % alignof(std::uint32_t) == 0) {
-            const auto word = slot_load(entry, sizeof(std::uint32_t));
-            if (!word) {
-                return std::unexpected {word.error()};
-            }
-            return static_cast<std::uint32_t>(*word);
-        }
-        if (entry == 0) {
-            return make_error(errc::invalid_argument);
-        }
-        if (const auto region = entry_region(entry); !region) {
-            return std::unexpected {region.error()};
-        }
-        // A locked read would need write access, so this is a plain copy; x86 makes it atomic
-        // unless the entry straddles a cache line.
-        std::uint32_t value = 0;
-        std::memcpy(&value, reinterpret_cast<const void *>(entry), sizeof(value));
-        return value;
-    }
-
-    auto export_entry_cas(std::uintptr_t entry,
-                          std::uint32_t  expected,
-                          std::uint32_t  desired,
-                          const slot_io &io) -> std::expected<bool, error> {
-        if (entry % alignof(std::uint32_t) == 0) {
-            return slot_cas32(entry, expected, desired, io);
-        }
-        if (entry == 0) {
-            return make_error(errc::invalid_argument);
-        }
-        const auto region = entry_region(entry);
-        if (!region) {
-            return std::unexpected {region.error()};
-        }
-        const auto token = io.protect(entry,
-                                      sizeof(std::uint32_t),
-                                      region->prot | os::access::read | os::access::write);
-        if (!token) {
-            return std::unexpected {token.error()};
-        }
-        const LONG previous = _InterlockedCompareExchange(reinterpret_cast<volatile LONG *>(entry),
-                                                          static_cast<LONG>(desired),
-                                                          static_cast<LONG>(expected));
-        io.restore(*token);
-        return std::bit_cast<std::uint32_t>(previous) == expected;
-    }
-
     auto plan_export_thunk(std::uintptr_t           module,
                            const alloc::allocation &thunk,
                            std::uintptr_t destination) -> std::expected<export_thunk, error> {
-        if (module == 0 || destination == 0) {
+        if (module == 0 || destination == 0 || thunk.exec % sizeof(std::uintptr_t) != 0 ||
+            thunk.write % sizeof(std::uintptr_t) != 0) {
             return make_error(errc::invalid_argument, module);
         }
-        export_thunk out;
+        if (thunk.size < export_thunk_alloc) {
+            return make_error(errc::not_enough_space, thunk.exec);
+        }
+        auto img = pe::open(module);
+        if (!img) {
+            return std::unexpected {img.error()};
+        }
+        const auto dir = pe::data_directory(*img, IMAGE_DIRECTORY_ENTRY_EXPORT);
+        if (!dir) {
+            return std::unexpected {dir.error()};
+        }
 #ifdef SHNG_ARCH_X64
-        if (thunk.exec <= module || thunk.exec - module > 0xFFFF'FFFFU - x86::k_abs_size) {
+        if (thunk.exec <= module || thunk.exec - module > 0xFFFF'FFFFU - export_thunk_alloc) {
             return make_error(errc::ip_relative_out_of_range, thunk.exec);
         }
-        if (thunk.size < x86::k_abs_size) {
-            return make_error(errc::not_enough_space, thunk.exec);
-        }
-        const auto jump = x86::encode_jmp_abs(destination);
-#else
-        if (thunk.exec == module) {
-            return make_error(errc::ip_relative_out_of_range, thunk.exec);
-        }
-        if (thunk.size < x86::k_rel32_size) {
-            return make_error(errc::not_enough_space, thunk.exec);
-        }
-        const auto encoded = x86::encode_jmp_rel32(thunk.exec, destination);
-        if (!encoded) {
-            return std::unexpected {encoded.error()};
-        }
-        const auto &jump = *encoded;
 #endif
-        std::ranges::copy(jump, out.bytes.begin());
-        out.size = jump.size();
-        out.rva  = static_cast<std::uint32_t>(thunk.exec - module);
+        // On x86 the RVA wraps modulo 2^32, which is how the loader adds it.
+        const auto rva = static_cast<std::uint32_t>(thunk.exec - module);
+        if (rva == 0 || (rva >= dir->rva && rva - dir->rva < dir->size)) {
+            return make_error(errc::ip_relative_out_of_range, thunk.exec);
+        }
+
+        export_thunk out {.rva = rva};
+        out.bytes.fill(0xCC);
+        constexpr std::array<std::uint8_t, 2> jmp_indirect {0xFF, 0x25};
+        std::ranges::copy(jmp_indirect, out.bytes.begin());
+#ifdef SHNG_ARCH_X64
+        // jmp [rip+2]: the next instruction is at +6, so the operand is the word at +8.
+        const std::uint32_t operand = export_thunk_target - 6;
+#else
+        // jmp [abs32], reading the word at +8 of where the thunk executes.
+        const auto operand = static_cast<std::uint32_t>(thunk.exec + export_thunk_target);
+#endif
+        std::memcpy(out.bytes.data() + jmp_indirect.size(), &operand, sizeof(operand));
+        std::memcpy(out.bytes.data() + export_thunk_target, &destination, sizeof(destination));
         return out;
     }
 } // namespace shng::detail

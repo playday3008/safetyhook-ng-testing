@@ -29,9 +29,10 @@ namespace shng::pe {
     /// The IAT slot through which `module` calls `dll!symbol`, imported by name. `dll` is
     /// compared case-insensitively with the import descriptor's name, extension included
     /// ("kernel32.dll"); `symbol` is compared exactly. Names are read through the
-    /// OriginalFirstThunk array, so a descriptor without one is skipped. Delay-load and bound
-    /// imports are not searched. Fails with errc::invalid_argument if `module` is not a valid
-    /// image or has no such import.
+    /// OriginalFirstThunk array, so a descriptor without one is skipped. Delay-load imports
+    /// are not searched; the BOUND_IMPORT directory is ignored, but a bound import is still
+    /// found through the import directory like any other. Fails with errc::invalid_argument if
+    /// `module` is not a valid image or has no such import.
     SHNG_API auto find_import(std::uintptr_t module, std::string_view dll, std::string_view symbol)
         -> std::expected<void **, error>;
 
@@ -41,8 +42,10 @@ namespace shng::pe {
         -> std::expected<void **, error>;
 
     /// The export address table entry (an RVA from `module`) for the export named `symbol`.
-    /// Fails with errc::invalid_argument if `module` is not a valid image, has no such export,
-    /// or the export is forwarded to another module.
+    /// lld-link can lay the table out unaligned, so the pointer may not be 4-byte aligned:
+    /// read it with std::memcpy or detail::slot_load, not by dereferencing. Fails with
+    /// errc::invalid_argument if `module` is not a valid image, has no such export, or the export
+    /// is forwarded to another module.
     SHNG_API auto find_export_rva(std::uintptr_t module, std::string_view symbol)
         -> std::expected<std::uint32_t *, error>;
 } // namespace shng::pe

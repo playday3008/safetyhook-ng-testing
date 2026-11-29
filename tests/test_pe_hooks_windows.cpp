@@ -10,13 +10,13 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <safetyhook-ng/detail/slot.hpp>
 #include <safetyhook-ng/eat_hook.hpp>
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/iat_hook.hpp>
+#include <safetyhook-ng/options.hpp>
 #include <safetyhook-ng/os.hpp>
+#include <safetyhook-ng/policy/alloc.hpp>
 #include <safetyhook-ng/policy/default_policies.hpp>
-#include <safetyhook-ng/policy/memory.hpp>
 #include <safetyhook-ng/policy/observer.hpp>
 
 namespace {
@@ -92,6 +92,31 @@ namespace {
     };
 
     using observed = with_observer<default_policies, recording_observer>;
+
+    struct counting_alloc {
+        static inline int allocs {};
+        static inline int frees {};
+
+        static auto allocate(std::size_t size, alloc::near_range range, const options &o)
+            -> std::expected<alloc::allocation, error> {
+            ++allocs;
+            return alloc::nearby::allocate(size, range, o);
+        }
+
+        static void free(const alloc::allocation &a) {
+            ++frees;
+            alloc::nearby::free(a);
+        }
+    };
+
+    using counted = with_alloc<default_policies, counting_alloc>;
+
+    /// find_export_rva can return an unaligned pointer (lld-link), so it is never dereferenced.
+    auto read_rva(const std::uint32_t *entry) -> std::uint32_t {
+        std::uint32_t rva = 0;
+        std::memcpy(&rva, entry, sizeof(rva));
+        return rva;
+    }
 
     auto prot_at(std::uintptr_t address) -> os::access {
         auto r = os::query(address);
@@ -200,7 +225,7 @@ TEST_CASE("eat hook changes GetProcAddress result", "[pe][eat]") {
     REQUIRE(before != 0);
     const auto entry = pe::find_export_rva(dll, "shng_test_export");
     REQUIRE(entry.has_value());
-    const std::uint32_t old_rva       = **entry;
+    const std::uint32_t old_rva       = read_rva(*entry);
     const auto          entry_address = reinterpret_cast<std::uintptr_t>(*entry);
     CHECK(dll + old_rva == before);
     const auto prot = prot_at(entry_address);
@@ -223,20 +248,51 @@ TEST_CASE("eat hook changes GetProcAddress result", "[pe][eat]") {
     CHECK(recording_observer::replacement ==
           word_bytes(static_cast<std::uint32_t>(h->thunk() - dll)));
 
+    // `stale` stands for a GetProcAddress result or an IAT slot bound while hooked.
+    auto *stale = reinterpret_cast<export_fn *>(now);
     REQUIRE(h->disable().has_value());
     CHECK(proc(dll, "shng_test_export") == before);
+    CHECK(stale(3) == 4);
     CHECK(h->disable().error().code == errc::not_enabled);
     REQUIRE(h->enable().has_value());
     CHECK(h->enable().error().code == errc::already_enabled);
     CHECK(proc(dll, "shng_test_export") == now);
+    CHECK(stale(3) == 300);
 
     h->reset();
     CHECK_FALSE(static_cast<bool>(*h));
     CHECK(proc(dll, "shng_test_export") == before);
-    CHECK(**entry == old_rva);
+    CHECK(stale(3) == 4);
+    CHECK(read_rva(*entry) == old_rva);
     CHECK(prot_at(entry_address) == prot);
     CHECK(recording_observer::unpatches == 2);
     CHECK(recording_observer::restored == word_bytes(old_rva));
+}
+
+TEST_CASE("eat thunk is freed only if it was never published", "[pe][eat]") {
+    const std::uintptr_t dll    = load(k_export_dll);
+    const std::uintptr_t before = proc(dll, "shng_test_export");
+    counting_alloc::allocs      = 0;
+    counting_alloc::frees       = 0;
+
+    auto unpublished = eat_hook<export_fn, counted>::create(dll,
+                                                            "shng_test_export",
+                                                            &hooked_export,
+                                                            options {.start_disabled = true});
+    REQUIRE(unpublished.has_value());
+    CHECK(proc(dll, "shng_test_export") == before);
+    unpublished->reset();
+    CHECK(counting_alloc::allocs == 1);
+    CHECK(counting_alloc::frees == 1);
+
+    auto published = eat_hook<export_fn, counted>::create(dll, "shng_test_export", &hooked_export);
+    REQUIRE(published.has_value());
+    auto *stale = reinterpret_cast<export_fn *>(proc(dll, "shng_test_export"));
+    published->reset();
+    CHECK(counting_alloc::allocs == 2);
+    CHECK(counting_alloc::frees == 1);
+    CHECK(stale(5) == 6);
+    CHECK(proc(dll, "shng_test_export") == before);
 }
 
 TEST_CASE("forwarded export rejected", "[pe][eat]") {
@@ -348,40 +404,4 @@ TEST_CASE("malformed images give errc::invalid_argument", "[pe]") {
     CHECK(bad_export());
 
     os::free(base, 2 * page);
-}
-
-TEST_CASE("unaligned export entry swaps on a read-only page", "[pe][eat]") {
-    const std::size_t page = os::info().page_size;
-    const auto        mem  = os::allocate(page, os::access::read | os::access::write);
-    REQUIRE(mem.has_value());
-    // lld-link can leave AddressOfFunctions at an odd RVA.
-    const std::uintptr_t entry = *mem + 0x41;
-    const std::uint32_t  rva   = 0x1234'5678U;
-    std::memcpy(reinterpret_cast<void *>(entry), &rva, sizeof(rva));
-    DWORD old = 0;
-    REQUIRE(VirtualProtect(reinterpret_cast<void *>(*mem), page, PAGE_READONLY, &old) != 0);
-
-    auto protect = [](std::uintptr_t a,
-                      std::size_t    n,
-                      os::access     p) -> std::expected<memory::restore_token, error> {
-        return default_policies::memory::protect(a, n, p);
-    };
-    auto restore = [](const memory::restore_token &t) -> void {
-        default_policies::memory::restore(t);
-    };
-    const detail::slot_io io {.protect = protect, .restore = restore};
-
-    CHECK(detail::export_entry_load(entry) == rva);
-    const auto swapped = detail::export_entry_cas(entry, rva, 0xCAFE'F00DU, io);
-    REQUIRE(swapped.has_value());
-    CHECK(*swapped);
-    CHECK(detail::export_entry_load(entry) == 0xCAFE'F00DU);
-    const auto missed = detail::export_entry_cas(entry, rva, 0x1111'1111U, io);
-    REQUIRE(missed.has_value());
-    CHECK_FALSE(*missed);
-    CHECK(detail::export_entry_load(entry) == 0xCAFE'F00DU);
-    CHECK(prot_at(entry) == os::access::read);
-    CHECK(detail::export_entry_load(0).error().code == errc::invalid_argument);
-
-    os::free(*mem, page);
 }
