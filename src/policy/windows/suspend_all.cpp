@@ -21,10 +21,12 @@ namespace shng::detail {
 
         constinit std::atomic<void *> g_nt_get_next_thread {nullptr};
 
-        constexpr DWORD k_access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT |
-                                   THREAD_QUERY_LIMITED_INFORMATION;
+        constexpr nt_status k_status_no_more_entries = static_cast<nt_status>(0x8000001AU);
 
-        constexpr std::size_t k_initial_capacity = 256;
+        constexpr DWORD k_access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT |
+                                   THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
+
+        constexpr std::size_t k_initial_capacity = 128;
 
         auto get_next_thread_ptr() -> nt_get_next_thread_fn {
             void *p = g_nt_get_next_thread.load(std::memory_order_acquire);
@@ -62,7 +64,14 @@ namespace shng::detail {
 #endif
         }
 
-        /// Threads this call suspended, in storage allocated while nothing is suspended.
+        auto has_exited(HANDLE h) -> bool {
+            return WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+        }
+
+        enum class outcome : std::uint8_t { kept, skipped, failed };
+
+        /// Threads this call suspended, with their contexts, in storage allocated while nothing
+        /// is suspended.
         ///
         /// With `lock_heap`, the process heap lock, which CreateToolhelp32Snapshot takes, is
         /// held from before the first suspend until after the last resume, so no suspended
@@ -71,6 +80,14 @@ namespace shng::detail {
         /// against a running thread inside malloc.
         class thread_set {
           public:
+            struct entry {
+                CONTEXT ctx;
+                HANDLE  handle;
+                DWORD   id;
+                /// False if the thread was terminated while suspended.
+                bool live;
+            };
+
             explicit thread_set(bool lock_heap) : heap_(lock_heap ? GetProcessHeap() : nullptr) {}
             thread_set(const thread_set &)                     = delete;
             auto operator=(const thread_set &) -> thread_set & = delete;
@@ -95,25 +112,29 @@ namespace shng::detail {
             [[nodiscard]] auto full() const -> bool { return count_ == capacity_; }
 
             [[nodiscard]] auto contains(DWORD id) const -> bool {
-                for (const entry &e : items()) {
-                    if (e.id == id) {
+                for (std::size_t i = 0; i < count_; ++i) {
+                    if (items_[i].id == id) {
                         return true;
                     }
                 }
                 return false;
             }
 
-            /// Suspends `h` and keeps it. Returns false, leaving `h` to the caller, if the thread
-            /// cannot be suspended.
-            auto suspend(HANDLE h, DWORD id) -> bool {
+            /// Suspends `h` and keeps it on success. A thread that has already exited is
+            /// skipped; any other failure is reported. On anything but `kept` the caller still
+            /// owns `h`.
+            auto suspend(HANDLE h, DWORD id) -> outcome {
                 if (heap_ != nullptr && !heap_locked_) {
                     heap_locked_ = HeapLock(heap_) != 0;
                 }
                 if (SuspendThread(h) == static_cast<DWORD>(-1)) {
-                    return false;
+                    return has_exited(h) ? outcome::skipped : outcome::failed;
                 }
-                items_[count_++] = {.handle = h, .id = id};
-                return true;
+                entry &e = items_[count_++];
+                e.handle = h;
+                e.id     = id;
+                e.live   = true;
+                return outcome::kept;
             }
 
             void resume_all() {
@@ -128,12 +149,7 @@ namespace shng::detail {
                 }
             }
 
-            struct entry {
-                HANDLE handle;
-                DWORD  id;
-            };
-
-            [[nodiscard]] auto items() const -> std::span<const entry> { return {items_, count_}; }
+            [[nodiscard]] auto items() -> std::span<entry> { return {items_, count_}; }
 
           private:
             void release() {
@@ -158,21 +174,32 @@ namespace shng::detail {
             std::uint32_t os_code {};
         };
 
+        void fail(pass_result &r, std::uint32_t os_code) {
+            r.failed  = true;
+            r.os_code = os_code;
+        }
+
         /// Suspends `h` (thread `id`) unless it is this thread, already held or does not fit.
         /// Returns true if `set` now owns `h`.
         auto offer(thread_set &set, HANDLE h, DWORD id, DWORD self, pass_result &r) -> bool {
-            if (id == 0 || id == self || set.contains(id)) {
+            if (id == self || set.contains(id)) {
                 return false;
             }
             if (set.full()) {
                 r.full = true;
                 return false;
             }
-            if (!set.suspend(h, id)) {
-                return false;
+            switch (set.suspend(h, id)) {
+                case outcome::kept:
+                    ++r.added;
+                    return true;
+                case outcome::skipped:
+                    return false;
+                case outcome::failed:
+                    break;
             }
-            ++r.added;
-            return true;
+            fail(r, GetLastError());
+            return false;
         }
 
         auto pass_nt(thread_set &set, nt_get_next_thread_fn next_thread, DWORD self)
@@ -180,17 +207,33 @@ namespace shng::detail {
             pass_result r;
             HANDLE      cur   = nullptr;
             bool        owned = false;
-            for (;;) {
+            while (!r.failed && !r.full) {
                 HANDLE     next   = nullptr;
                 const auto status = next_thread(GetCurrentProcess(), cur, k_access, 0, 0, &next);
                 if (cur != nullptr && !owned) {
                     CloseHandle(cur);
                 }
-                if (status < 0) {
-                    break;
+                cur   = nullptr;
+                owned = false;
+                if (status == k_status_no_more_entries) {
+                    return r;
                 }
-                cur   = next;
-                owned = offer(set, next, GetThreadId(next), self, r);
+                if (status < 0) {
+                    fail(r, static_cast<std::uint32_t>(status));
+                    return r;
+                }
+                cur            = next;
+                const DWORD id = GetThreadId(next);
+                if (id == 0) {
+                    if (!has_exited(next)) {
+                        fail(r, GetLastError());
+                    }
+                    continue;
+                }
+                owned = offer(set, next, id, self, r);
+            }
+            if (cur != nullptr && !owned) {
+                CloseHandle(cur);
             }
             return r;
         }
@@ -199,24 +242,26 @@ namespace shng::detail {
             pass_result  r;
             const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
             if (snap == INVALID_HANDLE_VALUE) {
-                r.failed  = true;
-                r.os_code = GetLastError();
+                fail(r, GetLastError());
                 return r;
             }
             const DWORD   pid = GetCurrentProcessId();
             THREADENTRY32 te {};
             te.dwSize = sizeof(te);
-            for (BOOL more = Thread32First(snap, &te); more != 0; more = Thread32Next(snap, &te)) {
+            for (BOOL more = Thread32First(snap, &te); more != 0 && !r.failed && !r.full;
+                 more      = Thread32Next(snap, &te)) {
                 if (te.th32OwnerProcessID != pid || te.th32ThreadID == self ||
                     set.contains(te.th32ThreadID)) {
                     continue;
                 }
-                if (set.full()) {
-                    r.full = true;
-                    break;
-                }
                 HANDLE h = OpenThread(k_access, FALSE, te.th32ThreadID);
                 if (h == nullptr) {
+                    // The snapshot is older than the thread list: a thread that has exited
+                    // since is gone, not an error.
+                    const DWORD code = GetLastError();
+                    if (code != ERROR_INVALID_PARAMETER) {
+                        fail(r, code);
+                    }
                     continue;
                 }
                 if (!offer(set, h, te.th32ThreadID, self, r)) {
@@ -225,6 +270,25 @@ namespace shng::detail {
             }
             CloseHandle(snap);
             return r;
+        }
+
+        /// Waits for every suspended thread to stop and records its context. A thread
+        /// terminated while suspended is marked dead; any other failure is returned.
+        auto capture(thread_set &set) -> std::uint32_t {
+            for (auto &t : set.items()) {
+                t.ctx.ContextFlags = CONTEXT_CONTROL;
+                // SuspendThread only requests the suspension; GetThreadContext returns once the
+                // thread has actually stopped.
+                if (GetThreadContext(t.handle, &t.ctx) != 0) {
+                    continue;
+                }
+                const DWORD code = GetLastError();
+                if (!has_exited(t.handle)) {
+                    return code == 0 ? ERROR_GEN_FAILURE : code;
+                }
+                t.live = false;
+            }
+            return 0;
         }
     } // namespace
 
@@ -285,27 +349,23 @@ namespace shng::detail {
             capacity *= 2;
         }
 
-        // SuspendThread only requests the suspension; GetThreadContext returns once the thread
-        // has actually stopped.
-        for (const auto &t : set.items()) {
-            CONTEXT ctx {};
-            ctx.ContextFlags = CONTEXT_CONTROL;
-            GetThreadContext(t.handle, &ctx);
+        if (const std::uint32_t code = capture(set); code != 0) {
+            set.resume_all();
+            return make_error(errc::thread_freeze_failed, 0, code);
         }
 
         auto result = fn();
         if (result) {
-            for (const auto &t : set.items()) {
-                CONTEXT ctx {};
-                ctx.ContextFlags = CONTEXT_CONTROL;
-                if (GetThreadContext(t.handle, &ctx) == 0) {
+            for (auto &t : set.items()) {
+                if (!t.live) {
                     continue;
                 }
-                const auto ip = ip_of(ctx);
+                const auto ip = ip_of(t.ctx);
                 for (const threads::ip_map &m : maps) {
                     if (m.from == ip) {
-                        set_ip(ctx, m.to);
-                        SetThreadContext(t.handle, &ctx);
+                        set_ip(t.ctx, m.to);
+                        // The patch is already written, so a failure here has no undo.
+                        SetThreadContext(t.handle, &t.ctx);
                         break;
                     }
                 }
