@@ -29,21 +29,18 @@ namespace shng::detail::maps {
             return std::uintptr_t {static_cast<unsigned char>(u | 0x20U)} - 'a' + 10;
         }
 
-        /// Calls `fn(const mapping &)` for each line of the maps file until it returns false.
-        /// Parses byte by byte, so a line of any length fits the fixed buffer.
+        /// Calls `fn(const mapping &)` for each line of the maps file at `path` until it returns
+        /// false, and returns how many lines it was called for. Parses byte by byte, so a line
+        /// of any length fits the fixed buffer.
         // One byte-wise state machine over a fixed buffer; the states share the buffer cursor.
         template<class Fn>
         // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-        auto for_each_mapping(const Fn &fn) -> std::expected<void, error> {
-            // /proc/self names the thread-group leader, whose maps read empty once it has exited
-            // as a zombie while other threads run. Kernels before 3.17 lack thread-self.
-            int fd = ::open("/proc/thread-self/maps", O_RDONLY | O_CLOEXEC);
-            if (fd < 0) {
-                fd = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-            }
+        auto scan_maps(const char *path, const Fn &fn) -> std::expected<std::size_t, error> {
+            const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
             if (fd < 0) {
                 return make_error(errc::failed_to_query, 0, static_cast<std::uint32_t>(errno));
             }
+            std::size_t lines = 0;
 
             enum class field : std::uint8_t { start, end, perms, rest };
 
@@ -99,9 +96,10 @@ namespace shng::detail::maps {
                             break;
                         case field::rest:
                             if (c == '\n') {
+                                ++lines;
                                 if (!fn(cur)) {
                                     ::close(fd);
-                                    return {};
+                                    return lines;
                                 }
                                 cur = {};
                                 at  = field::start;
@@ -111,7 +109,26 @@ namespace shng::detail::maps {
                 }
             }
             ::close(fd);
-            return {};
+            return lines;
+        }
+
+        /// Calls `fn(const mapping &)` for each mapping of the process until it returns false.
+        template<class Fn>
+        auto for_each_mapping(const Fn &fn) -> std::expected<void, error> {
+            // /proc/self names the thread-group leader, whose maps read empty once it has exited
+            // as a zombie while other threads run; /proc/thread-self (Linux 3.17) is read then.
+            // /proc/self comes first because qemu-user emulates only that one: its
+            // /proc/thread-self/maps lists the emulator's host mappings, where guest code is
+            // not executable.
+            const auto self = scan_maps("/proc/self/maps", fn);
+            if (self && *self != 0) {
+                return {};
+            }
+            const auto thread = scan_maps("/proc/thread-self/maps", fn);
+            if (thread || self) {
+                return {};
+            }
+            return std::unexpected {thread.error()};
         }
     } // namespace
 
