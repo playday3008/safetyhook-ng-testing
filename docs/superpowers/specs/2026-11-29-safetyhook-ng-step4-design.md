@@ -71,7 +71,7 @@ Build-order step 4 from `2026-11-28-safetyhook-ng-design.md`. It adds FreeBSD as
     `linux_signal_stop`'s documented behaviour is unchanged.
   - The FreeBSD backend has five parts:
     - **Enumerate.** One `sysctl {CTL_KERN, KERN_PROC, KERN_PROC_PID | KERN_PROC_INC_THREAD, getpid()}` snapshot gives a `kinfo_proc` per thread, with `ki_tid` and `ki_sigmask`, that thread's blocked mask. The buffer comes from mmap as in the vmmap walk. A snapshot is taken under the process lock, so unlike the /proc/self/task listing it cannot miss a live thread, and no count cross-check is needed. Waves still repeat until a pass finds no new thread, because unparked threads can create threads.
-    - **Send:** `thr_kill(tid, sig)`. ESRCH means the thread exited, and it is skipped.
+    - **Send:** `sigqueue(tid, sig | __SIGQUEUE_TID, value)`, which queues a SI_QUEUE signal carrying `si_value` and `si_pid` to one thread of the calling process (sys/kern/kern_sig.c `sys_sigqueue`, checked in releng/14.4). The shared handler protocol decodes the generation and slot from that value, so plain `thr_kill`, which carries no value, does not fit. ESRCH means the thread exited, and it is skipped.
     - **Blocked:** the signal is in `ki_sigmask`. It is sampled at discovery and on every poll by a fresh snapshot, as Linux re-reads the status file.
     - **Park and wake:** `_umtx_op` with `UMTX_OP_WAIT_UINT_PRIVATE` and `UMTX_OP_WAKE_PRIVATE`, in place of futex.
     - **Remap:** `uc_mcontext.mc_rip` (x64), `mc_eip` (x86), `mc_gpregs.gp_elr` (ARM64).
