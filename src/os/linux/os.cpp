@@ -9,7 +9,8 @@
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/os.hpp>
 
-#include "os/posix/maps.hpp"
+#include "os/linux/maps.hpp"
+#include "os/posix/regions.hpp"
 
 // glibc 2.28 and musl 1.1.20 define it; the value is part of the kernel ABI.
 #ifndef MAP_FIXED_NOREPLACE
@@ -36,7 +37,7 @@ namespace shng::os {
 #elifdef SHNG_ARCH_ARM64
             // The user address space follows the kernel's VA_BITS, so it is read off the
             // highest mapping.
-            const auto           end = detail::maps::highest_end();
+            const auto           end = detail::regions::highest_end();
             const std::uintptr_t top = detail::arm64_max_address(end ? *end : 0, page);
 #elifdef SHNG_ARCH_X86
             const std::uintptr_t top = 0xFFFFF000;
@@ -54,7 +55,7 @@ namespace shng::os {
     }
 
     auto query(std::uintptr_t address) -> std::expected<region, error> {
-        return detail::maps::find(address);
+        return detail::regions::find(address);
     }
 
     auto allocate(std::size_t size, access prot) -> std::expected<std::uintptr_t, error> {

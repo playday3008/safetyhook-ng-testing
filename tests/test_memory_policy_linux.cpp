@@ -24,7 +24,7 @@
 #include <safetyhook-ng/os.hpp>
 #include <safetyhook-ng/policy/memory.hpp>
 
-#include "os/posix/maps.hpp"
+#include "os/linux/maps.hpp"
 #include "support/code_buffer.hpp"
 
 #if defined(SHNG_OS_LINUX)

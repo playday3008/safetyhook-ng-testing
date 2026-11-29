@@ -1,0 +1,78 @@
+#pragma once
+
+#include <csignal>
+#include <cstdint>
+
+#include <expected>
+#include <span>
+#include <sys/types.h>
+#include <ucontext.h>
+
+#include <safetyhook-ng/detail/function_ref.hpp>
+#include <safetyhook-ng/error.hpp>
+#include <safetyhook-ng/options.hpp>
+#include <safetyhook-ng/policy/threads.hpp>
+
+/// The signal freeze behind each OS's signal_stop thread policy. run() holds the OS-neutral
+/// state machine; the backend functions below are defined once per OS. The ones the signal
+/// handler calls (wait, ip, set_ip) are async-signal-safe, and none of them takes a userspace
+/// lock or touches the heap.
+namespace shng::detail::freeze {
+    /// Whether the thread just listed has the stop signal blocked now.
+    using blocked_fn = function_ref<bool()>;
+
+    /// Called for each thread a listing reports, the calling thread included. An error stops
+    /// the listing.
+    using thread_fn = function_ref<std::expected<void, error>(pid_t tid, blocked_fn blocked)>;
+
+    /// Calls `fn` for every thread of the process; `blocked` reads whether that thread blocks
+    /// `sig`. Returns whether the listing is complete: false if it may have missed a live
+    /// thread, so the freeze lists again. Fails with errc::thread_freeze_failed if the threads
+    /// cannot be listed, or with the error `fn` returned.
+    auto enumerate(int sig, thread_fn fn) -> std::expected<bool, error>;
+
+    /// The id of the calling thread, as enumerate() reports it.
+    auto self() -> pid_t;
+
+    /// Queues the signal `info` describes (si_signo, si_code SI_QUEUE, si_pid, si_uid and
+    /// si_value) to thread `tid` of this process. Returns 0 or an errno value; ESRCH means the
+    /// thread is gone.
+    auto send(pid_t tid, const siginfo_t &info) -> int;
+
+    /// True if `tid` has `sig` blocked now, so it cannot take the signal before it unblocks it.
+    /// False if that cannot be read.
+    auto blocked(pid_t tid, int sig) -> bool;
+
+    /// Starts one pass of the arrival wait over the pending slots. Until the next call,
+    /// blocked() may answer from a single reading of the thread list, so a pass costs at most
+    /// one listing.
+    void begin_pass();
+
+    /// `gone` once a thread has been reaped, so its tid may be reused; `exited` while it still
+    /// holds its tid but has exited, and accepts signals without ever taking them.
+    enum class liveness : std::uint8_t { running, exited, gone };
+
+    /// The liveness of thread `tid` of process `pid`.
+    auto liveness_of(pid_t pid, pid_t tid) -> liveness;
+
+    /// Sleeps while `*word` equals `value`; may return early.
+    void wait(std::uint32_t *word, std::uint32_t value);
+
+    /// Wakes every thread sleeping on `word` in wait().
+    void wake_all(std::uint32_t *word);
+
+    /// The instruction pointer saved in a signal context.
+    auto ip(const ucontext_t &uc) -> std::uintptr_t;
+
+    /// Sets the instruction pointer a signal context resumes at.
+    void set_ip(ucontext_t &uc, std::uintptr_t ip);
+
+    /// Parks every other thread of the process in a handler on a free real-time signal in
+    /// [SIGRTMIN + offset, SIGRTMAX] while `fn` runs, and remaps their instruction pointers
+    /// through `maps` once `fn` succeeded. The contract is the one threads::linux_signal_stop
+    /// documents.
+    auto run(int                                        offset,
+             std::span<const threads::ip_map>           maps,
+             function_ref<std::expected<void, error>()> fn,
+             const options                             &o) -> std::expected<void, error>;
+} // namespace shng::detail::freeze

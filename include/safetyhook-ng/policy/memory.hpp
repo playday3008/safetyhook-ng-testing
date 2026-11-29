@@ -55,6 +55,10 @@ namespace shng::memory {
 
 #ifdef SHNG_OS_WINDOWS
 #    include <safetyhook-ng/policy/memory_windows.hpp>
-#elifdef SHNG_OS_LINUX
+#else
+#    include <safetyhook-ng/policy/memory_posix.hpp>
+#endif
+
+#ifdef SHNG_OS_LINUX
 #    include <safetyhook-ng/policy/memory_linux.hpp>
 #endif

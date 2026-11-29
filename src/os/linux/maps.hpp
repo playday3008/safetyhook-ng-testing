@@ -5,27 +5,13 @@
 #include <algorithm>
 #include <bit>
 #include <expected>
-#include <sys/mman.h>
 
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/os.hpp>
 
-namespace shng::detail {
-    /// PROT_* bits for an access set.
-    constexpr auto to_prot(os::access a) noexcept -> int {
-        int prot = PROT_NONE;
-        if (os::has(a, os::access::read)) {
-            prot |= PROT_READ;
-        }
-        if (os::has(a, os::access::write)) {
-            prot |= PROT_WRITE;
-        }
-        if (os::has(a, os::access::execute)) {
-            prot |= PROT_EXEC;
-        }
-        return prot;
-    }
+#include "os/posix/regions.hpp"
 
+namespace shng::detail {
     /// The highest address the library uses on AArch64 Linux, given the end of the highest
     /// mapping of the process (0 if none is known): a user address space of the next power of
     /// two at or above that end, at most 48 bits, less a page. TASK_SIZE is a power of two set
@@ -59,15 +45,17 @@ namespace shng::detail::maps {
     inline constexpr sources k_smaps {.self   = "/proc/self/smaps",
                                       .thread = "/proc/thread-self/smaps"};
 
-    /// Describes the mapping that contains `address`, merged with neighbouring mappings that
-    /// touch it and share its protection, or the gap around `address` as a free region.
-    /// Streams the maps file through a stack buffer and never touches the heap.
+    /// Calls `fn` for each mapping listed in the maps file `from` until it returns false.
+    /// Streams the file through a stack buffer and never touches the heap.
+    auto for_each_mapping(const sources &from, regions::mapping_fn fn)
+        -> std::expected<void, error>;
+
+    /// regions::find over the maps file `from`.
     auto find(std::uintptr_t address, const sources &from = k_maps)
         -> std::expected<os::region, error>;
 
-    /// The end of the highest mapping of the process, or 0 if it lists none. Reads the maps
-    /// file as find() does.
-    auto highest_end() -> std::expected<std::uintptr_t, error>;
+    /// regions::highest_end, which reads k_maps.
+    using regions::highest_end;
 
     /// Whether the mapping that contains an address has the AArch64 BTI guard (PROT_BTI, listed
     /// as `bt` in the VmFlags of /proc/<pid>/smaps), and the end of the run of touching mappings
