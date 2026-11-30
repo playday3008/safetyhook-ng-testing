@@ -333,9 +333,9 @@ namespace shng::test {
         }
     };
 
-#ifdef __GLIBC__
-    /// SA_RESTORER, which glibc's sigaction adds to every action it installs, SIG_DFL included,
-    /// so a restored default reads back with it set.
+#ifdef __linux__
+    /// SA_RESTORER, which glibc's and musl's sigaction add to every action they install, SIG_DFL
+    /// included, on the architectures that have it, so a restored default reads back with it set.
     inline constexpr int k_sa_restorer = 0x04000000;
 #else
     inline constexpr int k_sa_restorer = 0;

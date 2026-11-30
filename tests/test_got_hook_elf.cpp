@@ -22,6 +22,13 @@
 namespace {
     using namespace shng;
 
+#if defined(__linux__) && !defined(__GLIBC__)
+    // musl's loader binds every PLT slot at load time and ignores -z lazy and RTLD_LAZY.
+    constexpr bool k_lazy_binding = false;
+#else
+    constexpr bool k_lazy_binding = true;
+#endif
+
     auto fake_getpid() -> pid_t {
         return 4242;
     }
@@ -113,8 +120,9 @@ TEST_CASE("lazy slot original does not re-resolve over the hook", "[got]") {
     const auto   prot  = prot_of(slot);
     const pid_t  ppid  = real_ppid();
     const auto   faked = reinterpret_cast<std::uintptr_t>(&fake_getppid);
-    // Nothing has called getppid through this library yet, so the slot still points at its PLT.
-    REQUIRE(stub != real);
+    // Nothing has called getppid through this library yet, so with lazy binding the slot still
+    // points at its PLT.
+    REQUIRE((stub != real) == k_lazy_binding);
 
     {
         auto hook = got_hook<pid_t()>::create(*base, "getppid", &fake_getppid);
@@ -167,7 +175,7 @@ TEST_CASE("lazy slot of an RTLD_LOCAL module resolves through its dependencies",
     REQUIRE(found->count == 1);
     void **const slot = found->slots.at(0);
     const auto   stub = load(slot);
-    REQUIRE(stub != real);
+    REQUIRE((stub != real) == k_lazy_binding);
 
     {
         auto hook = got_hook<int()>::create(*base, "got_dep_value", &fake_value);
