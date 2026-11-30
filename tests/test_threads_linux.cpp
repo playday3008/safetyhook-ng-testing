@@ -13,6 +13,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <span>
+#include <string_view>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <thread>
@@ -66,6 +67,40 @@ namespace {
         ::close(fd);
         const char *paren = n > 0 ? std::strrchr(buf.data(), ')') : nullptr;
         return paren != nullptr && paren[1] == ' ' ? paren[2] : 0;
+    }
+
+    auto current_tid() -> pid_t {
+        return static_cast<pid_t>(syscall(SYS_gettid));
+    }
+
+    /// True if thread `tid` of this process has `sig` in the SigBlk mask of its status file.
+    auto blocks_signal(pid_t tid, int sig) -> bool {
+        std::array<char, 64> path {};
+        std::snprintf(path.data(), path.size(), "/proc/self/task/%d/status", static_cast<int>(tid));
+        const int fd = ::open(path.data(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            return false;
+        }
+        std::array<char, 4096> buf {};
+        const auto             n = ::read(fd, buf.data(), buf.size() - 1);
+        ::close(fd);
+        const std::string_view     text {buf.data(), n > 0 ? static_cast<std::size_t>(n) : 0};
+        constexpr std::string_view key = "\nSigBlk:";
+        const auto                 at  = text.find(key);
+        if (at == std::string_view::npos) {
+            return false;
+        }
+        std::uint64_t mask = 0;
+        for (const char c : text.substr(at + key.size())) {
+            if (c >= '0' && c <= '9') {
+                mask = (mask << 4U) | static_cast<std::uint64_t>(c - '0');
+            } else if (c >= 'a' && c <= 'f') {
+                mask = (mask << 4U) | static_cast<std::uint64_t>(c - 'a' + 10);
+            } else if (c != '\t' && c != ' ') {
+                break;
+            }
+        }
+        return sig >= 1 && sig <= 64 && ((mask >> static_cast<unsigned>(sig - 1)) & 1U) != 0;
     }
 
     /// A thread that cannot take the stop signal although signal_stop does not see it block
@@ -355,6 +390,39 @@ TEST_CASE("signal_stop goes on without a thread that keeps the signal blocked", 
     // The freeze waited only the settle grace for it, not the freeze timeout.
     CHECK(elapsed < 500ms);
     CHECK(still_spinning);
+    CHECK(code.as<int()>()() == 43);
+}
+
+TEST_CASE("signal_stop retries when a thread takes the signal and then blocks it", "[threads]") {
+    if (under_qemu()) {
+        SKIP("qemu-user shows its host signal mask, so a blocking guest thread is not seen");
+    }
+    const int sig = first_default_rt_signal();
+    REQUIRE(sig != 0);
+    // The first pass finds the waiter not blocking the signal, then its sigwaitinfo takes the
+    // signal, and it never reaches the handler. Only a fresh pass, which finds it blocking the
+    // signal, can go on without it.
+    sigwait_thread waiter(sig, &current_tid);
+    wait_for([&]() -> bool { return !blocks_signal(waiter.tid(), sig); });
+
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    options o;
+    o.freeze_timeout_ms = 1000;
+    const auto start    = std::chrono::steady_clock::now();
+    auto       h        = ret43_hook::create(code.as<int()>(), &seven, o);
+    const auto elapsed  = std::chrono::steady_clock::now() - start;
+    const bool hooked   = h.has_value() && code.as<int()>()() == 7;
+    if (h) {
+        h->reset();
+    }
+    waiter.stop();
+
+    INFO("error " << (h ? 0 : static_cast<int>(h.error().code)));
+    CHECK(waiter.taken() == 1);
+    CHECK(hooked);
+    // A retry costs settle graces and a back-off, not the freeze timeout.
+    CHECK(elapsed < 500ms);
     CHECK(code.as<int()>()() == 43);
 }
 

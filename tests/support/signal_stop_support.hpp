@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <expected>
+#include <pthread.h>
 #include <span>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -232,6 +233,78 @@ namespace shng::test {
             std::this_thread::yield();
         }
     }
+
+    /// The real-time signal signal_stop with offset 0 claims: the first from SIGRTMIN whose
+    /// action is SIG_DFL, or 0 if there is none.
+    inline auto first_default_rt_signal() -> int {
+        for (int sig = SIGRTMIN; sig <= SIGRTMAX; ++sig) {
+            struct sigaction sa {};
+            if (sigaction(sig, nullptr, &sa) == 0 && (sa.sa_flags & SA_SIGINFO) == 0 &&
+                sa.sa_handler == SIG_DFL) {
+                return sig;
+            }
+        }
+        return 0;
+    }
+
+    /// A thread that blocks `sig` and waits for it in sigwaitinfo. The kernel unblocks the
+    /// waited signal for the length of the wait, so a freeze lists the thread as not blocking it,
+    /// and then the wait, not the freeze's handler, takes the stop signal. From then on the thread
+    /// keeps the signal blocked until stopped.
+    class sigwait_thread {
+      public:
+        /// `self_tid` returns the calling thread's id as the freeze lists it.
+        sigwait_thread(int sig, pid_t (*self_tid)())
+            : sig_(sig),
+              thread_([this, self_tid]() -> void { run(self_tid); }) {
+            wait_for([&]() -> bool { return tid_.load() != 0; });
+        }
+        sigwait_thread(const sigwait_thread &)                     = delete;
+        auto operator=(const sigwait_thread &) -> sigwait_thread & = delete;
+        sigwait_thread(sigwait_thread &&)                          = delete;
+        auto operator=(sigwait_thread &&) -> sigwait_thread &      = delete;
+        ~sigwait_thread() { stop(); }
+
+        [[nodiscard]] auto tid() const -> pid_t { return tid_.load(); }
+
+        /// Instances of the signal the wait took that a freeze sent (SI_QUEUE).
+        [[nodiscard]] auto taken() const -> int { return taken_.load(); }
+
+        void stop() {
+            if (!thread_.joinable()) {
+                return;
+            }
+            stop_.store(true);
+            // Ends a wait that no freeze ended. Only a freeze sends the signal otherwise, and
+            // none runs while the test stops the thread.
+            if (taken_.load() == 0) {
+                pthread_kill(thread_.native_handle(), sig_);
+            }
+            thread_.join();
+        }
+
+      private:
+        void run(pid_t (*self_tid)()) {
+            sigset_t set;
+            sigemptyset(&set);
+            sigaddset(&set, sig_);
+            pthread_sigmask(SIG_BLOCK, &set, nullptr);
+            tid_.store(self_tid());
+            siginfo_t info {};
+            if (sigwaitinfo(&set, &info) == sig_ && info.si_code == SI_QUEUE) {
+                taken_.fetch_add(1);
+            }
+            while (!stop_.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds {1});
+            }
+        }
+
+        int                sig_;
+        std::atomic<pid_t> tid_ {0};
+        std::atomic<int>   taken_ {0};
+        std::atomic<bool>  stop_ {false};
+        std::thread        thread_;
+    };
 
     /// Raised by marking_memory while a write is in progress.
     inline constinit std::atomic<bool> g_writing {false};

@@ -41,6 +41,30 @@ namespace shng::detail::freeze {
         /// mask as soon as it is scheduled; the grace gives it time to do so.
         constexpr std::uint64_t k_block_grace_ms = 5;
 
+        /// How long a freeze that gave up a pass leaves every thread running before the next
+        /// pass, so a thread the last pass parked can do what another thread is waiting for.
+        constexpr std::uint64_t k_retry_backoff_ms = 2;
+
+        /// The grace a pass waits before it is given up for a slot that blocked the signal only
+        /// after it was sent it: k_block_grace_ms, doubled for every pass already given up, and
+        /// never more than `cap_ms`. A thread waiting for one the pass parked is let go by the
+        /// first retry, while one that is only slow to take the signal is waited for longer on
+        /// every pass, so slow delivery does not fail every pass until the deadline.
+        constexpr auto retry_grace_ms(std::uint32_t retries, std::uint64_t cap_ms)
+            -> std::uint64_t {
+            std::uint64_t grace = k_block_grace_ms;
+            for (std::uint32_t i = 0; i < retries && grace < cap_ms; ++i) {
+                grace *= 2;
+            }
+            return grace < cap_ms ? grace : cap_ms;
+        }
+        static_assert(retry_grace_ms(0, 1000) == 5);
+        static_assert(retry_grace_ms(1, 1000) == 10);
+        static_assert(retry_grace_ms(3, 1000) == 40);
+        static_assert(retry_grace_ms(8, 1000) == 1000);
+        static_assert(retry_grace_ms(0xFFFFFFFFU, 1000) == 1000);
+        static_assert(retry_grace_ms(0, 3) == 3);
+
         // Everything below is written only by the freeze lock owner, except where a handler is
         // named as a writer.
 
@@ -237,28 +261,48 @@ namespace shng::detail::freeze {
             return scan_result {.added = added, .complete = *complete};
         }
 
-        /// Waits until no slot is pending; false if `deadline` passes first, checked after every
-        /// slot once the pass has found one still waiting. Once every pending
-        /// slot read blocked when found and at every poll (g_blocked_before), it waits
-        /// k_block_grace_ms more (no longer than `deadline`), then moves those slots to
-        /// `blocked` and returns true. Their signal stays queued, so each parks once it
-        /// unblocks the signal while the freeze is open; the final SIG_IGN discards it
-        /// otherwise. A slot that blocks the signal only after it was sent it stays pending: a
-        /// thread under qemu-user that is taking the signal shows it blocked, and the signal
-        /// could reach it after the default action is back.
+        /// How an arrival wait ended.
+        enum class arrival : std::uint8_t {
+            /// No slot is pending, or the only ones left were blocked before they were sent the
+            /// signal and are now `blocked`.
+            settled,
+            /// `deadline` passed while a slot was still awaited.
+            timed_out,
+            /// Some slot blocked the signal only after it was sent it, and every pending slot has
+            /// it blocked; the pass has to be given up and started again.
+            retry,
+        };
+
+        /// Waits until no slot is pending, checking `deadline` after every slot once the pass
+        /// has found one still waiting. A pending slot whose thread has the signal blocked
+        /// cannot take it until it unblocks it. Once every pending slot is such a slot:
+        /// - if each of them read blocked when found and at every poll since (g_blocked_before),
+        ///   it waits k_block_grace_ms more (no longer than `deadline`), then moves them to
+        ///   `blocked` and returns `settled`. Their signal stays queued, so each
+        ///   parks once it unblocks the signal while the freeze is open; the final SIG_IGN
+        ///   discards it otherwise.
+        /// - if any of them blocked the signal only after it was sent it, it waits `retry_grace`
+        ///   more, then returns `retry` (`timed_out` at the deadline). Such a thread may be taking
+        ///   the signal (one under qemu-user that is taking it shows it blocked) or have taken it
+        ///   in sigwaitinfo, so this pass does not leave it behind; it may also be waiting for a
+        ///   thread this pass parked, which only a fresh pass lets go. A fresh pass that finds
+        ///   it still blocking the signal samples it as blocked when found, so the first rule
+        ///   applies to it there.
         // One poll loop over the slots with the grace state; splitting it would spread them.
         // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-        auto wait_arrivals(const session &f, std::uint64_t deadline) -> bool {
+        auto wait_arrivals(const session &f, std::uint64_t deadline, std::uint64_t retry_grace)
+            -> arrival {
             bool          settling = false;
-            std::uint64_t settle_end {};
+            std::uint64_t settle_start {};
             for (;;) {
-                bool waiting  = false;
-                bool blocking = false;
+                bool waiting       = false;
+                bool blocking      = false;
+                bool blocked_after = false;
                 begin_pass();
                 for (std::size_t i = 0; i < f.count; ++i) {
                     // A waiting slot fails the pass at the deadline, so the rest need no look.
                     if (waiting && now_ms() >= deadline) {
-                        return false;
+                        return arrival::timed_out;
                     }
                     // Index bounded by the loop or capacity guard.
                     // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
@@ -281,25 +325,42 @@ namespace shng::detail::freeze {
                         }
                     }
                     if (st == slot_state::pending) {
-                        if (g_blocked_before[i] && blocked(g_tids[i], f.sig)) {
-                            blocking = true;
-                        } else {
-                            g_blocked_before[i] = false;
-                            waiting             = true;
+                        if (g_blocked_before[i]) {
+                            if (blocked(g_tids[i], f.sig)) {
+                                blocking = true;
+                            } else {
+                                g_blocked_before[i] = false;
+                                waiting             = true;
+                            }
+                        } else if (!waiting) {
+                            // Once a slot is waiting the pass cannot settle, so the masks of
+                            // the slots after it need no reading.
+                            if (blocked(g_tids[i], f.sig)) {
+                                blocked_after = true;
+                            } else {
+                                waiting = true;
+                            }
                         }
                         // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                     }
                 }
-                if (!waiting && !blocking) {
-                    return true;
+                if (!waiting && !blocking && !blocked_after) {
+                    return arrival::settled;
                 }
                 const std::uint64_t now = now_ms();
                 if (waiting) {
                     settling = false;
                 } else if (!settling) {
-                    settling   = true;
-                    settle_end = now + k_block_grace_ms;
-                } else if (now >= settle_end || now >= deadline) {
+                    settling     = true;
+                    settle_start = now;
+                } else if (blocked_after) {
+                    if (now >= deadline) {
+                        return arrival::timed_out;
+                    }
+                    if (now - settle_start >= retry_grace) {
+                        return arrival::retry;
+                    }
+                } else if (now - settle_start >= k_block_grace_ms || now >= deadline) {
                     // No slot is waiting, so every pending one has g_blocked_before set.
                     for (std::size_t i = 0; i < f.count; ++i) {
                         slot_state st = slot_state::pending;
@@ -309,13 +370,59 @@ namespace shng::detail::freeze {
                                                             slot_state::blocked,
                                                             std::memory_order_relaxed);
                     }
-                    return true;
+                    return arrival::settled;
                 }
                 if (waiting && now >= deadline) {
-                    return false;
+                    return arrival::timed_out;
                 }
                 sched_yield();
             }
+        }
+
+        /// Starts a pass under a new generation, with no slots. No handler is inside the freeze:
+        /// the previous freeze or pass waited for all of them to leave.
+        void open_pass(session &f) {
+            f.gen   = ((g_state.load(std::memory_order_relaxed) >> 16) + 1) & 0xFFFFU;
+            f.count = 0;
+            g_apply.store(false, std::memory_order_relaxed);
+            std::atomic_ref<std::uint32_t> {g_release}.store(0, std::memory_order_relaxed);
+            g_state.store(f.gen << 16, std::memory_order_seq_cst);
+        }
+
+        /// Lets every parked thread go, closes the generation so no late signal joins it, and
+        /// waits for every handler that joined it to leave.
+        void release_pass() {
+            std::atomic_ref<std::uint32_t> {g_release}.store(1, std::memory_order_release);
+            wake_all(&g_release);
+
+            std::uint32_t s = g_state.load(std::memory_order_relaxed);
+            while (
+                !g_state.compare_exchange_weak(s,
+                                               ((((s >> 16) + 1) & 0xFFFFU) << 16) | (s & 0xFFFFU),
+                                               std::memory_order_acq_rel,
+                                               std::memory_order_relaxed)) {
+            }
+            while ((g_state.load(std::memory_order_acquire) & 0xFFFFU) != 0) {
+                sched_yield();
+            }
+        }
+
+        /// Sets SIG_IGN on `sig`, which discards every instance still pending, such as one
+        /// sent to a thread that blocks the signal, then installs `next` again. Returns false
+        /// if something other than the SIG_IGN was installed in between; that action is then
+        /// put back.
+        auto discard_pending(int sig, const struct sigaction &next) -> bool {
+            struct sigaction ignore {};
+            ignore.sa_handler = SIG_IGN;
+            sigemptyset(&ignore.sa_mask);
+            sigaction(sig, &ignore, nullptr);
+            struct sigaction was {};
+            sigaction(sig, &next, &was);
+            if ((was.sa_flags & SA_SIGINFO) == 0 && was.sa_handler == SIG_IGN) {
+                return true;
+            }
+            sigaction(sig, &was, nullptr);
+            return false;
         }
 
         /// Signals other than the ones a fault or a debugger raises synchronously, which must
@@ -380,33 +487,46 @@ namespace shng::detail::freeze {
             return make_error(errc::thread_freeze_failed);
         }
 
-        session f {.sig   = sig,
-                   .gen   = ((g_state.load(std::memory_order_relaxed) >> 16) + 1) & 0xFFFFU,
-                   .pid   = posix::self_pid(),
-                   .self  = self(),
-                   .uid   = getuid(),
-                   .count = 0};
+        session f {.sig = sig, .pid = posix::self_pid(), .self = self(), .uid = getuid()};
         g_maps      = maps.data();
         g_map_count = maps.size();
-        g_apply.store(false, std::memory_order_relaxed);
-        std::atomic_ref<std::uint32_t> {g_release}.store(0, std::memory_order_relaxed);
-        // No handler is inside: the previous freeze waited for all of them.
-        g_state.store(f.gen << 16, std::memory_order_seq_cst);
+        open_pass(f);
 
         // Parked threads cannot start new ones, so a complete pass that finds none ends the
         // freeze. A thread left blocked after the grace can, and its new thread starts with
         // nothing pending; that is part of the risk the policy documents for it.
         std::expected<void, error> result {};
-        bool                       frozen = false;
+        bool                       frozen  = false;
+        bool                       owned   = true;
+        std::uint32_t              retries = 0;
         for (;;) {
             const auto scan = signal_new_threads(f, deadline);
             if (!scan) {
                 result = std::unexpected {scan.error()};
                 break;
             }
-            if (!wait_arrivals(f, deadline)) {
+            const arrival a =
+                wait_arrivals(f, deadline, retry_grace_ms(retries, o.freeze_timeout_ms));
+            if (a == arrival::timed_out) {
                 result = make_error(errc::thread_freeze_failed);
                 break;
+            }
+            if (a == arrival::retry) {
+                // Nothing is frozen from here to the next pass. The discard keeps a signal of
+                // this pass from reaching a thread later; the generation check in on_signal
+                // covers one already being delivered.
+                release_pass();
+                if (!discard_pending(sig, ours)) {
+                    owned  = false;
+                    result = make_error(errc::thread_freeze_failed);
+                    break;
+                }
+                for (const std::uint64_t until = now_ms() + k_retry_backoff_ms; now_ms() < until;) {
+                    sched_yield();
+                }
+                ++retries;
+                open_pass(f);
+                continue;
             }
             if (scan->added == 0 && scan->complete) {
                 frozen = true;
@@ -423,27 +543,17 @@ namespace shng::detail::freeze {
             g_apply.store(result.has_value(), std::memory_order_relaxed);
         }
 
-        std::atomic_ref<std::uint32_t> {g_release}.store(1, std::memory_order_release);
-        wake_all(&g_release);
-
-        // Close the generation, then wait for every handler that joined it to leave.
-        std::uint32_t s = g_state.load(std::memory_order_relaxed);
-        while (!g_state.compare_exchange_weak(s,
-                                              ((((s >> 16) + 1) & 0xFFFFU) << 16) | (s & 0xFFFFU),
-                                              std::memory_order_acq_rel,
-                                              std::memory_order_relaxed)) {
-        }
-        while ((g_state.load(std::memory_order_acquire) & 0xFFFFU) != 0) {
-            sched_yield();
-        }
+        release_pass();
 
         // SIG_IGN discards every instance still pending, such as one sent to a thread that
         // blocks the signal, which would otherwise hit the restored default action later.
-        struct sigaction ignore {};
-        ignore.sa_handler = SIG_IGN;
-        sigemptyset(&ignore.sa_mask);
-        sigaction(sig, &ignore, nullptr);
-        sigaction(sig, &old, nullptr);
+        if (owned) {
+            struct sigaction ignore {};
+            ignore.sa_handler = SIG_IGN;
+            sigemptyset(&ignore.sa_mask);
+            sigaction(sig, &ignore, nullptr);
+            sigaction(sig, &old, nullptr);
+        }
 
         g_maps      = nullptr;
         g_map_count = 0;

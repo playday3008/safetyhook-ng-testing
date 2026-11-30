@@ -358,6 +358,39 @@ TEST_CASE("signal_stop goes on without a thread that keeps the signal blocked", 
     CHECK(code.as<int()>()() == 43);
 }
 
+TEST_CASE("signal_stop retries when a thread takes the signal and then blocks it", "[threads]") {
+    const int sig = first_default_rt_signal();
+    REQUIRE(sig != 0);
+    // The first pass finds the waiter not blocking the signal, then its sigwaitinfo takes the
+    // signal, and it never reaches the handler. Only a fresh pass, which finds it blocking the
+    // signal, can go on without it.
+    sigwait_thread waiter(sig, &current_tid);
+    wait_for([&]() -> bool {
+        const auto r = thread_record(waiter.tid());
+        return r && sigismember(&r->ki_sigmask, sig) == 0;
+    });
+
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    options o;
+    o.freeze_timeout_ms = 1000;
+    const auto start    = std::chrono::steady_clock::now();
+    auto       h        = ret43_hook::create(code.as<int()>(), &seven, o);
+    const auto elapsed  = std::chrono::steady_clock::now() - start;
+    const bool hooked   = h.has_value() && code.as<int()>()() == 7;
+    if (h) {
+        h->reset();
+    }
+    waiter.stop();
+
+    INFO("error " << (h ? 0 : static_cast<int>(h.error().code)));
+    CHECK(waiter.taken() == 1);
+    CHECK(hooked);
+    // A retry costs settle graces and a back-off, not the freeze timeout.
+    CHECK(elapsed < 500ms);
+    CHECK(code.as<int()>()() == 43);
+}
+
 TEST_CASE("signal_stop freezes more threads than the kernel queues signals for", "[threads]") {
     // A thread-directed sigqueue fails with EAGAIN once this many queued signals of the process
     // are pending.
