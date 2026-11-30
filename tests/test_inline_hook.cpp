@@ -31,24 +31,21 @@
 #include "support/counting_threads.hpp"
 #include "support/sample_code.hpp"
 
-// ARM32 cannot create these hooks until the inline hook engine lands.
-#ifndef SHNG_ARCH_ARM32
+#if defined(_MSC_VER)
+#    define SHNG_TEST_NOINLINE __declspec(noinline)
+#elif defined(__clang__)
+#    define SHNG_TEST_NOINLINE [[gnu::noinline]]
+#else
+#    define SHNG_TEST_NOINLINE [[gnu::noipa]]
+#endif
 
+#if defined(SHNG_ARCH_X86)
 #    if defined(_MSC_VER)
-#        define SHNG_TEST_NOINLINE __declspec(noinline)
-#    elif defined(__clang__)
-#        define SHNG_TEST_NOINLINE [[gnu::noinline]]
+#        define SHNG_TEST_STDCALL __stdcall
 #    else
-#        define SHNG_TEST_NOINLINE [[gnu::noipa]]
+#        define SHNG_TEST_STDCALL __attribute__((stdcall))
 #    endif
-
-#    if defined(SHNG_ARCH_X86)
-#        if defined(_MSC_VER)
-#            define SHNG_TEST_STDCALL __stdcall
-#        else
-#            define SHNG_TEST_STDCALL __attribute__((stdcall))
-#        endif
-#    endif
+#endif
 
 namespace {
     using namespace shng;
@@ -162,7 +159,7 @@ namespace {
         }
     };
 
-#    if defined(SHNG_ARCH_X86)
+#if defined(SHNG_ARCH_X86)
     SHNG_TEST_NOINLINE auto SHNG_TEST_STDCALL triple(int x) -> int {
         g_sink = x;
         return x * 3;
@@ -176,7 +173,7 @@ namespace {
     auto SHNG_TEST_STDCALL triple_destination(int x) -> int {
         return g_triple_hook.original()(x) + 1;
     }
-#    endif
+#endif
 } // namespace
 
 TEST_CASE("hooks a compiled function", "[inline]") {
@@ -207,7 +204,7 @@ TEST_CASE("rel32 form installs", "[inline]") {
     CHECK(code.as<int()>()() == 43);
 }
 
-#    if defined(SHNG_ARCH_X64)
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM32)
 TEST_CASE("abs form installs", "[inline]") {
     using hook_t = inline_hook<int(), patched<patch::abs_only>>;
     auto code    = test::make_code(k_ret43);
@@ -216,12 +213,16 @@ TEST_CASE("abs form installs", "[inline]") {
     REQUIRE(h.has_value());
     slot<hook_t>::hook = std::move(*h);
     CHECK(slot<hook_t>::hook.form() == jump_form::abs_indirect);
+#    ifdef SHNG_ARCH_ARM32
+    CHECK(slot<hook_t>::hook.original_bytes().size() == 8);
+#    else
     CHECK(slot<hook_t>::hook.original_bytes().size() == 14);
+#    endif
     CHECK(code.as<int()>()() == 143);
     slot<hook_t>::hook.reset();
     CHECK(code.as<int()>()() == 43);
 }
-#    endif
+#endif
 
 TEST_CASE("every attempt is recorded", "[inline]") {
     using hook_t = inline_hook<int(), with_alloc<test_policies, always_fail_alloc>>;
@@ -231,15 +232,15 @@ TEST_CASE("every attempt is recorded", "[inline]") {
     REQUIRE_FALSE(h.has_value());
     const error &e = h.error();
     CHECK(e.code == errc::no_memory_in_range);
-#    if defined(SHNG_ARCH_X64)
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM32)
     REQUIRE(e.attempt_count == 2);
     CHECK(e.attempts[0].form == jump_form::rel32);
     CHECK(e.attempts[1].form == jump_form::abs_indirect);
     CHECK(e.attempts[1].code == errc::no_memory_in_range);
-#    else
+#else
     REQUIRE(e.attempt_count == 1);
     CHECK(e.attempts[0].form == jump_form::rel32);
-#    endif
+#endif
     CHECK(e.attempts[0].code == errc::no_memory_in_range);
     CHECK(bytes_at(code.address(), k_ret43.size()) == to_vector(k_ret43));
 }
@@ -269,7 +270,7 @@ TEST_CASE("enable failure is reported once and not as a form attempt", "[inline]
     CHECK(bytes_at(code.address(), k_ret43.size()) == to_vector(k_ret43));
 }
 
-#    if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
 TEST_CASE("hot patch over CC padding", "[inline]") {
     using hook_t = inline_hook<int(), patched<patch::hot_patch_first>>;
     constexpr std::array<std::uint8_t, 12>
@@ -362,9 +363,9 @@ TEST_CASE("hook over an internal branch into the stolen range runs", "[inline]")
     slot<hook_t>::hook.reset();
     CHECK(code.as<int()>()() == 1);
 }
-#    endif
+#endif
 
-#    if defined(SHNG_ARCH_X64)
+#if defined(SHNG_ARCH_X64)
 namespace {
     auto forty_three() -> int {
         return 43;
@@ -429,9 +430,9 @@ TEST_CASE("rip-relative target relocates", "[inline]") {
     CHECK(code.as<int()>()() == static_cast<int>(k_word) + 100);
     slot<hook_t>::hook.reset();
 }
-#    endif
+#endif
 
-#    if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
+#if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
 namespace {
     using test::a64;
     using test::words;
@@ -472,9 +473,9 @@ namespace {
         arena             region {mem.address(), mem.address(), mem.size()};
     };
 } // namespace
-#    endif
+#endif
 
-#    ifdef SHNG_ARCH_ARM64
+#ifdef SHNG_ARCH_ARM64
 namespace {
     constexpr std::uint32_t k_bti_jc    = 0xD503'24DFU;
     constexpr std::uint32_t k_ldr_x16_8 = 0x5800'0050U;
@@ -557,14 +558,14 @@ namespace {
     /// Remaps `code` read-execute with PROT_BTI, so an indirect branch into it that lands on no
     /// pad faults. False where there is no BTI: Windows, or a kernel or CPU without it.
     auto guard_bti([[maybe_unused]] const test::code_buffer &code) -> bool {
-#        ifdef SHNG_OS_LINUX
+#    ifdef SHNG_OS_LINUX
         constexpr int k_prot_bti = 0x10;
         return ::mprotect(reinterpret_cast<void *>(code.address()),
                           code.size(),
                           PROT_READ | PROT_EXEC | k_prot_bti) == 0;
-#        else
+#    else
         return false;
-#        endif
+#    endif
     }
 
     /// Hooks a function that starts with a landing pad and calls it through a function pointer
@@ -603,7 +604,7 @@ TEST_CASE("ARM64 hook keeps the landing pad of a BTI-guarded function", "[inline
     SECTION("PACIBSP, default memory policy") {
         check_pad_hook<rel32_policies>(k_pacibsp43, 2);
     }
-#        ifdef SHNG_OS_LINUX
+#    ifdef SHNG_OS_LINUX
     // Writes through /proc/self/mem leave the page protection, PROT_BTI included, untouched,
     // also under qemu-user.
     using mem_policies = with_memory<rel32_policies, memory::linux_proc_self_mem>;
@@ -616,7 +617,7 @@ TEST_CASE("ARM64 hook keeps the landing pad of a BTI-guarded function", "[inline
     SECTION("PACIBSP, proc_self_mem") {
         check_pad_hook<mem_policies>(k_pacibsp43, 2);
     }
-#        endif
+#    endif
 }
 
 TEST_CASE("ARM64 destination beyond B reach goes through a thunk", "[inline]") {
@@ -936,9 +937,9 @@ TEST_CASE("ARM64 has no hot patch and needs aligned targets", "[inline]") {
     }
     CHECK(bytes_at(code.address(), k_ret43.size()) == to_vector(k_ret43));
 }
-#    endif
+#endif
 
-#    ifdef SHNG_ARCH_RV64
+#ifdef SHNG_ARCH_RV64
 namespace {
     constexpr std::uint8_t k_t1 = 6;
     constexpr std::uint8_t k_t2 = 7;
@@ -1345,7 +1346,437 @@ TEST_CASE("RV64 scratch_register replaces t1", "[inline]") {
     }
     CHECK(bytes_at(code.address(), k_ret43.size()) == to_vector(k_ret43));
 }
-#    endif
+#endif
+
+#ifdef SHNG_ARCH_ARM32
+namespace {
+    using user_policies = with_alloc<test_policies, alloc::user>;
+
+    template<class P>
+    using user_patched = with_patch<user_policies, P>;
+
+    /// Beyond B (A32, +/-32 MiB) and B.W (T32, +/-16 MiB) reach.
+    constexpr std::uintptr_t k_far_distance = std::uintptr_t {64} << 20;
+
+    template<class Fn>
+    auto addr(Fn *f) -> std::uintptr_t {
+        return reinterpret_cast<std::uintptr_t>(f);
+    }
+
+    auto u16_at(std::uintptr_t address) -> std::uint16_t {
+        std::uint16_t h {};
+        std::memcpy(&h, reinterpret_cast<const void *>(address), sizeof(h));
+        return h;
+    }
+
+    auto u32_at(std::uintptr_t address) -> std::uint32_t {
+        std::uint32_t w {};
+        std::memcpy(&w, reinterpret_cast<const void *>(address), sizeof(w));
+        return w;
+    }
+
+    /// One hook object per hook type, for an `int(int)` original.
+    template<class Hook>
+    struct arg_slot {
+        static inline Hook hook;
+
+        static auto plus_100(int x) -> int { return hook.original()(x) + 100; }
+    };
+
+    /// An arena of arena::max_size bytes at least `distance` from `near`, for alloc::user.
+    struct placed_arena {
+        placed_arena(std::uintptr_t near, std::uintptr_t distance)
+            : mem(test::make_code_away(near, distance, {}, arena::max_size)) {}
+
+        [[nodiscard]] auto ok() const -> bool { return mem.address() != 0; }
+
+        test::code_buffer mem;
+        arena             region {mem.address(), mem.address(), mem.size()};
+    };
+
+    /// Little-endian bytes of A32 or literal words, or with `thumb` of T32 instructions: a unit
+    /// up to 0xFFFF is one halfword there, so a T32 literal word is given as two.
+    auto le(std::initializer_list<std::uint32_t> units, bool thumb) -> std::vector<std::uint8_t> {
+        std::vector<std::uint8_t> out;
+        for (const std::uint32_t u : units) {
+            const std::size_t n = thumb && u <= 0xFFFFU ? 2 : 4;
+            for (std::size_t b = 0; b < n; ++b) {
+                out.push_back(static_cast<std::uint8_t>(u >> (8 * b)));
+            }
+        }
+        return out;
+    }
+
+    /// A function in a code buffer, entered in the state its bytes are in.
+    struct state_code {
+        test::code_buffer         buf;
+        std::vector<std::uint8_t> bytes;
+        bool                      thumb {};
+
+        [[nodiscard]] auto entry() const -> std::uintptr_t {
+            return buf.address() | (thumb ? 1U : 0U);
+        }
+
+        template<class Fn>
+        [[nodiscard]] auto as() const -> Fn * {
+            return reinterpret_cast<Fn *>(entry());
+        }
+    };
+
+    auto make_state_code(std::vector<std::uint8_t> bytes, bool thumb) -> state_code {
+        state_code c {.buf = test::make_code(bytes), .bytes = std::move(bytes), .thumb = thumb};
+        REQUIRE(c.buf.address() != 0);
+        return c;
+    }
+
+    /// ldr r1, =1000; adr r2, <234>; ldr r2, [r2]; add r0, r1, r2; bx lr: 1234.
+    auto literal_adr_code(bool thumb) -> state_code {
+        if (thumb) {
+            // ldr r1, [pc, #16]; adr r2, #20; ldr r2, [r2]; adds r0, r1, r2; bx lr; nop x5;
+            // .word 1000; .word 234, as halfwords
+            return make_state_code(le({0x4904,
+                                       0xA205,
+                                       0x6812,
+                                       0x1888,
+                                       0x4770,
+                                       0xBF00,
+                                       0xBF00,
+                                       0xBF00,
+                                       0xBF00,
+                                       0xBF00,
+                                       1000,
+                                       0,
+                                       234,
+                                       0},
+                                      true),
+                                   true);
+        }
+        // ldr r1, [pc, #12]; adr r2, #12; ldr r2, [r2]; add r0, r1, r2; bx lr; .word 1000;
+        // .word 234
+        return make_state_code(
+            le({0xE59F'100C, 0xE28F'200C, 0xE592'2000, 0xE081'0002, 0xE12F'FF1E, 1000, 234}, false),
+            false);
+    }
+
+    /// cmp r0, #0; bne <7>; mov r0, #9; bx lr; mov r0, #7; bx lr: 9 for 0, else 7.
+    auto cond_code(bool thumb) -> state_code {
+        if (thumb) {
+            // cmp r0, #0; bne #2; movs r0, #9; bx lr; movs r0, #7; bx lr
+            return make_state_code(le({0x2800, 0xD101, 0x2009, 0x4770, 0x2007, 0x4770}, true),
+                                   true);
+        }
+        // cmp r0, #0; bne #4; mov r0, #9; bx lr; mov r0, #7; bx lr
+        return make_state_code(
+            le({0xE350'0000, 0x1A00'0001, 0xE3A0'0009, 0xE12F'FF1E, 0xE3A0'0007, 0xE12F'FF1E},
+               false),
+            false);
+    }
+
+    // Compiled targets and destinations in each state. They touch no global: position-
+    // independent code would reach one with `add rN, pc`, which reads pc as a register operand
+    // and so cannot be relocated.
+#    define SHNG_TEST_A32 [[gnu::target("arm")]]
+#    define SHNG_TEST_T32 [[gnu::target("thumb")]]
+
+    SHNG_TEST_A32 SHNG_TEST_NOINLINE auto a32_mul_add(int a, int b) -> int {
+        return (a * b) + a + b;
+    }
+
+    SHNG_TEST_T32 SHNG_TEST_NOINLINE auto t32_mul_add(int a, int b) -> int {
+        return (a * b) + a + b;
+    }
+
+    struct arm32_hot_only {
+        static constexpr std::array forms {jump_form::hot_patch};
+    };
+
+    using mul_add_fn   = int (*)(int, int);
+    using mul_add_hook = inline_hook<int(int, int), test_policies>;
+
+    template<int N>
+    struct state_slot {
+        static inline mul_add_hook hook;
+
+        SHNG_TEST_A32 static auto a32_minus(int a, int b) -> int {
+            return hook.original()(a, b) - 1000;
+        }
+
+        SHNG_TEST_T32 static auto t32_minus(int a, int b) -> int {
+            return hook.original()(a, b) - 1000;
+        }
+    };
+
+    // GCC gives a function with a target attribute its own function type, which mangles like
+    // the plain one, so a template over both would be defined twice. The pointers are cast to
+    // the plain type here, and only that type reaches a template.
+    auto a32_target() -> mul_add_fn {
+        return reinterpret_cast<mul_add_fn>(&a32_mul_add);
+    }
+
+    auto t32_target() -> mul_add_fn {
+        return reinterpret_cast<mul_add_fn>(&t32_mul_add);
+    }
+
+    template<int N>
+    auto a32_destination() -> mul_add_fn {
+        return reinterpret_cast<mul_add_fn>(&state_slot<N>::a32_minus);
+    }
+
+    template<int N>
+    auto t32_destination() -> mul_add_fn {
+        return reinterpret_cast<mul_add_fn>(&state_slot<N>::t32_minus);
+    }
+
+    template<int N>
+    void check_state_hook(mul_add_fn target, mul_add_fn destination) {
+        using s                = state_slot<N>;
+        volatile mul_add_fn fn = target;
+        REQUIRE(fn(2, 3) == 11);
+        auto h = mul_add_hook::create(target, destination);
+        REQUIRE(h.has_value());
+        s::hook = std::move(*h);
+        CHECK(s::hook.target() == addr(target));
+        // original() runs in the target's state.
+        CHECK((addr(s::hook.original()) & 1U) == (addr(target) & 1U));
+        CHECK(fn(2, 3) == 11 - 1000);
+        CHECK(s::hook.original()(2, 3) == 11);
+        s::hook.reset();
+        CHECK(fn(2, 3) == 11);
+    }
+} // namespace
+
+TEST_CASE("ARM32 hooks compiled functions in both states", "[inline]") {
+    // The attributes select the state, whatever the compiler defaults to.
+    REQUIRE((addr(a32_target()) & 1U) == 0);
+    REQUIRE((addr(t32_target()) & 1U) == 1);
+    REQUIRE((addr(a32_destination<0>()) & 1U) == 0);
+    REQUIRE((addr(t32_destination<0>()) & 1U) == 1);
+    SECTION("A32 target, A32 destination") {
+        check_state_hook<0>(a32_target(), a32_destination<0>());
+    }
+    SECTION("T32 target, T32 destination") {
+        check_state_hook<1>(t32_target(), t32_destination<1>());
+    }
+    SECTION("T32 target, A32 destination") {
+        check_state_hook<2>(t32_target(), a32_destination<2>());
+    }
+    SECTION("A32 target, T32 destination") {
+        check_state_hook<3>(a32_target(), t32_destination<3>());
+    }
+}
+
+TEST_CASE("ARM32 literal load and ADR in the stolen bytes", "[inline]") {
+    for (const bool thumb : {false, true}) {
+        CAPTURE(thumb);
+        const auto c  = literal_adr_code(thumb);
+        const auto fn = c.as<int()>();
+        REQUIRE(fn() == 1234);
+
+        const auto check = [&](auto &hook, std::size_t stolen) -> void {
+            CHECK(hook.original_bytes().size() == stolen);
+            CHECK((addr(hook.original()) & 1U) == (thumb ? 1U : 0U));
+            CHECK(fn() == 1334);
+            CHECK(hook.original()() == 1234);
+            hook.reset();
+            CHECK(bytes_at(c.buf.address(), c.bytes.size()) == c.bytes);
+            CHECK(fn() == 1234);
+        };
+
+        {
+            // A32 steals the LDR, T32 the LDR and the ADR.
+            using hook_t = inline_hook<int(), patched<patch::rel32_only>>;
+            auto h = hook_t::create(reinterpret_cast<void *>(c.entry()), &slot<hook_t>::plus_100);
+            REQUIRE(h.has_value());
+            slot<hook_t>::hook = std::move(*h);
+            check(slot<hook_t>::hook, 4);
+        }
+        {
+            // Both, with the trampoline out of every branch's reach.
+            using hook_t = inline_hook<int(), user_patched<patch::abs_only>>;
+            placed_arena far {c.buf.address(), k_far_distance};
+            if (!far.ok()) {
+                SKIP("no page could be mapped 64 MiB or more from the target");
+            }
+            auto h = hook_t::create(reinterpret_cast<void *>(c.entry()),
+                                    &slot<hook_t>::plus_100,
+                                    options {.user_arena = &far.region});
+            REQUIRE(h.has_value());
+            CHECK(addr(h->original()) >= far.mem.address());
+            slot<hook_t>::hook = std::move(*h);
+            check(slot<hook_t>::hook, 8);
+        }
+    }
+}
+
+// Catch2's assertion macros count as branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("ARM32 conditional branch in the stolen bytes", "[inline]") {
+    for (const bool thumb : {false, true}) {
+        CAPTURE(thumb);
+        const auto c  = cond_code(thumb);
+        const auto fn = c.as<int(int)>();
+        REQUIRE(fn(0) == 9);
+        REQUIRE(fn(1) == 7);
+
+        // Taken (1) and not taken (0), through the hook and through original().
+        const auto check = [&](auto &hook) -> void {
+            CHECK(fn(0) == 109);
+            CHECK(fn(1) == 107);
+            CHECK(hook.original()(0) == 9);
+            CHECK(hook.original()(1) == 7);
+            hook.reset();
+            CHECK(bytes_at(c.buf.address(), c.bytes.size()) == c.bytes);
+            CHECK(fn(0) == 9);
+            CHECK(fn(1) == 7);
+        };
+
+        {
+            using hook_t = inline_hook<int(int), patched<patch::rel32_only>>;
+            auto h       = hook_t::create(fn, &arg_slot<hook_t>::plus_100);
+            REQUIRE(h.has_value());
+            arg_slot<hook_t>::hook = std::move(*h);
+            check(arg_slot<hook_t>::hook);
+        }
+        {
+            // The relocated branch becomes an inverted branch over a load of pc.
+            using hook_t = inline_hook<int(int), user_patched<patch::abs_only>>;
+            placed_arena far {c.buf.address(), k_far_distance};
+            if (!far.ok()) {
+                SKIP("no page could be mapped 64 MiB or more from the target");
+            }
+            auto h = hook_t::create(fn,
+                                    &arg_slot<hook_t>::plus_100,
+                                    options {.user_arena = &far.region});
+            REQUIRE(h.has_value());
+            arg_slot<hook_t>::hook = std::move(*h);
+            check(arg_slot<hook_t>::hook);
+        }
+    }
+}
+
+TEST_CASE("ARM32 abs_only at a 2-mod-4 Thumb target", "[inline]") {
+    using hook_t = inline_hook<int(), patched<patch::abs_only>>;
+    // nop; then at +2: movs r0, #42; movs r1, #1; adds r0, r0, r1; nop; nop; bx lr
+    const auto c =
+        make_state_code(le({0xBF00, 0x202A, 0x2101, 0x1840, 0xBF00, 0xBF00, 0xBF00, 0x4770}, true),
+                        true);
+    const std::uintptr_t at     = c.buf.address() + 2;
+    const auto           fn     = reinterpret_cast<int (*)()>(at | 1U);
+    const auto           before = bytes_at(at, 14);
+    REQUIRE(fn() == 43);
+    auto h = hook_t::create(reinterpret_cast<void *>(at | 1U), &slot<hook_t>::plus_100);
+    REQUIRE(h.has_value());
+    slot<hook_t>::hook = std::move(*h);
+    auto &hook         = slot<hook_t>::hook;
+    CHECK(hook.form() == jump_form::abs_indirect);
+    REQUIRE(hook.original_bytes().size() == 10);
+    // nop; ldr.w pc, [pc]; .word destination, the literal word-aligned.
+    CHECK(u16_at(at) == 0xBF00U);
+    CHECK(u32_at(at + 2) == 0xF000'F8DFU);
+    CHECK(u32_at(at + 6) == addr(&slot<hook_t>::plus_100));
+    CHECK((addr(hook.original()) & 1U) == 1U);
+    CHECK(fn() == 143);
+    CHECK(hook.original()() == 43);
+    hook.reset();
+    CHECK(bytes_at(at, 14) == before);
+    CHECK(fn() == 43);
+}
+
+TEST_CASE("ARM32 with no memory in rel32 reach", "[inline]") {
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    placed_arena far {code.address(), k_far_distance};
+    if (!far.ok()) {
+        SKIP("no page could be mapped 64 MiB or more from the target");
+    }
+    const options o {.user_arena = &far.region};
+    SECTION("rel32 alone fails and leaves the target unchanged") {
+        using hook_t = inline_hook<int(), user_patched<patch::rel32_only>>;
+        const auto h = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100, o);
+        REQUIRE_FALSE(h.has_value());
+        CHECK(h.error().code == errc::no_memory_in_range);
+        REQUIRE(h.error().attempt_count == 1);
+        CHECK(h.error().attempts[0].form == jump_form::rel32);
+        CHECK(bytes_at(code.address(), k_ret43.size()) == to_vector(k_ret43));
+    }
+    SECTION("the default forms fall back to abs_indirect") {
+        using hook_t = inline_hook<int(), user_policies>;
+        auto h       = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100, o);
+        REQUIRE(h.has_value());
+        slot<hook_t>::hook = std::move(*h);
+        CHECK(slot<hook_t>::hook.form() == jump_form::abs_indirect);
+        CHECK(code.as<int()>()() == 143);
+        CHECK(slot<hook_t>::hook.original()() == 43);
+        slot<hook_t>::hook.reset();
+    }
+    CHECK(code.as<int()>()() == 43);
+}
+
+TEST_CASE("ARM32 trampoline allocation failure leaves a Thumb target unchanged", "[inline]") {
+    using hook_t = inline_hook<int(), with_alloc<test_policies, always_fail_alloc>>;
+    // movs r0, #42; movs r1, #1; adds r0, r0, r1; nop x3; bx lr
+    const auto c =
+        make_state_code(le({0x202A, 0x2101, 0x1840, 0xBF00, 0xBF00, 0xBF00, 0x4770}, true), true);
+    const auto h = hook_t::create(reinterpret_cast<void *>(c.entry()), &slot<hook_t>::plus_100);
+    REQUIRE_FALSE(h.has_value());
+    CHECK(h.error().code == errc::no_memory_in_range);
+    REQUIRE(h.error().attempt_count == 2);
+    CHECK(h.error().attempts[0].form == jump_form::rel32);
+    CHECK(h.error().attempts[1].form == jump_form::abs_indirect);
+    CHECK(bytes_at(c.buf.address(), c.bytes.size()) == c.bytes);
+    CHECK(c.as<int()>()() == 43);
+}
+
+namespace {
+    /// alloc::nearby, counting every allocate.
+    struct counting_alloc {
+        static inline int allocations = 0;
+
+        static auto allocate(std::size_t size, alloc::near_range range, const options &o)
+            -> std::expected<alloc::allocation, error> {
+            ++allocations;
+            return alloc::nearby::allocate(size, range, o);
+        }
+        static void free(const alloc::allocation &a) { alloc::nearby::free(a); }
+    };
+} // namespace
+
+TEST_CASE("ARM32 misaligned A32 destination rejected without allocating", "[inline]") {
+    using hook_t = inline_hook<int(), with_alloc<test_policies, counting_alloc>>;
+    // A32 mov r0, #2; bx lr; a 2-mod-4 address with bit 0 clear selects A32, which no
+    // interworking jump can enter there.
+    const auto dest = make_state_code(le({0xE3A0'0002, 0xE12F'FF1E}, false), false);
+    const auto bad  = reinterpret_cast<int (*)()>(dest.buf.address() + 2);
+    for (const bool thumb : {false, true}) {
+        CAPTURE(thumb);
+        const auto c                = thumb
+                                          ? make_state_code(
+                                                le({0x202A, 0x2101, 0x1840, 0xBF00, 0xBF00, 0xBF00, 0x4770}, true),
+                                                true)
+                                          : make_state_code(to_vector(k_ret43), false);
+        counting_alloc::allocations = 0;
+        const auto h                = hook_t::create(reinterpret_cast<void *>(c.entry()), bad);
+        REQUIRE_FALSE(h.has_value());
+        CHECK(h.error().code == errc::invalid_argument);
+        CHECK(counting_alloc::allocations == 0);
+        CHECK(bytes_at(c.buf.address(), c.bytes.size()) == c.bytes);
+        CHECK(c.as<int()>()() == 43);
+    }
+}
+
+TEST_CASE("ARM32 hot_patch is refused", "[inline]") {
+    STATIC_REQUIRE(patch::hot_patch_first::forms.size() == 2);
+    STATIC_REQUIRE(patch::hot_patch_first::forms[0] == jump_form::rel32);
+    STATIC_REQUIRE(patch::prefer_rel32::forms[1] == jump_form::abs_indirect);
+    using hook_t = inline_hook<int(), patched<arm32_hot_only>>;
+    auto code    = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    const auto h = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100);
+    REQUIRE_FALSE(h.has_value());
+    CHECK(h.error().code == errc::invalid_argument);
+    CHECK(bytes_at(code.address(), k_ret43.size()) == to_vector(k_ret43));
+}
+#endif
 
 TEST_CASE("start_disabled does not patch", "[inline]") {
     using hook_t = inline_hook<int(), test_policies>;
@@ -1426,19 +1857,22 @@ TEST_CASE("disable maps cover the trampoline jump back", "[inline]") {
     auto h = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100);
     REQUIRE(h.has_value());
     const auto entry = reinterpret_cast<std::uintptr_t>(h->original());
-    // rel32 steals `mov eax, 42` (ARM64: `mov w0, #42`; RV64: `li a0, 42; li a1, 1`), copied
-    // unchanged, so the jump back follows the copy. On ARM64 the copy comes after the `BTI jc`
-    // at the entry.
-#    ifdef SHNG_ARCH_ARM64
+    // rel32 steals `mov eax, 42` (ARM64: `mov w0, #42`; RV64: `li a0, 42; li a1, 1`; ARM32:
+    // `mov r0, #42`), copied unchanged, so the jump back follows the copy. On ARM64 the copy comes
+    // after the `BTI jc` at the entry.
+#ifdef SHNG_ARCH_ARM64
     constexpr std::size_t k_stolen = 4;
     constexpr std::size_t k_bti    = 4;
-#    elifdef SHNG_ARCH_RV64
+#elifdef SHNG_ARCH_RV64
     constexpr std::size_t k_stolen = 8;
     constexpr std::size_t k_bti    = 0;
-#    else
+#elifdef SHNG_ARCH_ARM32
+    constexpr std::size_t k_stolen = 4;
+    constexpr std::size_t k_bti    = 0;
+#else
     constexpr std::size_t k_stolen = 5;
     constexpr std::size_t k_bti    = 0;
-#    endif
+#endif
     const std::size_t stolen = h->original_bytes().size();
     REQUIRE(stolen == k_stolen);
     const std::uintptr_t copy = entry + k_bti;
@@ -1450,7 +1884,7 @@ TEST_CASE("disable maps cover the trampoline jump back", "[inline]") {
     h->reset();
 }
 
-#    if defined(SHNG_ARCH_X86)
+#if defined(SHNG_ARCH_X86)
 TEST_CASE("stdcall hook", "[inline]") {
     STATIC_REQUIRE(std::is_same_v<triple_hook::fn_type, int(SHNG_TEST_STDCALL *)(int)>);
     REQUIRE(g_triple(4) == 12);
@@ -1461,9 +1895,7 @@ TEST_CASE("stdcall hook", "[inline]") {
     g_triple_hook.reset();
     CHECK(g_triple(4) == 12);
 }
-#    endif
-
-#endif // SHNG_ARCH_ARM32
+#endif
 
 TEST_CASE("default policy pack satisfies policy_pack", "[inline]") {
     using test_policies = shng::with_threads<shng::default_policies, shng::threads::none>;

@@ -8,8 +8,8 @@
 #include <safetyhook-ng/config.hpp>
 
 namespace shng::test {
-    /// 32-bit instruction words (AArch64, or uncompressed RV64) as the little-endian bytes the
-    /// CPU fetches.
+    /// 32-bit instruction words (AArch64, A32, or uncompressed RV64) as the little-endian bytes
+    /// the CPU fetches.
     template<std::size_t N>
     constexpr auto words(const std::array<std::uint32_t, N> &w) -> std::array<std::uint8_t, N * 4> {
         std::array<std::uint8_t, N * 4> out {};
@@ -43,6 +43,11 @@ namespace shng::test {
                                               0x0000'0013,
                                               0x0000'0013,
                                               0x0000'8067});
+#elifdef SHNG_ARCH_ARM32
+    /// A32 mov r0, #42; mov r1, #1; add r0, r0, r1; nop; bx lr. 16 bytes before the bx, so
+    /// every jump form fits; the address of the buffer, bit 0 clear, runs it as A32.
+    inline constexpr auto k_ret43 =
+        words<5>({0xE3A0'002A, 0xE3A0'1001, 0xE080'0001, 0xE320'F000, 0xE12F'FF1E});
 #else
     /// mov eax, 42; mov ecx, 1; add eax, ecx; nop; nop; ret. 14 bytes before the ret, so every
     /// jump form fits, and the same bytes mean the same thing on x86 and x64.

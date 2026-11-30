@@ -23,6 +23,10 @@
 #elifdef SHNG_ARCH_RV64
 #    include "arch/rv64/inline_plan.hpp"
 #    include "engine/readable.hpp"
+#elifdef SHNG_ARCH_ARM32
+#    include "arch/arm32/inline_plan.hpp"
+#    include "arch/arm32/relocate.hpp"
+#    include "engine/readable.hpp"
 #endif
 
 namespace shng::detail {
@@ -331,15 +335,32 @@ namespace shng::detail {
         return rv64::plan(a, destination, trampoline);
     }
 #elifdef SHNG_ARCH_ARM32
-    // The ARM32 inline engine arrives in a later step; creation fails cleanly until then.
-    auto analyze_inline(std::uintptr_t target, jump_form, const options &, patch_site)
-        -> std::expected<inline_analysis, error> {
-        return make_error(errc::unsupported_instruction, target);
+    auto analyze_inline(std::uintptr_t target,
+                        jump_form      form,
+                        const options & /*o*/,
+                        patch_site /*site*/) -> std::expected<inline_analysis, error> {
+        if (target == 0) {
+            return make_error(errc::invalid_argument, target);
+        }
+        // Bit 0 selects the instruction set; the code starts at the address without it.
+        const std::uintptr_t                              at = target & ~std::uintptr_t {1};
+        std::array<std::uint8_t, arm32::k_analyze_window> window {};
+        const std::size_t                                 avail = readable(at, window.size());
+        std::memcpy(window.data(), reinterpret_cast<const void *>(at), avail);
+        return arm32::analyze(target, form, std::span {window}.first(avail));
     }
 
-    auto plan_inline(const inline_analysis &, std::uintptr_t destination, const alloc::allocation &)
-        -> std::expected<inline_plan, error> {
-        return make_error(errc::unsupported_instruction, destination);
+    auto plan_inline(const inline_analysis   &a,
+                     std::uintptr_t           destination,
+                     const alloc::allocation &trampoline) -> std::expected<inline_plan, error> {
+        // The literals the stolen loads read, as they are now: nothing is patched yet.
+        const auto window = arm32::literal_window_of(std::span {a.insns}.first(a.insn_count));
+        if (window.size != 0 && readable(window.address, window.size) != window.size) {
+            return make_error(errc::failed_to_query, window.address);
+        }
+        const std::span literals {reinterpret_cast<const std::uint8_t *>(window.address),
+                                  window.size};
+        return arm32::plan(a, destination, trampoline, literals);
     }
 #else
 #    error "safetyhook-ng: no inline hook engine for this architecture"

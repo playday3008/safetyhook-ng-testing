@@ -1,13 +1,26 @@
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
+#include <algorithm>
+#include <array>
 #include <bit>
+#include <charconv>
+#include <fstream>
+#include <string>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <safetyhook-ng/config.hpp>
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/os.hpp>
+
+#ifdef SHNG_OS_LINUX
+#    include "os/linux/maps.hpp"
+#endif
+#ifdef SHNG_ARCH_ARM32
+#    include "support/code_buffer.hpp"
+#endif
 
 namespace {
     using shng::os::access;
@@ -138,5 +151,82 @@ TEST_CASE("allocate_at refuses an occupied range and leaves it intact", "[os]") 
     REQUIRE(r->prot == (access::read | access::write));
     REQUIRE(*reinterpret_cast<volatile int *>(*mem) == 42);
     shng::os::free(*mem, page);
+}
+#endif
+
+#ifdef SHNG_OS_LINUX
+TEST_CASE("arm32 max_address rounds the highest mapping up to a GiB", "[os]") {
+    using shng::detail::arm32_max_address;
+    constexpr std::uint64_t k4  = 0x1000;
+    constexpr std::uint64_t k64 = 0x10000;
+    constexpr std::uint64_t gib = std::uint64_t {1} << 30;
+    constexpr std::uint64_t b32 = std::uint64_t {1} << 32;
+    // 3G/1G split: TASK_SIZE is 0xBF000000, the stack ends at or below it.
+    STATIC_REQUIRE(arm32_max_address(0xBEFF'E000, k4) == (3 * gib) - k4);
+    STATIC_REQUIRE(arm32_max_address(0xBF00'0000, k4) == (3 * gib) - k4);
+    // 2G/2G and 1G/3G splits.
+    STATIC_REQUIRE(arm32_max_address(0x7F00'0000, k4) == (2 * gib) - k4);
+    STATIC_REQUIRE(arm32_max_address(0x3F00'0000, k4) == gib - k4);
+    // qemu-user maps a 32-bit guest from 1 GiB up.
+    STATIC_REQUIRE(arm32_max_address(0x4097'B000, k4) == (2 * gib) - k4);
+    // An arm64 kernel: the stack ends at 4 GiB less a page, with 4 KiB or 64 KiB pages.
+    STATIC_REQUIRE(arm32_max_address(b32 - k4, k4) == b32 - k4);
+    STATIC_REQUIRE(arm32_max_address(b32 - k64, k64) == b32 - k64);
+    // Nothing known: the x86 value.
+    STATIC_REQUIRE(arm32_max_address(0, k4) == 0xFFFF'F000);
+}
+#endif
+
+#if defined(SHNG_OS_LINUX) && defined(SHNG_ARCH_ARM32)
+namespace {
+    auto hex(std::string_view s) -> std::uint64_t {
+        std::uint64_t v = 0;
+        const auto    r = std::from_chars(s.data(), s.data() + s.size(), v, 16);
+        REQUIRE(r.ec == std::errc {});
+        return v;
+    }
+} // namespace
+
+TEST_CASE("arm32 max_address follows the layout in /proc/self/maps", "[os]") {
+    std::ifstream maps {"/proc/self/maps"};
+    REQUIRE(maps.is_open());
+    std::uint64_t end = 0;
+    std::string   line;
+    while (std::getline(maps, line)) {
+        // "lo-hi perms offset dev inode [name]"
+        const std::string_view l {line};
+        const auto             dash  = l.find('-');
+        const auto             space = l.find(' ');
+        REQUIRE(dash < space);
+        const std::uint64_t lo = hex(l.substr(0, dash));
+        const std::uint64_t hi = hex(l.substr(dash + 1, space - dash - 1));
+        // The vectors page sits at 0xFFFF0000, above the stack: named on a kernel, unnamed under
+        // qemu-user.
+        if (l.ends_with("[vectors]") || lo == 0xFFFF'0000U) {
+            continue;
+        }
+        end = std::max(end, hi);
+    }
+    REQUIRE(end != 0);
+    const auto             &i     = shng::os::info();
+    constexpr std::uint64_t gib   = std::uint64_t {1} << 30;
+    const std::uint64_t     limit = std::min((end + gib - 1) / gib * gib, std::uint64_t {1} << 32);
+    CAPTURE(end);
+    CHECK(i.max_address == limit - i.page_size);
+    const int local = 0;
+    CHECK(addr(&local) < i.max_address);
+}
+
+TEST_CASE("arm32 flush_icache makes rewritten code run", "[os]") {
+    // mov r0, #1; bx lr, then mov r0, #2 over the mov.
+    constexpr std::array<std::uint8_t, 8> k_ret1 {0x01, 0x00, 0xA0, 0xE3, 0x1E, 0xFF, 0x2F, 0xE1};
+    constexpr std::array<std::uint8_t, 4> k_mov2 {0x02, 0x00, 0xA0, 0xE3};
+    auto                                  code = shng::test::make_code(k_ret1);
+    REQUIRE(code.address() != 0);
+    int (*volatile fn)() = code.as<int()>();
+    REQUIRE(fn() == 1);
+    std::memcpy(reinterpret_cast<void *>(code.address()), k_mov2.data(), k_mov2.size());
+    shng::os::flush_icache(code.address(), k_mov2.size());
+    CHECK(fn() == 2);
 }
 #endif

@@ -228,6 +228,45 @@ TEST_CASE("bound slot of an RTLD_LOCAL module calling its own export", "[got]") 
     ::dlclose(lib);
 }
 
+// RISC-V has no GLOB_DAT: its GOT slots take R_RISCV_64, as such data words do, so find_got
+// cannot tell them apart there.
+#ifndef SHNG_ARCH_RV64
+TEST_CASE("data words that point at the symbol are not GOT slots", "[got]") {
+    void *lib = ::dlopen(SHNG_TEST_GOT_DATA_LIB, RTLD_NOW | RTLD_LOCAL);
+    REQUIRE(lib != nullptr);
+    auto *const call    = reinterpret_cast<pid_t (*)()>(::dlsym(lib, "got_data_call"));
+    auto *const fn_word = static_cast<std::uintptr_t *>(::dlsym(lib, "got_data_fn"));
+    auto *const past    = static_cast<std::uintptr_t *>(::dlsym(lib, "got_data_past"));
+    REQUIRE(call != nullptr);
+    REQUIRE(fn_word != nullptr);
+    REQUIRE(past != nullptr);
+    const auto real = reinterpret_cast<std::uintptr_t>(::dlsym(RTLD_DEFAULT, "getpid"));
+    REQUIRE(*fn_word == real);
+    REQUIRE(*past == real + 1);
+
+    const auto base = elf::module_base(SHNG_TEST_GOT_DATA_NAME);
+    REQUIRE(base);
+    const auto found = elf::find_got(*base, "getpid");
+    REQUIRE(found);
+    for (std::size_t i = 0; i < found->count; ++i) {
+        CHECK(reinterpret_cast<std::uintptr_t>(found->slots.at(i)) !=
+              reinterpret_cast<std::uintptr_t>(fn_word));
+        CHECK(reinterpret_cast<std::uintptr_t>(found->slots.at(i)) !=
+              reinterpret_cast<std::uintptr_t>(past));
+    }
+    {
+        auto hook = got_hook<pid_t()>::create(*base, "getpid", &fake_getpid);
+        REQUIRE(hook);
+        CHECK(reinterpret_cast<std::uintptr_t>(hook->original()) == real);
+        CHECK(call() == 4242);
+        CHECK(*fn_word == real);
+        CHECK(*past == real + 1);
+    }
+    CHECK(call() == real_pid());
+    ::dlclose(lib);
+}
+#endif
+
 TEST_CASE("destination equal to the original is rejected", "[got]") {
     const auto exe = elf::module_base(nullptr);
     REQUIRE(exe);

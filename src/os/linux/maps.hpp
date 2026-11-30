@@ -26,6 +26,26 @@ namespace shng::detail {
         }
         return std::min(cap, std::bit_ceil(highest_end)) - page;
     }
+
+    /// Where an ARM kernel, the compat layer of an arm64 kernel and qemu-user map the vectors
+    /// page (the kuser helpers): at 0xFFFF0000, above the stack.
+    inline constexpr std::uintptr_t k_arm_vectors = 0xFFFF'0000U;
+
+    /// The highest address the library uses on ARM32 Linux, given the end of the highest
+    /// mapping of the process other than the vectors page (0 if none is known): that end
+    /// rounded up to a GiB, at most 4 GiB, less a page. TASK_SIZE follows the kernel's
+    /// VMSPLIT (3 GiB less the 16 MiB module area by default, or 2 GiB or 1 GiB less it) and
+    /// the stack is mapped just below it; under an arm64 kernel it is 4 GiB (less a page with
+    /// 4 KiB pages). With nothing known it is 4 GiB less a page, as on x86.
+    constexpr auto arm32_max_address(std::uint64_t highest_end, std::uint64_t page) noexcept
+        -> std::uint64_t {
+        constexpr std::uint64_t gib = std::uint64_t {1} << 30;
+        constexpr std::uint64_t cap = std::uint64_t {1} << 32;
+        if (highest_end == 0) {
+            return cap - page;
+        }
+        return std::min(cap, (highest_end + gib - 1) / gib * gib) - page;
+    }
 } // namespace shng::detail
 
 namespace shng::detail::maps {

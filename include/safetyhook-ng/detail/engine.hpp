@@ -39,7 +39,9 @@ namespace shng::detail {
         /// `target`). ARM64: 4 for rel32, 16 for abs_indirect, 4 more when the target is
         /// `PACIASP`/`PACIBSP`; after a `BTI c`/`j`/`jc` at the target they are counted from
         /// target + 4. RV64: 8 for rel32 with a scratch register, 4 without (`JAL x0`), and
-        /// rv64::abs_jump_size(target), 20 to 26, for abs_indirect.
+        /// rv64::abs_jump_size(target), 20 to 26, for abs_indirect. ARM32: 4 for rel32, 8 for
+        /// abs_indirect, 10 for it at a 2-mod-4 Thumb target; an IT block among the instructions
+        /// extends the stolen range to its end.
         std::size_t patch_size {};
         /// Where the trampoline must live so every rel32 (ARM64: imm26; RV64: AUIPC pair, or
         /// JAL without a scratch register) field in it and in the patch reaches.
@@ -125,6 +127,14 @@ namespace shng::detail {
     /// `AUIPC s, hi; JALR x0, lo(s)` to the destination or the thunk, or `JAL x0, destination`
     /// with no scratch register; abs_indirect is the absolute form through s. Stolen bytes past
     /// the patch are filled with NOP and, for an odd halfword, C.NOP.
+    ///
+    /// ARM32 trampoline layout (arm32::plan): `LDR pc` to `destination` in the target's state
+    /// only when rel32 is used and `destination` is beyond B/B.W reach of the target or in the
+    /// other state, then the relocated instructions (original_entry, with bit 0 set for a Thumb
+    /// target), the jump back to target + stolen (`B`/`B.W`, else `LDR pc` with bit 0 set for
+    /// Thumb), then the literal pool of the relocated loads. The rel32 patch is `B`/`B.W` to the
+    /// destination or the thunk; abs_indirect is `LDR pc` to the destination. Thumb stolen bytes
+    /// past the patch are filled with the 16-bit NOP.
     SHNG_API auto plan_inline(const inline_analysis   &a,
                               std::uintptr_t           destination,
                               const alloc::allocation &trampoline)

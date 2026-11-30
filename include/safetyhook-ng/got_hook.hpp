@@ -55,8 +55,11 @@ namespace shng::elf {
     /// module, a dynamic section or relocation table that is missing pieces or points outside
     /// the module, or a symbol no such relocation names, and with errc::not_enough_space if
     /// more than max_got_slots slots name it. The relocation types are R_X86_64_JUMP_SLOT and
-    /// GLOB_DAT (RELA) on x64, R_386_JMP_SLOT and GLOB_DAT (REL) on x86, and
-    /// R_AARCH64_JUMP_SLOT and GLOB_DAT (RELA) on ARM64.
+    /// GLOB_DAT (RELA) on x64, R_386_JMP_SLOT and GLOB_DAT (REL) on x86,
+    /// R_AARCH64_JUMP_SLOT and GLOB_DAT (RELA) on ARM64, and R_ARM_JUMP_SLOT and GLOB_DAT (REL)
+    /// on ARM32. Data words that hold the symbol's address through an absolute relocation
+    /// (R_ARM_ABS32 and the like: function pointer tables, an address plus an addend) are not
+    /// GOT slots and are left alone.
     SHNG_API auto find_got(std::uintptr_t module, std::string_view symbol)
         -> std::expected<got_slots, error>;
 } // namespace shng::elf

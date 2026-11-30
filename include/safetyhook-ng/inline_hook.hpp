@@ -50,6 +50,13 @@ namespace shng {
                 if (target == 0 || destination == 0) {
                     return make_error(errc::invalid_argument, target);
                 }
+#ifdef SHNG_ARCH_ARM32
+                // Bit 0 clear selects A32, which is word-aligned code; checked before any form
+                // allocates a trampoline.
+                if ((destination & 3U) == 2U) {
+                    return make_error(errc::invalid_argument, target);
+                }
+#endif
                 error total {};
                 for (const jump_form form : std::span<const jump_form> {P::patch::forms}) {
                     auto hook = create_form(form, target, destination, o);
@@ -264,6 +271,30 @@ namespace shng {
             /// instructions, so on a prologue of compressed ones it often fails with
             /// errc::not_enough_space. A target that is not 2-byte aligned fails with
             /// errc::invalid_argument.
+            ///
+            /// On ARM32, bit 0 of `target` selects its instruction set, as `&func` of a Thumb
+            /// function already has it set: the target is decoded and patched as T32 when it is set
+            /// and as A32 when it is clear (an A32 target must be 4-byte aligned, or creation fails
+            /// with errc::invalid_argument). `destination` carries its own state in bit 0; an A32
+            /// destination that is not 4-byte aligned fails with errc::invalid_argument before
+            /// anything is allocated. original() returns the trampoline with bit 0 set for a Thumb
+            /// target. Nothing generated clobbers a register, so allow_scratch_clobber and
+            /// scratch_register have no effect. rel32 patches the target with `B`/`B.W` straight to
+            /// `destination` when that is in reach and in the target's state, and otherwise to a
+            /// thunk at the start of the trampoline that loads `destination` into pc and so
+            /// interworks; the trampoline must then lie within +/-32 MiB (A32) or +/-16 MiB (T32)
+            /// of the target. abs_indirect loads `destination` into pc at the target and lets the
+            /// trampoline lie anywhere; the default patch::prefer_rel32 falls back to it when no
+            /// memory is in rel32 reach. original() returns to the target with `B`/`B.W` when it
+            /// reaches, else by loading pc. In T32, stolen bytes past the patch are filled with
+            /// 16-bit `NOP`s, and a stolen `IT` takes its whole block (up to four instructions)
+            /// with it, so the stolen range ends at the block's end. A target inside an IT block
+            /// cannot be recognised as one and is not supported, as a target in the middle of an
+            /// instruction is not. Stolen instructions that read pc as a register operand (for
+            /// example `add rN, pc` in position-independent code, or `TBB`/`TBH`), a pc-relative
+            /// one inside an IT block, and an `ADR` whose value lies in the stolen bytes fail
+            /// with errc::unsupported_instruction. Literal loads are copied into the trampoline
+            /// with the value the literal held at creation.
             [[nodiscard]] static auto
                 create(fn_type target, fn_type destination, const options &o = {})
                     -> std::expected<Derived, error> {

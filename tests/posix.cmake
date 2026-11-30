@@ -37,9 +37,13 @@ shng_got_test_library(safetyhook-ng.got_self_now
     "${CMAKE_CURRENT_LIST_DIR}/support/got_self_now_value.cpp")
 target_link_options(safetyhook-ng.got_self_now PRIVATE "LINKER:-z,now")
 
+# BIND_NOW, with data words that point at getpid next to its GOT slot.
+shng_got_test_library(safetyhook-ng.got_data "${CMAKE_CURRENT_LIST_DIR}/support/got_data_lib.cpp")
+target_link_options(safetyhook-ng.got_data PRIVATE "LINKER:-z,now")
+
 set(SHNG_GOT_TEST_LIBRARIES
     safetyhook-ng.got_lazy safetyhook-ng.got_dep safetyhook-ng.got_dep_user
-    safetyhook-ng.got_self_now)
+    safetyhook-ng.got_self_now safetyhook-ng.got_data)
 
 # A source property, so every test executable that compiles the file gets the paths.
 set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/test_got_hook_elf.cpp" APPEND PROPERTY
@@ -51,6 +55,8 @@ set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/test_got_hook_elf.cpp" APPEND PRO
         "SHNG_TEST_GOT_DEP_USER_NAME=\"$<TARGET_FILE_NAME:safetyhook-ng.got_dep_user>\""
         "SHNG_TEST_GOT_SELF_NOW_LIB=\"$<TARGET_FILE:safetyhook-ng.got_self_now>\""
         "SHNG_TEST_GOT_SELF_NOW_NAME=\"$<TARGET_FILE_NAME:safetyhook-ng.got_self_now>\""
+        "SHNG_TEST_GOT_DATA_LIB=\"$<TARGET_FILE:safetyhook-ng.got_data>\""
+        "SHNG_TEST_GOT_DATA_NAME=\"$<TARGET_FILE_NAME:safetyhook-ng.got_data>\""
 )
 add_dependencies(safetyhook-ng.tests ${SHNG_GOT_TEST_LIBRARIES})
 

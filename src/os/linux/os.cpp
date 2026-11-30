@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include <algorithm>
 #include <expected>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -47,9 +48,18 @@ namespace shng::os {
 #elifdef SHNG_ARCH_X86
             const std::uintptr_t top = 0xFFFFF000;
 #elifdef SHNG_ARCH_ARM32
-            // TASK_SIZE is 3 GiB by default and 4 GiB under an arm64 kernel; the 4 GiB value is
-            // a bound every process stays under, and a mapping above the real limit just fails.
-            const std::uintptr_t top = 0xFFFFF000;
+            // TASK_SIZE depends on the kernel's split; read off the highest mapping like ARM64,
+            // passing over the vectors page that sits above it.
+            std::uintptr_t end = 0;
+            const auto     walk =
+                detail::regions::for_each_mapping([&](const detail::regions::mapping &m) -> bool {
+                    if (m.base != detail::k_arm_vectors) {
+                        end = std::max(end, m.end);
+                    }
+                    return true;
+                });
+            const auto top =
+                static_cast<std::uintptr_t>(detail::arm32_max_address(walk ? end : 0, page));
 #else
 #    error "safetyhook-ng: no address space limit for this architecture"
 #endif
@@ -83,6 +93,44 @@ namespace shng::os {
         }
         return address;
     }
+
+#ifdef SHNG_ARCH_ARM32
+    // The ARM private cacheflush system call, made directly rather than through libgcc's or
+    // compiler-rt's __clear_cache. An ARM kernel runs v7_coherent_user_range
+    // (arch/arm/mm/cache-v7.S): DCCMVAU and ICIMVAU per line, which the multiprocessing
+    // extensions broadcast to the inner shareable domain, so every core sees the new code. An
+    // arm64 kernel runs it through compat_arm_syscall as caches_clean_inval_user_pou, whose DC
+    // CVAU and IC IVAU ARMv8 broadcasts the same way.
+    void flush_icache(std::uintptr_t address, std::size_t size) {
+        // __ARM_NR_BASE + 2, part of the kernel ABI.
+        constexpr std::uintptr_t k_cacheflush = 0x0F'0002;
+#    ifdef __ARM_NR_cacheflush
+        static_assert(__ARM_NR_cacheflush == k_cacheflush);
+#    endif
+        // The number travels in r7, the range and flags (0) in r0-r2 and the result comes back
+        // in r0; the kernel preserves every other register. r7 is the frame pointer in Thumb
+        // code, so it is parked in r12 around the trap instead of being named as an operand.
+        // NOLINTBEGIN(misc-const-correctness)
+        register std::uintptr_t r0 __asm__("r0") = address;
+        register std::uintptr_t r1 __asm__("r1") = address + size;
+        register std::uintptr_t r2 __asm__("r2") = 0;
+        // NOLINTEND(misc-const-correctness)
+        __asm__ __volatile__("mov r12, r7\n\t"
+                             "mov r7, %[nr]\n\t"
+                             "svc #0\n\t"
+                             "mov r7, r12"
+                             : "+r"(r0)
+                             : [nr] "r"(k_cacheflush), "r"(r1), "r"(r2)
+                             : "r12", "memory");
+        if (r0 != 0) {
+            // A seccomp filter that denies it. User mode has no instruction-cache maintenance
+            // on ARMv7, so the most this core can do is complete the writes and refetch.
+            __asm__ __volatile__("dsb ish\n\t"
+                                 "isb" ::
+                                     : "memory");
+        }
+    }
+#endif
 
 #ifdef SHNG_ARCH_RV64
     // A local FENCE.I would not reach harts running other threads of the process, frozen or not;
