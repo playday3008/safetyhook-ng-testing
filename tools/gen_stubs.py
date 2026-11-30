@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Assemble the mid-hook stubs and write src/arch/<arch>/stubs/mid_stubs.inc.
 
-There is one output per architecture family: x86 (four stubs, one per ABI) and arm64 (one
-AAPCS64 stub for Linux and Windows). Each stub is assembled with clang's integrated assembler,
-checked for relocations (a stub is copied to arbitrary memory, so it must have none), and its
-.text is extracted as raw bytes. The patch slots are found by scanning for marker bytes, each of
-which must occur exactly once. The CTX_* layout constants declared in each .S are emitted
-alongside, so the tests can check them against the C++ context types.
+There is one output per architecture family: x86 (four stubs, one per ABI), arm64 (one AAPCS64
+stub for Linux and Windows) and rv64 (one LP64D stub for Linux and FreeBSD). Each stub is
+assembled with clang's integrated assembler, checked for relocations (a stub is copied to
+arbitrary memory, so it must have none), and its .text is extracted as raw bytes. The patch
+slots are found by scanning for marker bytes, each of which must occur exactly once. The CTX_*
+layout constants declared in each .S are emitted alongside, so the tests can check them against
+the C++ context types.
 
 Usage: python3 -I tools/gen_stubs.py [--check]
 
@@ -48,11 +49,21 @@ ARM64_MARKERS: list[tuple[str, bytes]] = [
 ]
 
 
+# The 64-bit literals, then the 0x44444444 word that becomes the direct `JAL x0, resume`.
+RV64_MARKERS: list[tuple[str, bytes]] = [
+    ("callback", repeated(0x11, 8)),
+    ("user", repeated(0x22, 8)),
+    ("resume", repeated(0x33, 8)),
+    ("resume_jal", repeated(0x44, 4)),
+]
+
+
 @dataclass(frozen=True)
 class StubSpec:
     name: str
     triple: str
     markers: list[tuple[str, bytes]]
+    flags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -86,6 +97,12 @@ STUB_SETS: list[StubSet] = [
         "A mid-hook stub blob, its 64-bit literal slots and the word that becomes `B resume`.",
         # Windows and Linux share the stub; the ELF triple only picks the object format.
         [StubSpec("aapcs64", "aarch64-linux-gnu", ARM64_MARKERS)],
+    ),
+    StubSet(
+        "rv64",
+        "A mid-hook stub blob, its 64-bit literal slots and the word that becomes `JAL x0, resume`.",
+        # Linux and FreeBSD share the stub. RV64GC, so the stub may use compressed instructions.
+        [StubSpec("lp64d", "riscv64-linux-gnu", RV64_MARKERS, ("-march=rv64gc",))],
     ),
 ]
 
@@ -179,7 +196,7 @@ def build_stub(stub_dir: Path, spec: StubSpec, clang: str, objcopy: str, tmp: st
     source = stub_dir / f"mid_{name}.S"
     obj_path = Path(tmp) / f"mid_{name}.o"
     text_path = Path(tmp) / f"mid_{name}.bin"
-    run([clang, "-c", f"--target={triple}", "-x", "assembler", str(source), "-o", str(obj_path)])
+    run([clang, "-c", f"--target={triple}", *spec.flags, "-x", "assembler", str(source), "-o", str(obj_path)])
 
     relocs = relocation_sections(obj_path.read_bytes())
     if relocs:

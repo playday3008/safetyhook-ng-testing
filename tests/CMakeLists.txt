@@ -24,6 +24,7 @@ add_executable(safetyhook-ng.tests
     test_policy_concepts.cpp
     test_rv64_inline_plan.cpp
     test_rv64_relocate.cpp
+    test_rv64_stubs.cpp
     test_umbrella.cpp
     test_vmt_hook.cpp
     test_vmt_rtti.cpp
@@ -88,10 +89,7 @@ add_test(NAME isolated.set_heap_after_use COMMAND safetyhook-ng.tests "[isolated
 add_test(NAME isolated.alloc_free_no_heap COMMAND safetyhook-ng.tests "[isolated_alloc]")
 add_test(NAME isolated.decoder_heap COMMAND safetyhook-ng.tests "[isolated_decode]")
 add_test(NAME isolated.vtable_block COMMAND safetyhook-ng.tests "[isolated_vmt]")
-# RV64 has no mid hooks until Task 6, so its tests are compiled out.
-if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64$")
-    add_test(NAME isolated.mid_hook_box COMMAND safetyhook-ng.tests "[isolated_mid]")
-endif()
+add_test(NAME isolated.mid_hook_box COMMAND safetyhook-ng.tests "[isolated_mid]")
 
 # Header-only consumers must build without exceptions and RTTI, the way the library does.
 add_executable(safetyhook-ng.noexcept-consumer consumer/noexcept_consumer.cpp)

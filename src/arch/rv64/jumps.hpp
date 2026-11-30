@@ -27,6 +27,9 @@ namespace shng::detail::rv64 {
     inline constexpr std::uint8_t k_t3 = 28;
     inline constexpr std::uint8_t k_t6 = 31;
 
+    /// `JAL` reaches [-1 MiB, +1 MiB).
+    inline constexpr std::uintptr_t k_jal_reach = std::uintptr_t {1} << 20;
+
     /// The longest `encode_abs_jump` sequence: 20 bytes of code and literal plus 6 of padding.
     inline constexpr std::size_t k_abs_jump_max = 26;
 

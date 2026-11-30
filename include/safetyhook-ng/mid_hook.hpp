@@ -29,23 +29,27 @@ namespace shng {
 
     namespace detail {
         /// Copies the native mid-hook stub to `stub.write`, patches its callback, user and resume
-        /// slots there (on ARM64 also the `B resume` it continues with when ctx.pc is unchanged)
-        /// and flushes the instruction cache at `stub.exec`. Fails with errc::not_enough_space if
-        /// `stub` is smaller than the stub, with errc::invalid_argument for a null allocation,
-        /// callback or resume address, and on ARM64 with errc::ip_relative_out_of_range if
-        /// `resume` is out of B reach of the stub.
+        /// slots there (on ARM64 also the `B resume`, on RV64 the `JAL x0, resume`, it continues
+        /// with when ctx.pc is unchanged) and flushes the instruction cache at `stub.exec`. Fails
+        /// with errc::not_enough_space if `stub` is smaller than the stub, with
+        /// errc::invalid_argument for a null allocation, callback or resume address, and on ARM64
+        /// and RV64 with errc::ip_relative_out_of_range if `resume` is out of B (JAL) reach of
+        /// the stub.
         SHNG_API auto build_mid_stub(const alloc::allocation &stub,
                                      mid_user_fn              fn,
                                      void                    *user,
                                      std::uintptr_t           resume) -> std::expected<void, error>;
 
         /// Bytes allocated for a stub; at least the largest native stub (SysV x64, 574 bytes;
-        /// AAPCS64 is 400).
+        /// AAPCS64 is 400, RV64 LP64D 368).
         inline constexpr std::size_t k_mid_stub_alloc = 576;
 
 #ifdef SHNG_ARCH_ARM64
         /// `B` reaches [-128 MiB, +128 MiB).
         inline constexpr std::uintptr_t k_mid_b_reach = std::uintptr_t {1} << 27;
+#elifdef SHNG_ARCH_RV64
+        /// `JAL` reaches [-1 MiB, +1 MiB).
+        inline constexpr std::uintptr_t k_mid_jal_reach = std::uintptr_t {1} << 20;
 #endif
     } // namespace detail
 
@@ -55,8 +59,8 @@ namespace shng {
     ///
     /// The target is overwritten with an inline-hook jump (5 bytes for rel32, 14 for the x64
     /// absolute form, 4 on ARM64: placed after a BTI pad, or 8 for `BTI c; B` over a PACIASP or
-    /// PACIBSP) that must be covered by whole instructions before the function ends, as for
-    /// inline_hook.
+    /// PACIBSP; on RV64 4, or 8 with options::scratch_register) that must be covered by whole
+    /// instructions before the function ends, as for inline_hook.
     ///
     /// On x86/x64 the stub saves and restores the general-purpose registers, flags and
     /// xmm0-xmm15 (xmm0-xmm7 on x86). It does not save the upper halves of YMM/ZMM registers,
@@ -78,6 +82,26 @@ namespace shng {
     /// resumes at the trampoline, so nothing is clobbered; if the callback changed ctx.pc, x16 is
     /// clobbered (it holds the new pc, reached through `BR x16`). ctx.sp is the entry sp and
     /// writing it has no effect; x18 is passed through like any other register. See arm64::context.
+    ///
+    /// On RV64 (Linux and FreeBSD) a mid hook targets an arbitrary address, where no register is
+    /// known dead, so by default the patch is `JAL x0, stub` (4 bytes, jump_form::rel32,
+    /// nothing clobbered) and the stub and its trampoline are allocated within +/-1 MiB of the
+    /// target. Free memory that close is often unavailable; then the allocator's error
+    /// (errc::no_memory_in_range for alloc::nearby and alloc::pool) is returned and the target
+    /// is left untouched. Setting options::scratch_register to a register dead at the target and
+    /// after the stolen instructions lets the patch and the trampoline's jump back go through it
+    /// (`AUIPC r, hi; JALR x0, lo(r)`, 8 bytes, +/-2 GiB), clobbering only that register; without
+    /// it, stolen instructions whose relocation needs a register fail with
+    /// errc::ip_relative_out_of_range, and jump_form::abs_indirect fails with that error too. The
+    /// trampoline is kept within JAL reach of the stub. The stub builds its frame directly below
+    /// the entry sp (the psABI has no red zone and keeps sp 16-byte aligned throughout a
+    /// function, so a target where code has sp misaligned is not supported). It saves and
+    /// restores x1-x31, f0-f31 (as 64-bit values) and fcsr; gp and tp are passed through and never
+    /// changed by the stub. It does not save the vector (RVV) state. With ctx.pc unchanged, every
+    /// register is restored and a direct `JAL x0` resumes at the trampoline, so nothing is
+    /// clobbered; if the callback changed ctx.pc, t1 is clobbered (it holds the new pc, reached
+    /// through `JALR x0, 0(t1)`). ctx.sp is the entry sp and writing it has no effect. See
+    /// rv64::context.
     ///
     /// The Win64 and Windows ARM64 stubs have no unwind information: stack walks through the
     /// callback stop at the stub, and an exception (SEH or C++) must not propagate out of the
@@ -250,8 +274,8 @@ namespace shng {
         }
 
         /// Where the trampoline may go for a stub at `stub`. On ARM64 the stub resumes into it
-        /// with a direct B, so it must also lie in B reach of the stub; the x86 stubs resume
-        /// through an absolute address.
+        /// with a direct B and on RV64 with `JAL x0`, so it must also lie in B (JAL) reach of the
+        /// stub; the x86 stubs resume through an absolute address.
         static auto trampoline_range_for([[maybe_unused]] const alloc::allocation &stub,
                                          [[maybe_unused]] std::size_t              trampoline_size)
             -> alloc::near_range {
@@ -259,6 +283,10 @@ namespace shng {
             return alloc::range_around(stub.exec,
                                        stub.exec + detail::k_mid_stub_alloc,
                                        detail::k_mid_b_reach - trampoline_size);
+#elifdef SHNG_ARCH_RV64
+            return alloc::range_around(stub.exec,
+                                       stub.exec + detail::k_mid_stub_alloc,
+                                       detail::k_mid_jal_reach - trampoline_size);
 #else
             return alloc::anywhere;
 #endif
