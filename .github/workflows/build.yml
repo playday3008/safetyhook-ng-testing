@@ -227,6 +227,53 @@ jobs:
       - name: Test Debug
         run: ctest --preset linux-x64-clang-module-debug
 
+  linux-rv64:
+    name: Linux RV64 (${{ matrix.preset }} ${{ matrix.config }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { preset: linux-rv64-gcc, config: debug }
+          - { preset: linux-rv64-gcc, config: release }
+          - { preset: linux-rv64-clang, config: debug }
+          - { preset: linux-rv64-clang, config: release }
+          - { preset: linux-rv64-musl-gcc, config: debug }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-qemu-action@v4.4.0
+        with:
+          platforms: riscv64
+
+      # The riscv64 image builds and runs the preset natively under the qemu-user binfmt handler.
+      - name: Build and test
+        run: tools/rv64-container.sh ${{ matrix.preset }} ${{ matrix.config }}
+
+  linux-musl:
+    name: Linux musl (${{ matrix.preset }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [linux-x64-musl-gcc, linux-x64-musl-clang]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build and test Release
+        run: tools/musl-container.sh ${{ matrix.preset }} release
+
+      - name: Build and test Debug
+        run: tools/musl-container.sh ${{ matrix.preset }} debug
+
   windows:
     name: Windows (${{ matrix.preset }})
     runs-on: windows-2025-vs2026
@@ -278,7 +325,7 @@ jobs:
   freebsd:
     name: FreeBSD ${{ matrix.release }} ${{ matrix.arch }}
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ matrix.arch == 'aarch64' && 180 || 45 }}
+    timeout-minutes: ${{ matrix.arch == 'amd64' && 45 || 180 }}
     strategy:
       fail-fast: false
       matrix:
@@ -286,6 +333,7 @@ jobs:
           - { release: '14.5', arch: amd64 }
           - { release: '15.1', arch: amd64 }
           - { release: '15.1', arch: aarch64 }
+          - { release: '15.1', arch: riscv64 }
     steps:
       - uses: actions/checkout@v7
 
@@ -354,3 +402,45 @@ jobs:
             cmake --build --preset freebsd-arm64-clang-release
             ctest --preset freebsd-arm64-clang-release -R 'memory|threads' -E "^threads\.freebsd\$|$slow"
             "$tests/Release/safetyhook-ng.tests" "[threads]~\"$slow\""
+
+      - uses: ./.github/actions/setup-llvm
+        if: matrix.arch == 'riscv64'
+        with:
+          llvm-version: ${{ env.LLVM_VERSION }}
+          extra-tools: clang clang++ ld.lld
+
+      # Building in the TCG guest would take hours, so riscv64 cross-builds here against the
+      # release's base system. The guest gets the workspace at the same path, which the GOT tests'
+      # absolute module paths and the build tree's runpath rely on.
+      - name: Cross-build for riscv64
+        if: matrix.arch == 'riscv64'
+        run: |
+          tools/freebsd-vm.sh riscv64 --sysroot
+          cmake --preset freebsd-rv64-clang
+          cmake --build --preset freebsd-rv64-clang-debug
+          cmake --build --preset freebsd-rv64-clang-release
+          # The guest only runs the tests; objects and static libraries would only slow the sync.
+          find build/freebsd-rv64-clang \( -name '*.o' -o -name '*.a' \) -delete
+
+      # Emulated guest CPU starvation makes the signal_stop test case below fail, not the code under
+      # test, so it is left out of both ctest runs and the threads.freebsd aggregate runs without it.
+      # The amd64 jobs run it.
+      - name: Test on riscv64
+        if: matrix.arch == 'riscv64'
+        uses: vmactions/freebsd-vm@v1.6.0
+        with:
+          release: ${{ matrix.release }}
+          arch: ${{ matrix.arch }}
+          usesh: true
+          copyback: false
+          prepare: |
+            pkg install -y cmake-core
+            mount | grep -q ' on /proc ' || mount -t procfs proc /proc
+          run: |
+            set -e
+            slow='signal_stop freezes more threads than the kernel queues signals for'
+            build=build/freebsd-rv64-clang
+            ctest --test-dir "$build" -C Debug --output-on-failure --no-tests=error -E "^threads\.freebsd\$|$slow"
+            "$build/tests/Debug/safetyhook-ng.tests" "[threads]~\"$slow\""
+            ctest --test-dir "$build" -C Release --output-on-failure --no-tests=error -R 'memory|threads' -E "^threads\.freebsd\$|$slow"
+            "$build/tests/Release/safetyhook-ng.tests" "[threads]~\"$slow\""

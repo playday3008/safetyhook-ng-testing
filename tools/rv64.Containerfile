@@ -2,5 +2,5 @@
 # tools/rv64-container.sh.
 FROM docker.io/library/debian:trixie
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        cmake ninja-build g++ clang lld llvm git python3 ca-certificates \
+        cmake ninja-build g++ clang clang-tools lld llvm git python3 ca-certificates \
     && rm -rf /var/lib/apt/lists/*

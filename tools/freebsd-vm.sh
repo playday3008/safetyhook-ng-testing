@@ -4,6 +4,7 @@
 #   tools/freebsd-vm.sh <amd64|aarch64> <preset> [debug|release] [ctest-args...]
 #   tools/freebsd-vm.sh riscv64 <preset> [debug|release] [catch-args...]
 #   tools/freebsd-vm.sh <amd64|aarch64|riscv64> --stop
+#   tools/freebsd-vm.sh riscv64 --sysroot
 #
 # amd64 and aarch64 build natively in the guest and run ctest there. They boot the cloud-init
 # image, which provisions itself on first boot.
@@ -13,7 +14,8 @@
 # freebsd-rv64 toolchain file against a sysroot taken from the release's base.txz, then copies
 # the test executables into the guest and runs them without cmake: with catch-args, the test
 # binary with those arguments only; without, the whole test binary, then each add_test
-# aggregate's command line. The EDK2 RISC-V firmware is taken from SHNG_EDK2_RISCV_CODE and
+# aggregate's command line. With --sysroot, it only fetches the sysroot the freebsd-rv64 toolchain
+# file expects, and boots nothing. The EDK2 RISC-V firmware is taken from SHNG_EDK2_RISCV_CODE and
 # SHNG_EDK2_RISCV_VARS when both are set, else from the first known location that has it.
 #
 # The release images, the sysroot, the disk overlay, the firmware copies, the ssh key and the
@@ -29,6 +31,7 @@ usage() {
     echo "usage: $0 <amd64|aarch64> <preset> [debug|release] [ctest-args...]" >&2
     echo "       $0 riscv64 <preset> [debug|release] [catch-args...]" >&2
     echo "       $0 <amd64|aarch64|riscv64> --stop" >&2
+    echo "       $0 riscv64 --sysroot" >&2
     exit 2
 }
 
@@ -537,6 +540,11 @@ run_cross() {
 if [[ $1 == --stop ]]; then
     [[ $# -eq 1 ]] || usage
     stop_vm
+    exit 0
+fi
+if [[ $1 == --sysroot ]]; then
+    [[ $# -eq 1 && $arch == riscv64 ]] || usage
+    fetch_sysroot
     exit 0
 fi
 

@@ -63,6 +63,13 @@ export namespace shng::arm64 {
 } // namespace shng::arm64
 #endif
 
+#ifdef SHNG_ARCH_RV64
+export namespace shng::rv64 {
+    using shng::rv64::context;
+    using shng::rv64::freg;
+} // namespace shng::rv64
+#endif
+
 #if defined(SHNG_OS_LINUX) || defined(SHNG_OS_FREEBSD)
 export namespace shng {
     using shng::got_hook;
@@ -154,7 +161,7 @@ export namespace shng::threads {
 } // namespace shng::threads
 
 export namespace shng::patch {
-#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
     using shng::patch::abs_only;
 #endif
     using shng::patch::hot_patch_first;

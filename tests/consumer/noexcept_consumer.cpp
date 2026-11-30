@@ -76,6 +76,14 @@ namespace {
         if (!ab) {
             return false;
         }
+#elifdef SHNG_ARCH_RV64
+        // The absolute form, which on RV64 goes through t1 at an entry and needs no opt-in.
+        auto ab = shng::inline_hook<
+            int(int, int),
+            shng::with_patch<custom_policies, shng::patch::abs_only>>::create(target, &add_hooked);
+        if (!ab) {
+            return false;
+        }
 #endif
         return vm.has_value() && mh.has_value() && mc.has_value() && mu.has_value() &&
                ph.has_value() && cs.has_value();
