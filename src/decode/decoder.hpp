@@ -63,4 +63,9 @@ namespace shng::detail::decode {
 #else
 #    error "unsupported architecture"
 #endif
+
+    /// The ARM32 instruction set at `address`: Thumb when bit 0 is set.
+    constexpr auto isa_for(std::uintptr_t address) -> isa {
+        return (address & 1U) != 0 ? isa::thumb : isa::arm;
+    }
 } // namespace shng::detail::decode

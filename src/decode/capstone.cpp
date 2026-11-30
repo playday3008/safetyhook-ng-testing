@@ -105,7 +105,11 @@ namespace shng::detail::decode {
 #    error "an RV64 build needs a Capstone with the RISC-V module"
 #endif
 
-#if defined(SHNG_CAPSTONE_AARCH64) || defined(SHNG_CAPSTONE_RISCV)
+#if defined(SHNG_ARCH_ARM32) && !defined(SHNG_CAPSTONE_ARM32)
+#    error "an ARM32 build needs a Capstone with the ARM module"
+#endif
+
+#if defined(SHNG_CAPSTONE_AARCH64) || defined(SHNG_CAPSTONE_RISCV) || defined(SHNG_CAPSTONE_ARM32)
         /// Sign-extends the low `bits` of `v`.
         constexpr auto sext(std::uint32_t v, unsigned bits) -> std::int64_t {
             const std::uint64_t sign = 1ULL << (bits - 1);
@@ -343,6 +347,281 @@ namespace shng::detail::decode {
             }
         }
 #endif
+
+#ifdef SHNG_CAPSTONE_ARM32
+        constexpr std::uint8_t cond_al = 14;
+        constexpr std::uint8_t reg_pc  = 15;
+
+        /// A pc-relative literal: `base` is the pc value the instruction reads.
+        auto set_literal(insn          &out,
+                         std::uintptr_t base,
+                         bool           add,
+                         std::uint32_t  imm,
+                         std::uint8_t   reg,
+                         std::uint8_t   size) -> void {
+            out.kind         = kind::pc_rel_load;
+            out.target       = add ? base + imm : base - imm;
+            out.reg          = reg;
+            out.literal_size = size;
+        }
+
+        /// VLDR (literal) in its A32 word form; T32 matches with cond = 1110.
+        auto classify_vldr(std::uint32_t w, std::uintptr_t base, insn &out) -> bool {
+            if ((w & 0x0F3F'0E00U) != 0x0D1F'0A00U && (w & 0x0F3F'0F00U) != 0x0D1F'0900U) {
+                return false;
+            }
+            const bool          add  = field(w, 23, 1) != 0;
+            const std::uint32_t d    = field(w, 22, 1);
+            const std::uint32_t vd   = field(w, 12, 4);
+            const std::uint32_t imm8 = field(w, 0, 8);
+            if (field(w, 8, 4) == 0x9) { // .16: Sd, imm8 * 2
+                set_literal(out, base, add, imm8 * 2, static_cast<std::uint8_t>((vd << 1) | d), 2);
+            } else if (field(w, 8, 1) != 0) { // .64: D(d:vd)
+                set_literal(out, base, add, imm8 * 4, static_cast<std::uint8_t>((d << 4) | vd), 8);
+            } else { // .32: S(vd:d)
+                set_literal(out, base, add, imm8 * 4, static_cast<std::uint8_t>((vd << 1) | d), 4);
+            }
+            out.simd_literal = true;
+            return true;
+        }
+
+        // Like classify_aarch64, these sort an encoding Capstone accepted, from its bits; they
+        // return false for an instruction that is none of the pc-relative or return forms.
+        // NOLINTNEXTLINE(readability-function-cognitive-complexity)
+        auto classify_a32(std::uint32_t w, std::uintptr_t address, insn &out) -> bool {
+            const std::uintptr_t pc  = address + 8;
+            const bool           al  = out.cond == cond_al;
+            const bool           add = field(w, 23, 1) != 0;
+            const auto           rt  = static_cast<std::uint8_t>(field(w, 12, 4));
+
+            // The unconditional space (cond = 1111) reuses the conditional opcodes below.
+            if (field(w, 28, 4) == 0xF) {
+                if ((w & 0xFE00'0000U) == 0xFA00'0000U) {
+                    // BLX imm: always to Thumb, H selects the halfword.
+                    out.kind                = kind::rel_call;
+                    const std::uint32_t imm = (field(w, 0, 24) << 2) | (field(w, 24, 1) << 1);
+                    out.target              = add_offset(pc, sext(imm, 26)) | 1U;
+                } else if ((w & 0xFF3F'F000U) == 0xF51F'F000U ||
+                           (w & 0xFF7F'F000U) == 0xF45F'F000U) {
+                    set_literal(out, pc, add, field(w, 0, 12), 0, 0); // PLD, PLDW, PLI
+                } else {
+                    return false;
+                }
+                return true;
+            }
+            if (classify_vldr(w, pc, out)) {
+                return true;
+            }
+
+            if ((w & 0x0E00'0000U) == 0x0A00'0000U) {
+                const bool link = field(w, 24, 1) != 0;
+                if (link) {
+                    out.kind = kind::rel_call;
+                } else {
+                    out.kind = al ? kind::rel_jump : kind::cond_jump;
+                }
+                out.target    = add_offset(pc, sext(field(w, 0, 24), 24) * 4);
+                out.ends_flow = out.kind == kind::rel_jump;
+            } else if ((w & 0x0F7F'0000U) == 0x051F'0000U || (w & 0x0F7F'0000U) == 0x055F'0000U) {
+                const bool byte = field(w, 22, 1) != 0; // LDR, LDRB
+                set_literal(out, pc, add, field(w, 0, 12), rt, byte ? 1 : 4);
+                out.ends_flow = !byte && rt == reg_pc && al;
+            } else if ((w & 0x0F7F'0090U) == 0x015F'0090U && field(w, 5, 2) != 0) {
+                // LDRH (op2 01), LDRSB (10), LDRSH (11)
+                const std::uint32_t imm = (field(w, 8, 4) << 4) | field(w, 0, 4);
+                set_literal(out, pc, add, imm, rt, field(w, 5, 2) == 2 ? 1 : 2);
+            } else if ((w & 0x0F7F'00F0U) == 0x014F'00D0U) {
+                const std::uint32_t imm = (field(w, 8, 4) << 4) | field(w, 0, 4); // LDRD
+                set_literal(out, pc, add, imm, rt, 8);
+            } else if ((w & 0x0FFF'0000U) == 0x028F'0000U || (w & 0x0FFF'0000U) == 0x024F'0000U) {
+                // ADR: ADD/SUB rd, pc, #ARMExpandImm(imm12) without S.
+                const std::uint32_t imm =
+                    std::rotr(field(w, 0, 8), static_cast<int>(field(w, 8, 4) * 2));
+                out.kind      = kind::pc_rel_addr;
+                out.target    = field(w, 23, 1) != 0 ? pc + imm : pc - imm;
+                out.reg       = rt;
+                out.ends_flow = rt == reg_pc && al;
+            } else if ((w & 0x0FFF'FFFFU) == 0x012F'FF1EU || // BX lr
+                       (w & 0x0FFF'8000U) == 0x08BD'8000U || // LDMIA sp!, {..., pc}
+                       (w & 0x0FFF'FFFFU) == 0x049D'F004U || // LDR pc, [sp], #4
+                       (w & 0x0FEF'FFFFU) == 0x01A0'F00EU) { // MOV{S} pc, lr
+                out.kind      = kind::ret;
+                out.ends_flow = al;
+            } else {
+                return false;
+            }
+            return true;
+        }
+
+        auto classify_t16(std::uint32_t h, std::uintptr_t address, insn &out) -> bool {
+            const std::uintptr_t pc      = address + 4;
+            const std::uintptr_t aligned = pc & ~static_cast<std::uintptr_t>(3);
+            const auto           r8      = static_cast<std::uint8_t>(field(h, 8, 3));
+
+            if ((h & 0xF000U) == 0xD000U && field(h, 8, 4) < 0xE) {
+                out.kind   = kind::cond_jump;
+                out.target = add_offset(pc, sext(field(h, 0, 8), 8) * 2);
+                out.cond   = static_cast<std::uint8_t>(field(h, 8, 4));
+            } else if ((h & 0xF800U) == 0xE000U) {
+                out.kind      = kind::rel_jump;
+                out.target    = add_offset(pc, sext(field(h, 0, 11), 11) * 2);
+                out.ends_flow = true;
+            } else if ((h & 0xF500U) == 0xB100U) {
+                // CBZ/CBNZ: i:imm5:0, forward only.
+                out.kind   = kind::cond_jump;
+                out.target = pc + ((field(h, 9, 1) << 6) | (field(h, 3, 5) << 1));
+                out.reg    = static_cast<std::uint8_t>(field(h, 0, 3));
+            } else if ((h & 0xF800U) == 0x4800U) {
+                set_literal(out, aligned, true, field(h, 0, 8) * 4, r8, 4);
+            } else if ((h & 0xF800U) == 0xA000U) {
+                out.kind   = kind::pc_rel_addr;
+                out.target = aligned + (field(h, 0, 8) << 2);
+                out.reg    = r8;
+            } else if ((h & 0xFF00U) == 0xBF00U && field(h, 0, 4) != 0) {
+                // IT: the lowest set bit of the mask ends the block.
+                out.it_mask = static_cast<std::uint8_t>(4 - std::countr_zero(field(h, 0, 4)));
+            } else if (h == 0x4770U || (h & 0xFF00U) == 0xBD00U || h == 0x46F7U) {
+                out.kind      = kind::ret; // BX lr, POP {..., pc}, MOV pc, lr
+                out.ends_flow = true;
+            } else {
+                return false;
+            }
+            return true;
+        }
+
+        // NOLINTNEXTLINE(readability-function-cognitive-complexity)
+        auto classify_t32(std::uint32_t raw, std::uintptr_t address, insn &out) -> bool {
+            const std::uint32_t  hw1     = field(raw, 0, 16);
+            const std::uint32_t  hw2     = field(raw, 16, 16);
+            const std::uintptr_t pc      = address + 4;
+            const std::uintptr_t aligned = pc & ~static_cast<std::uintptr_t>(3);
+            const bool           add     = field(hw1, 7, 1) != 0;
+            const auto           rt      = static_cast<std::uint8_t>(field(hw2, 12, 4));
+
+            // VLDR is 1110 1101 in T32; 1111 1101 is LDC2, which Capstone decodes for p9.
+            if ((hw1 & 0xF000U) == 0xE000U && classify_vldr((hw1 << 16) | hw2, aligned, out)) {
+                return true;
+            }
+            if ((hw1 & 0xF800U) == 0xF000U && (hw2 & 0x8000U) != 0) {
+                const std::uint32_t s  = field(hw1, 10, 1);
+                const std::uint32_t j1 = field(hw2, 13, 1);
+                const std::uint32_t j2 = field(hw2, 11, 1);
+                // S:I1:I2:imm10 with I = NOT(J XOR S), shared by T4, BL and BLX.
+                const std::uint32_t hi = (s << 12) | ((~(j1 ^ s) & 1U) << 11) |
+                                         ((~(j2 ^ s) & 1U) << 10) | field(hw1, 0, 10);
+                if ((hw2 & 0xD000U) == 0x8000U && field(hw1, 6, 4) < 0xE) {
+                    // B<c> T3: S:J2:J1:imm6:imm11:0
+                    const std::uint32_t imm = (s << 20) | (j2 << 19) | (j1 << 18) |
+                                              (field(hw1, 0, 6) << 12) | (field(hw2, 0, 11) << 1);
+                    out.kind                = kind::cond_jump;
+                    out.target              = add_offset(pc, sext(imm, 21));
+                    out.cond                = static_cast<std::uint8_t>(field(hw1, 6, 4));
+                } else if ((hw2 & 0xD000U) == 0x9000U) {
+                    out.kind      = kind::rel_jump;
+                    out.target    = add_offset(pc, sext((hi << 12) | (field(hw2, 0, 11) << 1), 25));
+                    out.ends_flow = true;
+                } else if ((hw2 & 0xD000U) == 0xD000U) {
+                    out.kind   = kind::rel_call; // BL stays in Thumb
+                    out.target = add_offset(pc, sext((hi << 12) | (field(hw2, 0, 11) << 1), 25)) |
+                                 1U;
+                } else if ((hw2 & 0xD001U) == 0xC000U) {
+                    out.kind = kind::rel_call; // BLX imm switches to A32
+                    out.target =
+                        add_offset(aligned, sext((hi << 12) | (field(hw2, 1, 10) << 2), 25));
+                } else {
+                    return false;
+                }
+            } else if ((hw1 & 0xFE1FU) == 0xF81FU && field(hw1, 5, 2) != 3) {
+                // LDR{S}{B,H} (literal); with Rt = pc the byte forms are PLD and PLI, and the
+                // halfword forms are unallocated hints that Capstone does not decode.
+                const std::uint32_t size = field(hw1, 5, 2);
+                const bool          sign = field(hw1, 8, 1) != 0;
+                const bool          hint = rt == reg_pc && size == 0;
+                if (sign && size == 2) {
+                    return false;
+                }
+                set_literal(out,
+                            aligned,
+                            add,
+                            field(hw2, 0, 12),
+                            hint ? 0 : rt,
+                            hint ? 0 : static_cast<std::uint8_t>(1U << size));
+                out.ends_flow = rt == reg_pc && size == 2;
+            } else if ((hw1 & 0xFF7FU) == 0xE95FU) {
+                set_literal(out, aligned, add, field(hw2, 0, 8) * 4, rt, 8); // LDRD
+            } else if (((hw1 & 0xFBFFU) == 0xF20FU || (hw1 & 0xFBFFU) == 0xF2AFU) &&
+                       (hw2 & 0x8000U) == 0) {
+                // ADR T3 (ADDW) and T2 (SUBW): i:imm3:imm8.
+                const std::uint32_t imm = (field(hw1, 10, 1) << 11) | (field(hw2, 12, 3) << 8) |
+                                          field(hw2, 0, 8);
+                const auto          rd  = static_cast<std::uint8_t>(field(hw2, 8, 4));
+                out.kind                = kind::pc_rel_addr;
+                out.target              = field(hw1, 7, 1) != 0 ? aligned - imm : aligned + imm;
+                out.reg                 = rd;
+                out.ends_flow           = rd == reg_pc;
+            } else if ((hw1 == 0xE8BDU && (hw2 & 0x8000U) != 0) || // POP.W {..., pc}
+                       (hw1 == 0xF85DU && hw2 == 0xFB04U)) {       // LDR pc, [sp], #4
+                out.kind      = kind::ret;
+                out.ends_flow = true;
+            } else {
+                return false;
+            }
+            return true;
+        }
+
+        /// Every other instruction, from Capstone's operands: a pc read makes it unsupported,
+        /// a pc write an indirect branch. Capstone lists no pc operand for BX, BLX, BXJ, TBB
+        /// and TBH, and reports ERET's pc write only as an implicit one.
+        auto classify_arm_operands(const cs_insn &ci, bool unconditional, insn &out) -> void {
+            const cs_detail &d         = *ci.detail;
+            bool             reads_pc  = false;
+            bool             writes_pc = false;
+            for (const cs_arm_op &op : std::span {d.arm.operands}.first(d.arm.op_count)) {
+                if (op.type == ARM_OP_REG && op.reg == ARM_REG_PC) {
+                    reads_pc  = reads_pc || (op.access & CS_AC_READ) != 0;
+                    writes_pc = writes_pc || (op.access & CS_AC_WRITE) != 0;
+                } else if (op.type == ARM_OP_MEM &&
+                           (op.mem.base == ARM_REG_PC || op.mem.index == ARM_REG_PC)) {
+                    reads_pc = true;
+                }
+            }
+            const auto     implicit = std::span {d.regs_write}.first(d.regs_write_count);
+            const unsigned id       = ci.id;
+            const bool     call     = id == ARM_INS_BLX;
+            writes_pc               = writes_pc || call || id == ARM_INS_BX || id == ARM_INS_BXJ ||
+                                      id == ARM_INS_TBB || id == ARM_INS_TBH ||
+                                      std::ranges::find(implicit, ARM_REG_PC) != implicit.end();
+            if (reads_pc) {
+                out.kind = kind::unsupported;
+            } else if (writes_pc) {
+                out.kind = kind::indirect_branch;
+            }
+            out.ends_flow = writes_pc && !call && unconditional;
+        }
+
+        auto classify_arm32(const cs_insn &ci, bool thumb, insn &out) -> void {
+            const std::uint32_t w = out.raw;
+            // Capstone's cc is not used: it reports 15 for some unconditional A32 forms (BL,
+            // BX r3), and in Thumb mode it carries IT state over from earlier decode calls.
+            out.cond = cond_al;
+            if (!thumb && field(w, 28, 4) != 0xF) {
+                out.cond = static_cast<std::uint8_t>(field(w, 28, 4));
+            }
+            bool matched = false;
+            if (!thumb) {
+                matched = classify_a32(w, out.address, out);
+            } else if (out.length == 2) {
+                matched = classify_t16(w, out.address, out);
+            } else {
+                matched = classify_t32(w, out.address, out);
+            }
+            if (!matched) {
+                classify_arm_operands(ci, out.cond == cond_al, out);
+            }
+            // ARM32 addresses wrap at 32 bits.
+            out.target = static_cast<std::uint32_t>(out.target);
+        }
+#endif
     } // namespace
 
     auto decoder::open(isa mode) -> std::expected<decoder, error> {
@@ -369,8 +648,12 @@ namespace shng::detail::decode {
             return make_error(errc::invalid_argument);
 #endif
         } else if (mode == isa::arm || mode == isa::thumb) {
-            // The ARM decoder arrives in a later step; opening fails cleanly until then.
-            return make_error(errc::unsupported_instruction);
+#ifdef SHNG_CAPSTONE_ARM32
+            cs_architecture = CS_ARCH_ARM;
+            cs_flags        = mode == isa::thumb ? CS_MODE_THUMB : CS_MODE_ARM;
+#else
+            return make_error(errc::invalid_argument);
+#endif
         }
 
         csh          handle = 0;
@@ -431,6 +714,19 @@ namespace shng::detail::decode {
                 out.regs = rv64_regs(out.raw);
                 classify_rv64(out.raw, address, out);
             }
+            return out;
+        }
+#endif
+#ifdef SHNG_CAPSTONE_ARM32
+        if (mode_ == isa::arm || mode_ == isa::thumb) {
+            // The A32 word, or the T32 halfwords first to last, each little-endian; bytes past
+            // `length` are zero, so a 16-bit instruction leaves the high half 0.
+            std::memcpy(&out.raw, out.bytes.data(), sizeof out.raw);
+            if constexpr (std::endian::native == std::endian::big) {
+                out.raw = std::byteswap(out.raw);
+            }
+            out.thumb = mode_ == isa::thumb;
+            classify_arm32(*ci, out.thumb, out);
             return out;
         }
 #endif

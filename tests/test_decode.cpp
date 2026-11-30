@@ -614,3 +614,266 @@ TEST_CASE("decode rv64 errors", "[decode]") {
     }
 }
 #endif
+
+TEST_CASE("isa_for follows the Thumb bit", "[decode]") {
+    CHECK(isa_for(0x1000) == isa::arm);
+    CHECK(isa_for(0x1001) == isa::thumb);
+    CHECK(isa_for(0x1003) == isa::thumb);
+    CHECK(isa_for(0x1002) == isa::arm);
+}
+
+#ifdef SHNG_CAPSTONE_ARM32
+namespace {
+    struct arm_row {
+        std::uint32_t              raw;
+        std::uint8_t               length;
+        std::uintptr_t             pc;
+        shng::detail::decode::kind kind;
+        std::uintptr_t             target;
+        std::uint8_t               reg;
+        std::uint8_t               cond;
+        bool                       ends_flow;
+        bool                       simd_literal;
+        std::uint8_t               literal_size;
+        std::uint8_t               it_mask;
+    };
+
+    /// The instruction's bytes in memory order: the A32 word, or the T32 halfwords in order.
+    auto arm_bytes(std::uint32_t raw, std::uint8_t length) -> std::vector<std::uint8_t> {
+        std::vector<std::uint8_t> b;
+        for (std::uint8_t n = 0; n < length; ++n) {
+            b.push_back(static_cast<std::uint8_t>(raw >> (8U * n)));
+        }
+        return b;
+    }
+
+    auto run_arm(isa mode, std::initializer_list<arm_row> rows) -> void {
+        auto d = decoder::open(mode);
+        REQUIRE(d.has_value());
+        for (const auto &r : rows) {
+            CAPTURE(r.raw, r.pc);
+            const auto bytes = arm_bytes(r.raw, r.length);
+            const auto i     = d->decode(r.pc, bytes);
+            REQUIRE(i.has_value());
+            CHECK(i->address == r.pc);
+            CHECK(i->length == r.length);
+            CHECK(i->raw == r.raw);
+            CHECK(i->thumb == (mode == isa::thumb));
+            CHECK(i->kind == r.kind);
+            CHECK(i->target == r.target);
+            CHECK(i->reg == r.reg);
+            CHECK(i->cond == r.cond);
+            CHECK(i->ends_flow == r.ends_flow);
+            CHECK(i->simd_literal == r.simd_literal);
+            CHECK(i->literal_size == r.literal_size);
+            CHECK(i->it_mask == r.it_mask);
+            CHECK(i->regs == 0);
+            for (std::size_t n = 0; n < r.length; ++n) {
+                CHECK(i->bytes[n] == bytes[n]);
+            }
+        }
+    }
+} // namespace
+
+TEST_CASE("decode a32", "[decode]") {
+    using enum shng::detail::decode::kind;
+    constexpr std::uintptr_t pc = 0x1000; // reads as 0x1008
+    // Encodings from llvm-mc -triple=armv7a-linux-gnueabihf -mattr=+vfp3,+neon (armv8.2a with
+    // +fullfp16 for vldr.16).
+    run_arm(isa::arm,
+            {
+                // raw, length, pc, kind, target, reg, cond, ends_flow, simd, literal_size, it_mask
+                {0xEA00'0040, 4, pc, rel_jump, 0x1108, 0, 14, true, false, 0, 0},        // b
+                {0x1AFF'FFFE, 4, pc, cond_jump, 0x1000, 0, 1, false, false, 0, 0},       // bne
+                {0xEA00'0040, 4, 0xFFFF'FFF0, rel_jump, 0xF8, 0, 14, true, false, 0, 0}, // b, wraps
+                {0xEB00'0010, 4, pc, rel_call, 0x1048, 0, 14, false, false, 0, 0},       // bl
+                {0xCB00'0010, 4, pc, rel_call, 0x1048, 0, 12, false, false, 0, 0},       // blgt
+                {0xFA00'0008, 4, pc, rel_call, 0x1029, 0, 14, false, false, 0, 0},       // blx imm
+                {0xFB00'0008, 4, pc, rel_call, 0x102B, 0, 14, false, false, 0, 0},    // blx imm, H
+                {0xE59F'0008, 4, pc, pc_rel_load, 0x1010, 0, 14, false, false, 4, 0}, // ldr r0
+                {0xE51F'1004, 4, pc, pc_rel_load, 0x1004, 1, 14, false, false, 4, 0}, // ldr r1, -4
+                {0xE51F'F004, 4, pc, pc_rel_load, 0x1004, 15, 14, true, false, 4, 0}, // ldr pc
+                {0x159F'2010, 4, pc, pc_rel_load, 0x1018, 2, 1, false, false, 4, 0},  // ldrne r2
+                {0xE5DF'3003, 4, pc, pc_rel_load, 0x100B, 3, 14, false, false, 1, 0}, // ldrb r3
+                {0xE1DF'40B6, 4, pc, pc_rel_load, 0x100E, 4, 14, false, false, 2, 0}, // ldrh r4
+                {0xE1DF'50D1, 4, pc, pc_rel_load, 0x1009, 5, 14, false, false, 1, 0}, // ldrsb r5
+                {0xE15F'60F2, 4, pc, pc_rel_load, 0x1006, 6, 14, false, false, 2, 0}, // ldrsh r6
+                {0xE1CF'00D8, 4, pc, pc_rel_load, 0x1010, 0, 14, false, false, 8, 0}, // ldrd r0
+                {0xED9F'0B02, 4, pc, pc_rel_load, 0x1010, 0, 14, false, true, 8, 0},  // vldr d0
+                {0xED5F'1A04, 4, pc, pc_rel_load, 0x0FF8, 3, 14, false, true, 4, 0},  // vldr s3
+                {0xEDDF'1B01, 4, pc, pc_rel_load, 0x100C, 17, 14, false, true, 8, 0}, // vldr d17
+                {0xED9F'0902, 4, pc, pc_rel_load, 0x100C, 0, 14, false, true, 2, 0},  // vldr.16
+                {0xF5DF'F010, 4, pc, pc_rel_load, 0x1018, 0, 14, false, false, 0, 0}, // pld
+                {0xF45F'F010, 4, pc, pc_rel_load, 0x0FF8, 0, 14, false, false, 0, 0}, // pli
+                {0xF59F'F010, 4, pc, pc_rel_load, 0x1018, 0, 14, false, false, 0, 0}, // pldw (+mp)
+                {0xE28F'0010, 4, pc, pc_rel_addr, 0x1018, 0, 14, false, false, 0, 0}, // adr r0
+                {0xE24F'1010, 4, pc, pc_rel_addr, 0x0FF8, 1, 14, false, false, 0, 0}, // adr r1, -16
+                {0xE28F'2B01, 4, pc, pc_rel_addr, 0x1408, 2, 14, false, false, 0, 0}, // add r2, pc
+                {0xE24F'3004, 4, pc, pc_rel_addr, 0x1004, 3, 14, false, false, 0, 0}, // sub r3, pc
+                {0xE28F'F004, 4, pc, pc_rel_addr, 0x100C, 15, 14, true, false, 0, 0}, // add pc, pc
+                {0x128F'F004, 4, pc, pc_rel_addr, 0x100C, 15, 1, false, false, 0, 0}, // addne pc
+                {0xE12F'FF1E, 4, pc, ret, 0, 0, 14, true, false, 0, 0},               // bx lr
+                {0x112F'FF1E, 4, pc, ret, 0, 0, 1, false, false, 0, 0},               // bxne lr
+                {0xE12F'FF13, 4, pc, indirect_branch, 0, 0, 14, true, false, 0, 0},   // bx r3
+                {0xE12F'FF33, 4, pc, indirect_branch, 0, 0, 14, false, false, 0, 0},  // blx r3
+                {0xE8BD'8010, 4, pc, ret, 0, 0, 14, true, false, 0, 0},             // pop {r4, pc}
+                {0xE8BD'8000, 4, pc, ret, 0, 0, 14, true, false, 0, 0},             // ldm sp!, {pc}
+                {0xE49D'F004, 4, pc, ret, 0, 0, 14, true, false, 0, 0},             // pop {pc}
+                {0xE890'8002, 4, pc, indirect_branch, 0, 0, 14, true, false, 0, 0}, // ldm r0
+                {0xE1A0'F00E, 4, pc, ret, 0, 0, 14, true, false, 0, 0},             // mov pc, lr
+                {0xE1A0'F002, 4, pc, indirect_branch, 0, 0, 14, true, false, 0, 0}, // mov pc, r2
+                {0xE590'F004, 4, pc, indirect_branch, 0, 0, 14, true, false, 0, 0}, // ldr pc, [r0]
+                {0xE790'F101, 4, pc, indirect_branch, 0, 0, 14, true, false, 0, 0}, // ldr pc,
+                                                                                    // [r0,r1]
+                {0xE25E'F004, 4, pc, indirect_branch, 0, 0, 14, true, false, 0, 0}, // subs pc, lr
+                {0xE160'006E, 4, pc, indirect_branch, 0, 0, 14, true, false, 0, 0}, // eret
+                {0xE08F'0001, 4, pc, unsupported, 0, 0, 14, false, false, 0, 0}, // add r0, pc, r1
+                {0xE1A0'000F, 4, pc, unsupported, 0, 0, 14, false, false, 0, 0}, // mov r0, pc
+                {0xE58D'F000, 4, pc, unsupported, 0, 0, 14, false, false, 0, 0}, // str pc, [sp]
+                {0xE92D'8001, 4, pc, unsupported, 0, 0, 14, false, false, 0, 0}, // push {r0, pc}
+                {0xE79F'0001, 4, pc, unsupported, 0, 0, 14, false, false, 0, 0}, // ldr r0, [pc, r1]
+                {0xF42F'070F, 4, pc, unsupported, 0, 0, 14, false, false, 0, 0}, // vld1.8 [pc]
+                {0xED9F'5E01, 4, pc, unsupported, 0, 0, 14, false, false, 0, 0}, // ldc [pc, #4]
+                {0xE08F'F000, 4, pc, unsupported, 0, 0, 14, true, false, 0, 0},  // add pc, pc, r0
+                {0xE12F'FF1F, 4, pc, unsupported, 0, 0, 14, true, false, 0, 0},  // bx pc
+                {0xE320'F000, 4, pc, plain, 0, 0, 14, false, false, 0, 0},       // nop
+                {0xE081'0002, 4, pc, plain, 0, 0, 14, false, false, 0, 0},       // add r0, r1, r2
+                {0xE92D'4010, 4, pc, plain, 0, 0, 14, false, false, 0, 0},       // push {r4, lr}
+                {0xE591'0004, 4, pc, plain, 0, 0, 14, false, false, 0, 0},       // ldr r0, [r1, #4]
+                {0xEF00'0000, 4, pc, plain, 0, 0, 14, false, false, 0, 0},       // svc #0
+                {0x13A0'0001, 4, pc, plain, 0, 0, 1, false, false, 0, 0},        // movne r0, #1
+            });
+}
+
+TEST_CASE("decode t32", "[decode]") {
+    using enum shng::detail::decode::kind;
+    // 2 mod 4: pc reads as 0x1006, Align(pc, 4) as 0x1004.
+    constexpr std::uintptr_t pc = 0x1002;
+    // Encodings from llvm-mc -triple=thumbv7a-linux-gnueabihf -mattr=+vfp3,+neon (armv8.2a with
+    // +fullfp16 for vldr.16). raw holds the first halfword in bits 15:0.
+    run_arm(isa::thumb,
+            {
+                // raw, length, pc, kind, target, reg, cond, ends_flow, simd, literal_size, it_mask
+                {0xE008, 2, pc, rel_jump, 0x1016, 0, 14, true, false, 0, 0},           // b.n
+                {0xE400, 2, pc, rel_jump, 0x0806, 0, 14, true, false, 0, 0},           // b.n -2048
+                {0xD0FE, 2, pc, cond_jump, 0x1002, 0, 0, false, false, 0, 0},          // beq.n
+                {0xD17F, 2, pc, cond_jump, 0x1104, 0, 1, false, false, 0, 0},          // bne.n
+                {0xB800'F001, 4, pc, rel_jump, 0x2006, 0, 14, true, false, 0, 0},      // b.w
+                {0x9000'F400, 4, pc, rel_jump, 0xFF00'1006, 0, 14, true, false, 0, 0}, // b.w, wraps
+                {0x8080'F300, 4, pc, cond_jump, 0x1106, 0, 12, false, false, 0, 0},    // bgt.w
+                {0x8000'F6C0, 4, pc, cond_jump, 0xFFF0'1006, 0, 11, false, false, 0, 0}, // blt.w
+                {0xF800'F001, 4, pc, rel_call, 0x2007, 0, 14, false, false, 0, 0},       // bl
+                {0xF800'F400, 4, pc, rel_call, 0xFFC0'1007, 0, 14, false, false, 0, 0},  // bl back
+                {0xE800'F001, 4, pc, rel_call, 0x2004, 0, 14, false, false, 0, 0},       // blx imm
+                {0xEFFC'F7FF, 4, pc, rel_call, 0x0FFC, 0, 14, false, false, 0, 0},       // blx -8
+                {0xB140, 2, pc, cond_jump, 0x1016, 0, 14, false, false, 0, 0},           // cbz r0
+                {0xBBFF, 2, pc, cond_jump, 0x1084, 7, 14, false, false, 0, 0},           // cbnz r7
+                {0x4802, 2, pc, pc_rel_load, 0x100C, 0, 14, false, false, 4, 0},         // ldr r0
+                {0x1004'F85F, 4, pc, pc_rel_load, 0x1000, 1, 14, false, false, 4, 0},    // ldr.w r1
+                {0xF004'F85F, 4, pc, pc_rel_load, 0x1000, 15, 14, true, false, 4, 0},    // ldr.w pc
+                {0x2003'F89F, 4, pc, pc_rel_load, 0x1007, 2, 14, false, false, 1, 0}, // ldrb.w r2
+                {0x3006'F83F, 4, pc, pc_rel_load, 0x0FFE, 3, 14, false, false, 2, 0}, // ldrh.w r3
+                {0x4001'F99F, 4, pc, pc_rel_load, 0x1005, 4, 14, false, false, 1, 0}, // ldrsb.w r4
+                {0x5002'F9BF, 4, pc, pc_rel_load, 0x1006, 5, 14, false, false, 2, 0}, // ldrsh.w r5
+                {0x0102'E9DF, 4, pc, pc_rel_load, 0x100C, 0, 14, false, false, 8, 0}, // ldrd r0, r1
+                {0x2304'E95F, 4, pc, pc_rel_load, 0x0FF4, 2, 14, false, false, 8, 0}, // ldrd r2,
+                                                                                      // -16
+                {0x0B02'ED9F, 4, pc, pc_rel_load, 0x100C, 0, 14, false, true, 8, 0},  // vldr d0
+                {0x2A03'ED5F, 4, pc, pc_rel_load, 0x0FF8, 5, 14, false, true, 4, 0},  // vldr s5
+                {0x0902'ED9F, 4, pc, pc_rel_load, 0x1008, 0, 14, false, true, 2, 0},  // vldr.16
+                {0xF010'F89F, 4, pc, pc_rel_load, 0x1014, 0, 14, false, false, 0, 0}, // pld
+                {0xF010'F91F, 4, pc, pc_rel_load, 0x0FF4, 0, 14, false, false, 0, 0}, // pli
+                {0xA004, 2, pc, pc_rel_addr, 0x1014, 0, 14, false, false, 0, 0},      // adr r0
+                {0x0110'F2AF, 4, pc, pc_rel_addr, 0x0FF4, 1, 14, false, false, 0, 0}, // adr.w -16
+                {0x1200'F20F, 4, pc, pc_rel_addr, 0x1104, 2, 14, false, false, 0, 0}, // adr.w r2
+                {0xBF18, 2, pc, plain, 0, 0, 14, false, false, 0, 1},                 // it ne
+                {0xBF04, 2, pc, plain, 0, 0, 14, false, false, 0, 2},                 // itt eq
+                {0xBFC6, 2, pc, plain, 0, 0, 14, false, false, 0, 3},                 // itte gt
+                {0xBF0B, 2, pc, plain, 0, 0, 14, false, false, 0, 4},                 // itete eq
+                {0x4770, 2, pc, ret, 0, 0, 14, true, false, 0, 0},                    // bx lr
+                {0x4718, 2, pc, indirect_branch, 0, 0, 14, true, false, 0, 0},        // bx r3
+                {0x4798, 2, pc, indirect_branch, 0, 0, 14, false, false, 0, 0},       // blx r3
+                {0xBD10, 2, pc, ret, 0, 0, 14, true, false, 0, 0},                    // pop {r4,pc}
+                {0x8030'E8BD, 4, pc, ret, 0, 0, 14, true, false, 0, 0},               // pop.w
+                {0xFB04'F85D, 4, pc, ret, 0, 0, 14, true, false, 0, 0},               // pop {pc}
+                {0x8002'E890, 4, pc, indirect_branch, 0, 0, 14, true, false, 0, 0},   // ldm.w r0
+                {0x46F7, 2, pc, ret, 0, 0, 14, true, false, 0, 0},                    // mov pc, lr
+                {0x4697, 2, pc, indirect_branch, 0, 0, 14, true, false, 0, 0},        // mov pc, r2
+                {0xF004'F8D0, 4, pc, indirect_branch, 0, 0, 14, true, false, 0, 0},   // ldr.w pc
+                {0xF021'F850, 4, pc, indirect_branch, 0, 0, 14, true, false, 0, 0}, // ldr.w pc, rr
+                {0xF001'E8D0, 4, pc, indirect_branch, 0, 0, 14, true, false, 0, 0}, // tbb [r0]
+                {0x8F04'F3DE, 4, pc, indirect_branch, 0, 0, 14, true, false, 0, 0}, // subs pc, lr
+                {0xF011'E8DF, 4, pc, unsupported, 0, 0, 14, true, false, 0, 0},     // tbh [pc]
+                {0x4487, 2, pc, unsupported, 0, 0, 14, true, false, 0, 0},          // add pc, r0
+                {0x4778, 2, pc, unsupported, 0, 0, 14, true, false, 0, 0},          // bx pc
+                {0x4478, 2, pc, unsupported, 0, 0, 14, false, false, 0, 0},         // add r0, pc
+                {0x4678, 2, pc, unsupported, 0, 0, 14, false, false, 0, 0},         // mov r0, pc
+                {0x070F'F92F, 4, pc, unsupported, 0, 0, 14, false, false, 0, 0},    // vld1.8 [pc]
+                {0x5E01'ED9F, 4, pc, unsupported, 0, 0, 14, false, false, 0, 0},    // ldc [pc]
+                {0x0902'FD9F, 4, pc, unsupported, 0, 0, 14, false, false, 0, 0},    // ldc2 p9 [pc]
+                {0xBF00, 2, pc, plain, 0, 0, 14, false, false, 0, 0},               // nop
+                {0x1888, 2, pc, plain, 0, 0, 14, false, false, 0, 0},               // adds
+                {0xB510, 2, pc, plain, 0, 0, 14, false, false, 0, 0},               // push
+                {0x6848, 2, pc, plain, 0, 0, 14, false, false, 0, 0},               // ldr [r1]
+                {0x0001'F04F, 4, pc, plain, 0, 0, 14, false, false, 0, 0},          // mov.w r0
+                {0x2034'F241, 4, pc, plain, 0, 0, 14, false, false, 0, 0},          // movw r0
+                {0xDF00, 2, pc, plain, 0, 0, 14, false, false, 0, 0},               // svc #0
+                {0xDE00, 2, pc, plain, 0, 0, 14, false, false, 0, 0},               // udf #0
+            });
+}
+
+TEST_CASE("decode t32 literal loads read Align(pc, 4)", "[decode]") {
+    auto d = decoder::open(isa::thumb);
+    REQUIRE(d.has_value());
+    // ldr r0, [pc, #8]: both a 0 mod 4 and a 2 mod 4 address see the literal at 0x100C.
+    const std::uint8_t ldr[] = {0x02, 0x48};
+    const auto         a     = d->decode(0x1000, ldr);
+    const auto         b     = d->decode(0x1002, ldr);
+    REQUIRE(a.has_value());
+    REQUIRE(b.has_value());
+    CHECK(a->target == 0x100C);
+    CHECK(b->target == 0x100C);
+    CHECK(b->length == 2);
+}
+
+TEST_CASE("decode arm32 errors", "[decode]") {
+    SECTION("first half of a 32-bit T32 instruction") {
+        auto d = decoder::open(isa::thumb);
+        REQUIRE(d.has_value());
+        // The full instruction is bl #0x1000; only its first halfword is in bounds.
+        const std::uint8_t bl[] = {0x01, 0xF0, 0x00, 0xF8};
+        const auto         r    = d->decode(0x2000, std::span {bl}.first(2));
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().code == shng::errc::failed_to_decode);
+        CHECK(r.error().address == 0x2000);
+    }
+    SECTION("longer bytes than a 16-bit T32 instruction") {
+        auto d = decoder::open(isa::thumb);
+        REQUIRE(d.has_value());
+        const std::uint8_t b[] = {0x70, 0x47, 0x01, 0xF0, 0x00, 0xF8};
+        const auto         r   = d->decode(0x1000, b);
+        REQUIRE(r.has_value());
+        CHECK(r->length == 2);
+        CHECK(r->raw == 0x4770);
+    }
+    SECTION("one byte of T32") {
+        auto d = decoder::open(isa::thumb);
+        REQUIRE(d.has_value());
+        const std::uint8_t b[] = {0x70};
+        CHECK_FALSE(d->decode(0x1000, b).has_value());
+    }
+    SECTION("truncated A32 word") {
+        auto d = decoder::open(isa::arm);
+        REQUIRE(d.has_value());
+        const std::uint8_t b[] = {0x1E, 0xFF, 0x2F};
+        const auto         r   = d->decode(0x1000, b);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().code == shng::errc::failed_to_decode);
+    }
+    SECTION("empty input") {
+        auto d = decoder::open(isa::arm);
+        REQUIRE(d.has_value());
+        CHECK_FALSE(d->decode(0x1000, {}).has_value());
+    }
+}
+#endif

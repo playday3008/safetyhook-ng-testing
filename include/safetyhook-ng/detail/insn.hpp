@@ -18,9 +18,13 @@ namespace shng::detail::decode {
         unsupported,
         /// AArch64 ADR/ADRP: `target` is the computed address (page base for ADRP), `reg` is Rd.
         /// RV64 AUIPC: `target` is pc + (imm << 12), `reg` is rd (x0 for hints and `lpad`).
+        /// ARM32 ADR and A32 ADD/SUB rd, pc, #imm: `target` is the value, `reg` is Rd.
         pc_rel_addr,
         /// AArch64 LDR/LDRSW/PRFM literal: `target` is the loaded address. `reg` is Rt, or the
         /// prefetch operation for PRFM. `simd_literal` marks the S/D/Q register forms.
+        /// ARM32 LDR*/LDRD/VLDR/PLD/PLI [pc, #imm]: `target` is the literal's address (from
+        /// pc + 8 in A32, Align(pc + 4, 4) in T32), `reg` is Rt (0 for PLD/PLI), `literal_size`
+        /// the bytes read, `simd_literal` marks VLDR.
         pc_rel_load,
     };
 
@@ -30,7 +34,8 @@ namespace shng::detail::decode {
         std::uintptr_t address {};
         std::uint8_t   length {};
         decode::kind   kind {};
-        /// Branch target or pc-relative effective address, 0 otherwise.
+        /// Branch target or pc-relative effective address, 0 otherwise. ARM32: a rel_call
+        /// target has bit 0 set when the callee runs in Thumb (T32 BL, A32 BLX imm).
         std::uintptr_t target {};
         std::uint8_t   disp_offset {};
         std::uint8_t   disp_size {};
@@ -39,27 +44,35 @@ namespace shng::detail::decode {
         /// Condition code 0..15 (the AArch64 cc field for B.cond), meaningful for cond_jump only.
         /// CBZ/CBNZ and TBZ/TBNZ leave it 0; re-encode those from `raw`. On AArch64 cond_jump also
         /// covers BC.cond (raw bit 4 set), whose bit 4 a relocator must preserve.
+        /// ARM32 sets it on every instruction: the condition field of A32 instructions and of
+        /// T32 B<c> (T1/T3), 14 (AL) for everything else, including A32's unconditional space
+        /// and CBZ/CBNZ.
         std::uint8_t cond {};
         /// Inline analysis stops here: set for ret, for unconditional jumps of every operand
         /// form (rel, register, memory and RIP-relative memory). x86: also indirect calls.
         /// AArch64: B, BR and the BRAA family, RET and the RETAA family; never BL or BLR*. The
         /// pc-relative RETAASPPC/RETABSPPC are kind::unsupported with ends_flow set.
         /// RV64: JAL, JALR, C.J and C.JR with rd = x0.
+        /// ARM32: when cond is AL, B and every pc write except BLX (register), including the
+        /// pc-relative ones (LDR pc literal, ADR/ADD pc, and unsupported forms such as BX pc).
+        /// A T32 instruction counts as unconditional: IT state is not known to the decoder.
         bool                         ends_flow {};
         std::array<std::uint8_t, 15> bytes {};
         /// AArch64 and RV64: the instruction word, little-endian; on RV64 the low 16 bits for a
-        /// compressed instruction (`length` 2). 0 on x86.
+        /// compressed instruction (`length` 2). ARM32: the A32 word; for T32 the first halfword
+        /// in bits 15:0 and, when `length` is 4, the second in bits 31:16. 0 on x86.
         std::uint32_t raw {};
         /// AArch64: Rd (ADR/ADRP), Rt (LDR literal, CBZ/CBNZ, TBZ/TBNZ). For PRFM literal it is
         /// the prefetch operation field. RV64: rd for AUIPC, JAL and JALR (x1 for C.JALR, x0 for
-        /// C.J and C.JR), rs1 for C.BEQZ/C.BNEZ. 0 otherwise.
+        /// C.J and C.JR), rs1 for C.BEQZ/C.BNEZ. ARM32: Rt for literal loads (the D or S
+        /// register number for VLDR), Rd for pc_rel_addr, Rn for CBZ/CBNZ. 0 otherwise.
         std::uint8_t reg {};
-        /// AArch64 only: pc_rel_load of an S/D/Q register.
+        /// AArch64: pc_rel_load of an S/D/Q register. ARM32: VLDR literal.
         bool simd_literal {};
         /// RV64 only: bitmask over x0..x31 of every register the instruction may read or write,
         /// computed from the encoding as a superset that never misses one: every register field,
-        /// plus implicit sp/ra, the ecall argument and number registers and lpad's x7. 0 on x86
-        /// and AArch64.
+        /// plus implicit sp/ra, the ecall argument and number registers and lpad's x7. 0 on x86,
+        /// AArch64 and ARM32.
         ///
         /// A 32-bit instruction marks the register fields of its major opcode's format: rd for
         /// U/J (LUI, AUIPC, JAL), plus x7 for AUIPC with rd = x0 (the Zicfilp lpad); rd and rs1
@@ -80,5 +93,12 @@ namespace shng::detail::decode {
         /// sp is added for C.ADDI4SPN and the sp-relative loads and stores, implicit ra for the
         /// quadrant 2 funct3 100 forms with bit 12 set (C.JALR, C.ADD, C.EBREAK).
         std::uint32_t regs {};
+        /// ARM32 only: decoded as T32.
+        bool thumb {};
+        /// ARM32 only: on an IT instruction, the number of instructions in its block (1-4); 0
+        /// on every other instruction.
+        std::uint8_t it_mask {};
+        /// ARM32 only: bytes read by a pc_rel_load (1, 2, 4 or 8); 0 for PLD/PLI and otherwise.
+        std::uint8_t literal_size {};
     };
 } // namespace shng::detail::decode
