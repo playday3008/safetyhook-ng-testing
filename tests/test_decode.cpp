@@ -2,6 +2,7 @@
 #include <cstdint>
 
 #include <initializer_list>
+#include <span>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -45,6 +46,7 @@ namespace {
             CHECK(i->imm_offset == r.imm_offset);
             CHECK(i->imm_size == r.imm_size);
             CHECK(i->cond == r.cond);
+            CHECK(i->regs == 0);
             for (std::size_t n = 0; n < i->length; ++n) {
                 CHECK(i->bytes[n] == r.bytes[n]);
             }
@@ -364,6 +366,7 @@ TEST_CASE("decode aarch64", "[decode]") {
         CHECK(i->cond == r.cond);
         CHECK(i->ends_flow == r.ends_flow);
         CHECK(i->simd_literal == r.simd_literal);
+        CHECK(i->regs == 0);
         for (std::size_t n = 0; n < 4; ++n) {
             CHECK(i->bytes[n] == bytes[n]);
         }
@@ -413,6 +416,199 @@ TEST_CASE("decode aarch64 errors", "[decode]") {
             const auto r = d->decode(0x4000, b);
             CHECK((!r.has_value() || r->kind == kind::unsupported));
         }
+    }
+}
+#endif
+
+#ifdef SHNG_CAPSTONE_RISCV
+namespace {
+    struct rv_row {
+        std::uint32_t              raw;
+        std::uint8_t               length;
+        shng::detail::decode::kind kind;
+        std::uintptr_t             target;
+        std::uint8_t               reg;
+        bool                       ends_flow;
+        std::uint32_t              regs;
+    };
+
+    auto rv_bytes(std::uint32_t raw, std::uint8_t length) -> std::vector<std::uint8_t> {
+        std::vector<std::uint8_t> b;
+        for (std::uint8_t n = 0; n < length; ++n) {
+            b.push_back(static_cast<std::uint8_t>(raw >> (8U * n)));
+        }
+        return b;
+    }
+
+    constexpr auto x(std::initializer_list<unsigned> regs) -> std::uint32_t {
+        std::uint32_t m = 0;
+        for (const unsigned r : regs) {
+            m |= 1U << r;
+        }
+        return m;
+    }
+} // namespace
+
+TEST_CASE("decode rv64", "[decode]") {
+    using enum shng::detail::decode::kind;
+    constexpr std::uintptr_t pc = 0x10000;
+    // Encodings from llvm-mc -triple=riscv64 -mattr=+c,+d,+a,+zba,+zbb,+zbs.
+    const std::initializer_list<rv_row> rows {
+        // raw, length, kind, target, reg, ends_flow, regs
+        {0x1234'5317, 4, pc_rel_addr, pc + 0x1234'5000, 6, false, x({6})}, // auipc t1, 0x12345
+        {0xFFFF'F517, 4, pc_rel_addr, pc - 0x1000, 10, false, x({10})},    // auipc a0, 0xfffff
+        {0x0000'0017, 4, pc_rel_addr, pc, 0, false, x({0, 7})},            // auipc x0, 0 (lpad 0)
+        {0x1234'5017, 4, pc_rel_addr, pc + 0x1234'5000, 0, false, x({0, 7})}, // lpad 0x12345
+        {0x1000'006F, 4, rel_jump, pc + 0x100, 0, true, x({0})},              // jal x0, +0x100
+        {0xFF1F'F0EF, 4, rel_call, pc - 0x10, 1, false, x({1})},              // jal ra, -0x10
+        {0x7FF7'F2EF, 4, rel_call, pc + 0x7'FFFE, 5, false, x({5})},          // jal t0, +0x7fffe
+        {0x00B5'0863, 4, cond_jump, pc + 0x10, 0, false, x({10, 11})},        // beq a0, a1
+        {0xFE73'1CE3, 4, cond_jump, pc - 0x8, 0, false, x({6, 7})},           // bne t1, t2
+        {0x7E94'4FE3, 4, cond_jump, pc + 0xFFE, 0, false, x({8, 9})},         // blt s0, s1
+        {0x80D6'5063, 4, cond_jump, pc - 0x1000, 0, false, x({12, 13})},      // bge a2, a3
+        {0x02F7'6063, 4, cond_jump, pc + 0x20, 0, false, x({14, 15})},        // bltu a4, a5
+        {0x01DE'7263, 4, cond_jump, pc + 0x4, 0, false, x({28, 29})},         // bgeu t3, t4
+        {0x0000'8067, 4, ret, 0, 0, true, x({0, 1})},                         // jalr x0, 0(ra)
+        {0x0003'0067, 4, indirect_branch, 0, 0, true, x({0, 6})},             // jalr x0, 0(t1)
+        {0x0087'80E7, 4, indirect_branch, 0, 1, false, x({1, 15})},           // jalr ra, 8(a5)
+        {0x0040'8067, 4, indirect_branch, 0, 0, true, x({0, 1})},             // jalr x0, 4(ra)
+        {0xA005, 2, rel_jump, pc + 0x20, 0, true, 0},                         // c.j +0x20
+        {0xB001, 2, rel_jump, pc - 0x800, 0, true, 0},                        // c.j -0x800
+        {0xC801, 2, cond_jump, pc + 0x10, 8, false, x({8})},                  // c.beqz s0
+        {0xF381, 2, cond_jump, pc - 0x100, 15, false, x({15})},               // c.bnez a5
+        {0x8082, 2, ret, 0, 0, true, x({0, 1})},                              // c.jr ra
+        {0x8502, 2, indirect_branch, 0, 0, true, x({0, 10})},                 // c.jr a0
+        {0x9302, 2, indirect_branch, 0, 1, false, x({0, 1, 6})},              // c.jalr t1
+        {0x7139, 2, plain, 0, 0, false, x({2})},                              // c.addi16sp -64
+        {0xE406, 2, plain, 0, 0, false, x({1, 2})},                           // c.sdsp ra, 8(sp)
+        {0x0808, 2, plain, 0, 0, false, x({2, 8, 10})},                       // c.addi4spn a0
+        {0x6402, 2, plain, 0, 0, false, x({2, 8})},                           // c.ldsp s0, 0(sp)
+        {0x851A, 2, plain, 0, 0, false, x({6, 10})},                          // c.mv a0, t1
+        {0x93F2, 2, plain, 0, 0, false, x({1, 7, 28})},                       // c.add t2, t3
+        {0x424C, 2, plain, 0, 0, false, x({11, 12})},                         // c.lw a1, 4(a2)
+        {0xE714, 2, plain, 0, 0, false, x({13, 14})},                         // c.sd a3, 8(a4)
+        {0x8CFD, 2, plain, 0, 0, false, x({9, 15})},                          // c.and s1, a5
+        {0x890D, 2, plain, 0, 0, false, x({10, 11})},                         // c.andi a0, 3
+        {0x4F1D, 2, plain, 0, 0, false, x({30})},                             // c.li t5, 7
+        {0x6F85, 2, plain, 0, 0, false, x({31})},                             // c.lui t6, 1
+        {0x2505, 2, plain, 0, 0, false, x({10})},                             // c.addiw a0, 1
+        {0x0E8E, 2, plain, 0, 0, false, x({29})},                             // c.slli t4, 3
+        {0xA42A, 2, plain, 0, 0, false, x({2, 10})},                          // c.fsdsp fa0
+        {0x0001, 2, plain, 0, 0, false, x({0})},                              // c.nop
+        {0xFE01'0113, 4, plain, 0, 0, false, x({2})},                         // addi sp, sp, -32
+        {0x0011'3C23, 4, plain, 0, 0, false, x({1, 2})},                      // sd ra, 24(sp)
+        {0x0003'B303, 4, plain, 0, 0, false, x({6, 7})},                      // ld t1, 0(t2)
+        {0x01EE'8E33, 4, plain, 0, 0, false, x({28, 29, 30})},                // add t3, t4, t5
+        {0x32C5'F543, 4, plain, 0, 0, false, x({6, 10, 11, 12})},             // fmadd.d
+        {0x0000'1FB7, 4, plain, 0, 0, false, x({31})},                        // lui t6, 1
+        {0x003E'1373, 4, plain, 0, 0, false, x({6, 28})},                     // csrrw t1, fcsr, t3
+        {0x01CE'B32F, 4, plain, 0, 0, false, x({6, 28, 29})},                 // amoadd.d
+        {0x29E5'4E2F, 4, plain, 0, 0, false, x({10, 28, 29, 30, 31})}, // amocas.q t3, t5, (a0)
+        {0x29E5'3E2F, 4, plain, 0, 0, false, x({10, 28, 30})},         // amocas.d t3, t5, (a0)
+        {0x20B3'2533, 4, plain, 0, 0, false, x({6, 10, 11})},          // sh1add (Zba)
+        {0x41EE'FE33, 4, plain, 0, 0, false, x({28, 29, 30})},         // andn (Zbb)
+        {0x283F'1F93, 4, plain, 0, 0, false, x({30, 31})},             // bseti (Zbs)
+        {0xD223'7553, 4, plain, 0, 0, false, x({2, 6, 10})},           // fcvt.d.l fa0, t1
+        {0xE205'0E53, 4, plain, 0, 0, false, x({0, 10, 28})},          // fmv.x.d t3, fa0
+        {0x0000'0073, 4, plain, 0, 0, false, x({0, 5, 10, 11, 12, 13, 14, 15, 16, 17})}, // ecall
+        {0x0010'0073, 4, plain, 0, 0, false, x({0, 1})},                                 // ebreak
+        {0x0000'0013, 4, plain, 0, 0, false, x({0})},                                    // nop
+    };
+    auto d = decoder::open(isa::rv64);
+    REQUIRE(d.has_value());
+    for (const auto &r : rows) {
+        CAPTURE(r.raw);
+        const auto bytes = rv_bytes(r.raw, r.length);
+        const auto i     = d->decode(pc, bytes);
+        REQUIRE(i.has_value());
+        CHECK(i->address == pc);
+        CHECK(i->length == r.length);
+        CHECK(i->raw == r.raw);
+        CHECK(i->kind == r.kind);
+        CHECK(i->target == r.target);
+        CHECK(i->reg == r.reg);
+        CHECK(i->ends_flow == r.ends_flow);
+        CHECK(i->regs == r.regs);
+        CHECK(i->cond == 0);
+        for (std::size_t n = 0; n < r.length; ++n) {
+            CHECK(i->bytes[n] == bytes[n]);
+        }
+    }
+}
+
+TEST_CASE("decode rv64 compressed forms with implicit sp or ra", "[decode]") {
+    auto d = decoder::open(isa::rv64);
+    REQUIRE(d.has_value());
+    // c.addi16sp sp, -64; c.sdsp ra, 8(sp); c.jalr t1.
+    const std::uint8_t addi16sp[] = {0x39, 0x71};
+    const std::uint8_t sdsp[]     = {0x06, 0xE4};
+    const std::uint8_t jalr[]     = {0x02, 0x93};
+    const auto         a          = d->decode(0x1000, addi16sp);
+    const auto         s          = d->decode(0x1000, sdsp);
+    const auto         j          = d->decode(0x1000, jalr);
+    REQUIRE(a.has_value());
+    REQUIRE(s.has_value());
+    REQUIRE(j.has_value());
+    CHECK(a->length == 2);
+    CHECK((a->regs & x({2})) != 0);
+    CHECK((s->regs & x({1, 2})) == x({1, 2}));
+    CHECK((j->regs & x({1, 6})) == x({1, 6}));
+}
+
+#    if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
+TEST_CASE("decode rv64 high addresses keep full width", "[decode]") {
+    auto d = decoder::open(isa::rv64);
+    REQUIRE(d.has_value());
+    // auipc a0, 0x80000 reaches 2 GiB below pc; jal x0, -0x100000 is the most negative JAL.
+    const std::uint8_t auipc[] = {0x17, 0x05, 0x00, 0x80};
+    const std::uint8_t jal[]   = {0x6F, 0x00, 0x00, 0x80};
+    const auto         a       = d->decode(0x7FFF'0000'0000, auipc);
+    const auto         j       = d->decode(0x7FFF'0000'0000, jal);
+    REQUIRE(a.has_value());
+    REQUIRE(j.has_value());
+    CHECK(a->target == 0x7FFE'8000'0000);
+    CHECK(j->target == 0x7FFE'FFF0'0000);
+}
+#    endif
+
+TEST_CASE("decode rv64 errors", "[decode]") {
+    auto d = decoder::open(isa::rv64);
+    REQUIRE(d.has_value());
+    SECTION("reserved compressed encoding") {
+        // c.addi4spn with a zero immediate is reserved.
+        const std::uint8_t b[] = {0x04, 0x00};
+        const auto         r   = d->decode(0x1000, b);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().code == shng::errc::failed_to_decode);
+        CHECK(r.error().address == 0x1000);
+    }
+    SECTION("unallocated word") {
+        const std::uint8_t b[] = {0xFF, 0xFF, 0xFF, 0xFF};
+        const auto         r   = d->decode(0x1000, b);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().code == shng::errc::failed_to_decode);
+    }
+    SECTION("first half of a 32-bit instruction") {
+        // The full word is auipc t1, 0x12345; only the first two bytes are in bounds.
+        const std::uint8_t word[] = {0x17, 0x53, 0x34, 0x12};
+        const auto         r      = d->decode(0x2000, std::span {word}.first(2));
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().code == shng::errc::failed_to_decode);
+        CHECK(r.error().address == 0x2000);
+    }
+    SECTION("one byte") {
+        const std::uint8_t b[] = {0x01};
+        CHECK_FALSE(d->decode(0x3000, b).has_value());
+    }
+    SECTION("empty input") {
+        CHECK_FALSE(d->decode(0x3000, {}).has_value());
+    }
+    SECTION("longer bytes than a compressed instruction") {
+        const std::uint8_t b[] = {0x01, 0x00, 0x13, 0x00, 0x00, 0x00};
+        const auto         r   = d->decode(0x1000, b);
+        REQUIRE(r.has_value());
+        CHECK(r->length == 2);
+        CHECK(r->raw == 0x0001);
     }
 }
 #endif

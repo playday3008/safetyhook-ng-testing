@@ -101,7 +101,11 @@ namespace shng::detail::decode {
 #    error "an ARM64 build needs a Capstone with the AArch64 module"
 #endif
 
-#ifdef SHNG_CAPSTONE_AARCH64
+#if defined(SHNG_ARCH_RV64) && !defined(SHNG_CAPSTONE_RISCV)
+#    error "an RV64 build needs a Capstone with the RISC-V module"
+#endif
+
+#if defined(SHNG_CAPSTONE_AARCH64) || defined(SHNG_CAPSTONE_RISCV)
         /// Sign-extends the low `bits` of `v`.
         constexpr auto sext(std::uint32_t v, unsigned bits) -> std::int64_t {
             const std::uint64_t sign = 1ULL << (bits - 1);
@@ -116,7 +120,9 @@ namespace shng::detail::decode {
             return static_cast<std::uintptr_t>(static_cast<std::uint64_t>(pc) +
                                                static_cast<std::uint64_t>(off));
         }
+#endif
 
+#ifdef SHNG_CAPSTONE_AARCH64
         // The word is already known to be a valid encoding (Capstone accepted it); this only
         // sorts it into relocation classes, from the bits rather than from operand values.
         // FEAT_CMPBR's CB<cc>, CBB<cc> and CBH<cc> (0x74xxxxxx/0x75xxxxxx, sf at bit 31, a
@@ -178,6 +184,165 @@ namespace shng::detail::decode {
             }
         }
 #endif
+
+#ifdef SHNG_CAPSTONE_RISCV
+        constexpr auto xbit(std::uint32_t r) -> std::uint32_t {
+            return 1U << r;
+        }
+
+        constexpr std::uint32_t reg_ra = xbit(1);
+        constexpr std::uint32_t reg_sp = xbit(2);
+
+        /// insn::regs of a 32-bit instruction word.
+        auto rv64_regs(std::uint32_t w) -> std::uint32_t {
+            const std::uint32_t rd  = xbit(field(w, 7, 5));
+            const std::uint32_t rs1 = xbit(field(w, 15, 5));
+            const std::uint32_t rs2 = xbit(field(w, 20, 5));
+            const std::uint32_t rs3 = xbit(field(w, 27, 5));
+            switch (field(w, 0, 7)) {
+                case 0x17: // AUIPC; with rd = x0 it is also the Zicfilp lpad, which reads x7
+                    return rd == xbit(0) ? rd | xbit(7) : rd;
+                case 0x37: // LUI
+                case 0x6F: // JAL
+                    return rd;
+                case 0x67: // JALR
+                case 0x03: // LOAD
+                case 0x13: // OP-IMM
+                case 0x1B: // OP-IMM-32
+                case 0x0F: // MISC-MEM
+                    return rd | rs1;
+                case 0x23: // STORE
+                case 0x63: // BRANCH
+                    return rs1 | rs2;
+                case 0x2F: // AMO; the Q width (Zacas amocas.q) uses the pairs rd/rd+1, rs2/rs2+1
+                    if (field(w, 12, 3) == 4) {
+                        return rd | rs1 | rs2 | xbit(field(w, 7, 5) | 1U) |
+                               xbit(field(w, 20, 5) | 1U);
+                    }
+                    return rd | rs1 | rs2;
+                case 0x07: // LOAD-FP: vector strided loads take an x-register rs2
+                case 0x27: // STORE-FP: likewise
+                case 0x33: // OP
+                case 0x3B: // OP-32
+                case 0x53: // OP-FP
+                    return rd | rs1 | rs2;
+                case 0x73: { // SYSTEM: funct3 0 and 4 (privileged, HLV/HSV, MOPs) may use rs2
+                    if (w == 0x0000'0073U) {
+                        // ecall reads its arguments a0..a7 and the syscall number (a7, or t0 on
+                        // FreeBSD).
+                        return rd | rs1 | rs2 | xbit(5) | (0xFFU << 10U);
+                    }
+                    const std::uint32_t funct3 = field(w, 12, 3);
+                    return funct3 == 0 || funct3 == 4 ? rd | rs1 | rs2 : rd | rs1;
+                }
+                default: // R4 (FMADD family), vector, custom and reserved opcodes
+                    return rd | rs1 | rs2 | rs3;
+            }
+        }
+
+        /// insn::regs of a compressed instruction.
+        auto rv64c_regs(std::uint32_t h) -> std::uint32_t {
+            const std::uint32_t funct3 = field(h, 13, 3);
+            const std::uint32_t r11    = xbit(field(h, 7, 5));
+            const std::uint32_t r6     = xbit(field(h, 2, 5));
+            const std::uint32_t p9     = xbit(8U + field(h, 7, 3));
+            const std::uint32_t p4     = xbit(8U + field(h, 2, 3));
+            switch (field(h, 0, 2)) {
+                case 0: // C.ADDI4SPN and the rs1'-relative loads and stores
+                    return p9 | p4 | (funct3 == 0 ? reg_sp : 0U);
+                case 1:
+                    switch (funct3) {
+                        case 4: // C.SRLI .. C.ADDW
+                            return p9 | p4;
+                        case 5: // C.J
+                            return 0;
+                        case 6: // C.BEQZ
+                        case 7: // C.BNEZ
+                            return p9;
+                        default: // C.ADDI, C.ADDIW, C.LI, C.LUI, C.ADDI16SP (rd = sp)
+                            return r11;
+                    }
+                default:
+                    switch (funct3) {
+                        case 0: // C.SLLI
+                            return r11;
+                        case 1: // C.FLDSP
+                        case 2: // C.LWSP
+                        case 3: // C.LDSP
+                            return r11 | reg_sp;
+                        case 4: // C.JR, C.MV, C.EBREAK, C.JALR, C.ADD
+                            return r11 | r6 | (field(h, 12, 1) != 0 ? reg_ra : 0U);
+                        default: // C.FSDSP, C.SWSP, C.SDSP
+                            return r6 | reg_sp;
+                    }
+            }
+        }
+
+        // Like classify_aarch64, this sorts an encoding Capstone accepted, from its bits.
+        // Capstone enables any feature it maps to no mode flag, so some vendor tables (CORE-V
+        // XCValu on 0x2B/0x5B) decode too; none of those is pc-relative, so they are plain with
+        // all fields in regs. The pc-relative XCVbi does not decode in RV64 mode.
+        auto classify_rv64(std::uint32_t w, std::uintptr_t pc, insn &out) -> void {
+            const auto rd = static_cast<std::uint8_t>(field(w, 7, 5));
+            switch (field(w, 0, 7)) {
+                case 0x17:
+                    out.kind   = kind::pc_rel_addr;
+                    out.target = add_offset(pc, sext(w & 0xFFFF'F000U, 32));
+                    out.reg    = rd;
+                    break;
+                case 0x6F: {
+                    const std::uint32_t imm = (field(w, 31, 1) << 20) | (field(w, 12, 8) << 12) |
+                                              (field(w, 20, 1) << 11) | (field(w, 21, 10) << 1);
+                    out.kind                = rd == 0 ? kind::rel_jump : kind::rel_call;
+                    out.target              = add_offset(pc, sext(imm, 21));
+                    out.reg                 = rd;
+                    out.ends_flow           = rd == 0;
+                    break;
+                }
+                case 0x63: {
+                    const std::uint32_t imm = (field(w, 31, 1) << 12) | (field(w, 7, 1) << 11) |
+                                              (field(w, 25, 6) << 5) | (field(w, 8, 4) << 1);
+                    out.kind                = kind::cond_jump;
+                    out.target              = add_offset(pc, sext(imm, 13));
+                    break;
+                }
+                case 0x67:
+                    out.kind      = w == 0x0000'8067U ? kind::ret : kind::indirect_branch;
+                    out.reg       = rd;
+                    out.ends_flow = rd == 0;
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        auto classify_rv64c(std::uint32_t h, std::uintptr_t pc, insn &out) -> void {
+            if ((h & 0xE003U) == 0xA001U) {
+                // C.J: imm[11|4|9:8|10|6|7|3:1|5] in bits 12..2.
+                const std::uint32_t imm = (field(h, 12, 1) << 11) | (field(h, 11, 1) << 4) |
+                                          (field(h, 9, 2) << 8) | (field(h, 8, 1) << 10) |
+                                          (field(h, 7, 1) << 6) | (field(h, 6, 1) << 7) |
+                                          (field(h, 3, 3) << 1) | (field(h, 2, 1) << 5);
+                out.kind                = kind::rel_jump;
+                out.target              = add_offset(pc, sext(imm, 12));
+                out.ends_flow           = true;
+            } else if ((h & 0xC003U) == 0xC001U) {
+                // C.BEQZ/C.BNEZ: imm[8|4:3] in bits 12..10, imm[7:6|2:1|5] in bits 6..2.
+                const std::uint32_t imm = (field(h, 12, 1) << 8) | (field(h, 10, 2) << 3) |
+                                          (field(h, 5, 2) << 6) | (field(h, 3, 2) << 1) |
+                                          (field(h, 2, 1) << 5);
+                out.kind                = kind::cond_jump;
+                out.target              = add_offset(pc, sext(imm, 9));
+                out.reg                 = static_cast<std::uint8_t>(8U + field(h, 7, 3));
+            } else if ((h & 0xE07FU) == 0x8002U && field(h, 7, 5) != 0) {
+                // C.JR (bit 12 clear) and C.JALR (bit 12 set); rs2 = 0 and rs1 != 0.
+                const bool link = field(h, 12, 1) != 0;
+                out.kind        = !link && field(h, 7, 5) == 1 ? kind::ret : kind::indirect_branch;
+                out.reg         = link ? 1 : 0;
+                out.ends_flow   = !link;
+            }
+        }
+#endif
     } // namespace
 
     auto decoder::open(isa mode) -> std::expected<decoder, error> {
@@ -193,7 +358,16 @@ namespace shng::detail::decode {
             return make_error(errc::invalid_argument);
 #endif
         } else if (mode == isa::rv64) {
-            return make_error(errc::unsupported_instruction);
+#ifdef SHNG_CAPSTONE_RISCV
+            cs_architecture = CS_ARCH_RISCV;
+            // cs_mode is a flag set; Capstone expects OR-ed values outside its enumerators.
+            // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+            cs_flags = static_cast<cs_mode>(CS_MODE_RISCV64 | CS_MODE_RISCV_C | CS_MODE_RISCV_FD |
+                                            CS_MODE_RISCV_A | CS_MODE_RISCV_ZBA |
+                                            CS_MODE_RISCV_ZBB | CS_MODE_RISCV_ZBS);
+#else
+            return make_error(errc::invalid_argument);
+#endif
         }
 
         csh          handle = 0;
@@ -237,6 +411,23 @@ namespace shng::detail::decode {
                 out.raw = std::byteswap(out.raw);
             }
             classify_aarch64(out.raw, address, out);
+            return out;
+        }
+#endif
+#ifdef SHNG_CAPSTONE_RISCV
+        if (mode_ == isa::rv64) {
+            // bytes past `length` are zero, so a compressed instruction leaves the high half 0.
+            std::memcpy(&out.raw, out.bytes.data(), sizeof out.raw);
+            if constexpr (std::endian::native == std::endian::big) {
+                out.raw = std::byteswap(out.raw);
+            }
+            if (ci->size == 2) {
+                out.regs = rv64c_regs(out.raw);
+                classify_rv64c(out.raw, address, out);
+            } else {
+                out.regs = rv64_regs(out.raw);
+                classify_rv64(out.raw, address, out);
+            }
             return out;
         }
 #endif
