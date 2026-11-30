@@ -40,6 +40,7 @@ RV64 has no direct branch with practical reach (`JAL` reaches +/-1 MiB, conditio
 
 Mid hooks target arbitrary addresses, where t1 may be live.
 
+- **How the inline engine sees it.** A mid hook is an inner inline hook to its stub, as on the other arches. The inline engine's scratch register is t1 for inline hooks, `options::scratch_register` when set, and none for a mid hook without it. With no scratch register, RV64 `rel32` is `JAL x0` (4 bytes, +/-1 MiB) for the patch and the jump back alike, and every R-based relocation fails as stated below.
 - **Default patch** at the target: `JAL x0, stub`, 4 bytes, no clobber. The stub (and its trampoline, allocated with it) must lie within +/-1 MiB of the target. Near memory at that distance is often unavailable; then the hook fails with `errc::ip_relative_out_of_range`.
 - **Opt-in long form.** A new field `options::scratch_register` (`std::uint8_t`, 0 = none, else the number of an x-register the user knows is dead at the target and after the stolen range; the library cannot check liveness, and rejects sp, gp and tp (2, 3, 4) and numbers above 31 with `errc::invalid_argument`) lets the patch use `AUIPC r, hi; JALR x0, lo(r)` (8 bytes, +/-2 GiB) and the jump back use the same register. `allow_scratch_clobber` keeps its ARM64 meaning and is ignored on RV64, where the inline rule above already covers entry hooks.
 - **The stub** saves x1..x31, f0..f31 (64-bit, D extension), fcsr and pc on a 16-aligned frame below sp (the psABI has no red zone), calls `callback(context *, void *)`, restores everything, and resumes:
