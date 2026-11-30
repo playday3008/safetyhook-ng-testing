@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <expected>
+#include <initializer_list>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -29,9 +30,6 @@
 #include "support/code_buffer.hpp"
 #include "support/counting_threads.hpp"
 #include "support/sample_code.hpp"
-
-// RV64 cannot create these hooks until the inline hook engine (Task 4) lands.
-#ifndef SHNG_ARCH_RV64
 
 #if defined(_MSC_VER)
 #    define SHNG_TEST_NOINLINE __declspec(noinline)
@@ -430,25 +428,11 @@ TEST_CASE("rip-relative target relocates", "[inline]") {
 }
 #endif
 
-#ifdef SHNG_ARCH_ARM64
+#if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
 namespace {
     using test::a64;
 
-    constexpr std::uint32_t k_bti_jc    = 0xD503'24DFU;
-    constexpr std::uint32_t k_ldr_x16_8 = 0x5800'0050U;
-    constexpr std::uint32_t k_br_x16    = 0xD61F'0200U;
-    constexpr std::uint32_t k_b_mask    = 0xFC00'0000U;
-    constexpr std::uint32_t k_b         = 0x1400'0000U;
-    /// Beyond imm19 (+/-1 MiB, LDR literal, CBZ) but inside imm26 (+/-128 MiB, B).
-    constexpr std::uintptr_t k_mid_distance = std::uintptr_t {4} << 20;
-    /// Beyond imm26.
-    constexpr std::uintptr_t k_far_distance = std::uintptr_t {512} << 20;
-
     using user_policies = with_alloc<test_policies, alloc::user>;
-
-    struct hot_only {
-        static constexpr std::array forms {jump_form::hot_patch};
-    };
 
     template<class P>
     using user_patched = with_patch<user_policies, P>;
@@ -473,16 +457,6 @@ namespace {
         return q;
     }
 
-    /// Where the `B` at `at` goes.
-    auto b_target(std::uintptr_t at) -> std::uintptr_t {
-        const std::uint32_t w   = word_at(at);
-        auto                imm = static_cast<std::int64_t>(w & 0x03FF'FFFFU);
-        if ((imm & 0x0200'0000) != 0) {
-            imm -= 0x0400'0000;
-        }
-        return at + static_cast<std::uintptr_t>(imm * 4);
-    }
-
     /// An arena of arena::max_size bytes at least `distance` from `near`, for alloc::user.
     struct placed_arena {
         placed_arena(std::uintptr_t near, std::uintptr_t distance)
@@ -493,6 +467,34 @@ namespace {
         test::code_buffer mem;
         arena             region {mem.address(), mem.address(), mem.size()};
     };
+} // namespace
+#endif
+
+#ifdef SHNG_ARCH_ARM64
+namespace {
+    constexpr std::uint32_t k_bti_jc    = 0xD503'24DFU;
+    constexpr std::uint32_t k_ldr_x16_8 = 0x5800'0050U;
+    constexpr std::uint32_t k_br_x16    = 0xD61F'0200U;
+    constexpr std::uint32_t k_b_mask    = 0xFC00'0000U;
+    constexpr std::uint32_t k_b         = 0x1400'0000U;
+    /// Beyond imm19 (+/-1 MiB, LDR literal, CBZ) but inside imm26 (+/-128 MiB, B).
+    constexpr std::uintptr_t k_mid_distance = std::uintptr_t {4} << 20;
+    /// Beyond imm26.
+    constexpr std::uintptr_t k_far_distance = std::uintptr_t {512} << 20;
+
+    struct hot_only {
+        static constexpr std::array forms {jump_form::hot_patch};
+    };
+
+    /// Where the `B` at `at` goes.
+    auto b_target(std::uintptr_t at) -> std::uintptr_t {
+        const std::uint32_t w   = word_at(at);
+        auto                imm = static_cast<std::int64_t>(w & 0x03FF'FFFFU);
+        if ((imm & 0x0200'0000) != 0) {
+            imm -= 0x0400'0000;
+        }
+        return at + static_cast<std::uintptr_t>(imm * 4);
+    }
 
     /// cbz w0, #16; mov w0, #7; nop; ret; mov w0, #9; ret: 9 for 0, else 7. The CBZ target is
     /// just past the 16 bytes abs_indirect steals.
@@ -932,6 +934,415 @@ TEST_CASE("ARM64 has no hot patch and needs aligned targets", "[inline]") {
 }
 #endif
 
+#ifdef SHNG_ARCH_RV64
+namespace {
+    constexpr std::uint8_t k_t1 = 6;
+    constexpr std::uint8_t k_t2 = 7;
+    constexpr std::uint8_t k_t3 = 28;
+
+    constexpr std::uint32_t k_auipc_t1_0 = 0x0000'0317U; // auipc t1, 0
+    constexpr std::uint16_t k_c_nop      = 0x0001U;
+    /// Beyond JAL (+/-1 MiB) but inside AUIPC (+/-2 GiB) reach.
+    constexpr std::uintptr_t k_mid_distance = std::uintptr_t {16} << 20;
+    /// Beyond AUIPC reach.
+    constexpr std::uintptr_t k_far_distance = std::uintptr_t {4} << 30;
+
+    /// Little-endian instruction bytes; a word whose low bits are not 11 is a compressed
+    /// halfword.
+    auto rv(std::initializer_list<std::uint32_t> words) -> std::vector<std::uint8_t> {
+        std::vector<std::uint8_t> out;
+        for (const std::uint32_t w : words) {
+            const std::size_t n = (w & 3U) == 3U ? 4 : 2;
+            for (std::size_t b = 0; b < n; ++b) {
+                out.push_back(static_cast<std::uint8_t>(w >> (8 * b)));
+            }
+        }
+        return out;
+    }
+
+    auto half_at(std::uintptr_t address) -> std::uint16_t {
+        std::uint16_t h {};
+        std::memcpy(&h, reinterpret_cast<const void *>(address), sizeof(h));
+        return h;
+    }
+
+    auto rd_of(std::uint32_t w) -> std::uint8_t {
+        return static_cast<std::uint8_t>((w >> 7) & 0x1FU);
+    }
+
+    auto sext(std::uint32_t v, unsigned bits) -> std::int64_t {
+        const std::uint32_t sign = 1U << (bits - 1);
+        return static_cast<std::int64_t>(v ^ sign) - static_cast<std::int64_t>(sign);
+    }
+
+    /// Where `AUIPC r, hi; JALR x0, lo(r)` at `at` goes.
+    auto pair_target(std::uintptr_t at) -> std::uintptr_t {
+        const std::uint32_t hi = word_at(at);
+        const std::uint32_t lo = word_at(at + 4);
+        REQUIRE((hi & 0x7FU) == 0x17U);
+        REQUIRE((lo & 0x7FFFU) == 0x67U);
+        REQUIRE(((lo >> 15) & 0x1FU) == rd_of(hi));
+        return at + static_cast<std::uintptr_t>(sext(hi & 0xFFFF'F000U, 32) + sext(lo >> 20, 12));
+    }
+
+    /// Where the literal of the absolute jump `AUIPC r, 0; LD r, off(r); JALR x0, 0(r)` at `at`
+    /// lies.
+    auto abs_literal(std::uintptr_t at) -> std::uintptr_t {
+        REQUIRE(word_at(at) == k_auipc_t1_0);
+        return at + static_cast<std::uintptr_t>(sext(word_at(at + 4) >> 20, 12));
+    }
+
+    /// beqz a0, 16; li a0, 7; ret; nop; li a0, 9; ret: 9 for 0, else 7. rel32 steals the branch
+    /// and the first li; the branch target lies past them.
+    constexpr auto k_beqz =
+        a64<6>({0x0005'0863, 0x0070'0513, 0x0000'8067, 0x0000'0013, 0x0090'0513, 0x0000'8067});
+
+    /// nop; auipc a1, 0; lw a0, `off`(a1); ret; then 1234 at 32. rel32 steals the nop and the
+    /// AUIPC; the LW, its %pcrel_lo partner, stays in place.
+    auto make_auipc_lw(std::int32_t off) -> test::code_buffer {
+        std::array<std::uint8_t, 36> bytes {};
+        const std::uint32_t          lw   = (static_cast<std::uint32_t>(off) << 20) | 0x0005'A503U;
+        const auto                   code = a64<4>({0x0000'0013, 0x0000'0597, lw, 0x0000'8067});
+        std::ranges::copy(code, bytes.begin());
+        const std::uint32_t value = 1234;
+        std::memcpy(bytes.data() + 32, &value, sizeof(value));
+        return test::make_code(bytes);
+    }
+
+    /// At +2, after a c.nop: c.li a0, 1; addi a0, a0, 100 x2; c.addi a0, 1; addi a0, a0, 100
+    /// x3; c.jr ra: 502, from a 2-aligned entry. rel32 covers 10 bytes, abs_indirect 24.
+    auto make_mixed() -> test::code_buffer {
+        return test::make_code(rv({0x0001,
+                                   0x4505,
+                                   0x0645'0513,
+                                   0x0645'0513,
+                                   0x0505,
+                                   0x0645'0513,
+                                   0x0645'0513,
+                                   0x0645'0513,
+                                   0x8082}));
+    }
+} // namespace
+
+TEST_CASE("RV64 rel32 patch is AUIPC t1 + JALR to the destination", "[inline]") {
+    using hook_t = inline_hook<int(), patched<patch::rel32_only>>;
+    auto code    = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    auto h = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100);
+    REQUIRE(h.has_value());
+    slot<hook_t>::hook = std::move(*h);
+    auto &hook         = slot<hook_t>::hook;
+    CHECK(hook.original_bytes().size() == 8);
+    CHECK(rd_of(word_at(code.address())) == k_t1);
+    const std::uintptr_t to    = pair_target(code.address());
+    const auto           entry = reinterpret_cast<std::uintptr_t>(hook.original());
+    // Straight to the destination, or to the thunk at the start of the trampoline.
+    if (to != reinterpret_cast<std::uintptr_t>(&slot<hook_t>::plus_100)) {
+        CHECK(word_at(to) == k_auipc_t1_0);
+        CHECK(entry > to);
+    }
+    // The two stolen instructions, unchanged, start original().
+    CHECK(word_at(entry) == word_at(reinterpret_cast<std::uintptr_t>(k_ret43.data())));
+    CHECK(code.as<int()>()() == 143);
+    CHECK(hook.original()() == 43);
+    hook.reset();
+    CHECK(bytes_at(code.address(), k_ret43.size()) == to_vector(k_ret43));
+}
+
+TEST_CASE("RV64 disable restarts a thread stopped inside the patch", "[inline]") {
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    SECTION("rel32") {
+        using hook_t =
+            inline_hook<int(), with_threads<patched<patch::rel32_only>, test::counting_threads>>;
+        auto h = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100);
+        REQUIRE(h.has_value());
+        REQUIRE(h->disable().has_value());
+        // A thread on the JALR has run only the AUIPC into the dead t1.
+        CHECK(test::counting_threads::has_map(code.address() + 4, code.address()));
+    }
+    SECTION("abs_indirect") {
+        using hook_t =
+            inline_hook<int(), with_threads<patched<patch::abs_only>, test::counting_threads>>;
+        auto h = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100);
+        REQUIRE(h.has_value());
+        REQUIRE(h->disable().has_value());
+        CHECK(test::counting_threads::has_map(code.address() + 4, code.address()));
+        CHECK(test::counting_threads::has_map(code.address() + 8, code.address()));
+    }
+}
+
+TEST_CASE("RV64 abs form installs without an opt-in", "[inline]") {
+    using hook_t = inline_hook<int(), patched<patch::abs_only>>;
+    auto code    = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    auto h = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100);
+    REQUIRE(h.has_value());
+    slot<hook_t>::hook = std::move(*h);
+    auto &hook         = slot<hook_t>::hook;
+    CHECK(hook.form() == jump_form::abs_indirect);
+    // A page-aligned target: AUIPC, LD, JALR, NOP, then the literal at +16.
+    CHECK(hook.original_bytes().size() == 24);
+    CHECK(abs_literal(code.address()) == code.address() + 16);
+    CHECK(quad_at(code.address() + 16) ==
+          reinterpret_cast<std::uintptr_t>(&slot<hook_t>::plus_100));
+    CHECK(code.as<int()>()() == 143);
+    CHECK(hook.original()() == 43);
+    hook.reset();
+    CHECK(bytes_at(code.address(), k_ret43.size()) == to_vector(k_ret43));
+}
+
+TEST_CASE("RV64 destination beyond AUIPC reach goes through a thunk", "[inline]") {
+    using hook_t = inline_hook<int(), patched<patch::rel32_only>>;
+    auto code    = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    // li a0, 7; ret
+    const auto far =
+        test::make_code_away(code.address(), k_far_distance, a64<2>({0x0070'0513, 0x0000'8067}));
+    if (far.address() == 0) {
+        SKIP("no page could be mapped 4 GiB or more from the target");
+    }
+    auto h = hook_t::create(code.as<int()>(), far.as<int()>());
+    REQUIRE(h.has_value());
+    CHECK(code.as<int()>()() == 7);
+    CHECK(h->original()() == 43);
+
+    const std::uintptr_t thunk = pair_target(code.address());
+    CHECK(quad_at(abs_literal(thunk)) == far.address());
+    const auto entry = reinterpret_cast<std::uintptr_t>(h->original());
+    CHECK(entry > thunk);
+    CHECK(entry <= thunk + 26);
+    h->reset();
+    CHECK(code.as<int()>()() == 43);
+}
+
+TEST_CASE("RV64 trampoline beyond AUIPC reach", "[inline]") {
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    placed_arena far {code.address(), k_far_distance};
+    if (!far.ok()) {
+        SKIP("no page could be mapped 4 GiB or more from the target");
+    }
+    const options o {.user_arena = &far.region};
+
+    SECTION("rel32 fails and leaves the target unchanged") {
+        using hook_t = inline_hook<int(), user_policies>;
+        const auto h = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100, o);
+        REQUIRE_FALSE(h.has_value());
+        CHECK(h.error().code == errc::no_memory_in_range);
+        REQUIRE(h.error().attempt_count == 1);
+        CHECK(h.error().attempts[0].form == jump_form::rel32);
+        CHECK(bytes_at(code.address(), k_ret43.size()) == to_vector(k_ret43));
+        CHECK(code.as<int()>()() == 43);
+    }
+    SECTION("abs_indirect returns through t1") {
+        using hook_t = inline_hook<int(), user_patched<patch::abs_only>>;
+        auto h       = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100, o);
+        REQUIRE(h.has_value());
+        slot<hook_t>::hook = std::move(*h);
+        auto      &hook    = slot<hook_t>::hook;
+        const auto entry   = reinterpret_cast<std::uintptr_t>(hook.original());
+        CHECK(entry >= far.mem.address());
+        CHECK(entry < far.mem.address() + far.mem.size());
+        // The six stolen instructions, then the absolute jump back past them.
+        CHECK(quad_at(abs_literal(entry + 24)) == code.address() + 24);
+        CHECK(code.as<int()>()() == 143);
+        CHECK(hook.original()() == 43);
+        hook.reset();
+        CHECK(code.as<int()>()() == 43);
+    }
+}
+
+// Catch2's assertion macros count as branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("RV64 conditional branch in the stolen bytes", "[inline]") {
+    auto code = test::make_code(k_beqz);
+    REQUIRE(code.address() != 0);
+    const auto fn = code.as<int(int)>();
+    REQUIRE(fn(0) == 9);
+    REQUIRE(fn(1) == 7);
+
+    const auto check = [&](auto &hook) -> void {
+        CHECK(fn(0) == 109);
+        CHECK(fn(1) == 107);
+        CHECK(hook.original()(0) == 9);
+        CHECK(hook.original()(1) == 7);
+        hook.reset();
+        CHECK(bytes_at(code.address(), k_beqz.size()) == to_vector(k_beqz));
+    };
+
+    SECTION("default trampoline") {
+        using hook_t = inline_hook<int(int), patched<patch::rel32_only>>;
+        auto h       = hook_t::create(fn, &arg_slot<hook_t>::plus_100);
+        REQUIRE(h.has_value());
+        arg_slot<hook_t>::hook = std::move(*h);
+        check(arg_slot<hook_t>::hook);
+    }
+    SECTION("trampoline beyond JAL reach: the taken path goes through R") {
+        placed_arena mid {code.address(), k_mid_distance};
+        if (!mid.ok()) {
+            SKIP("no page could be mapped 16 MiB or more from the target");
+        }
+        using hook_t = inline_hook<int(int), user_policies>;
+        auto h       = hook_t::create(fn, &arg_slot<hook_t>::plus_100, {.user_arena = &mid.region});
+        REQUIRE(h.has_value());
+        arg_slot<hook_t>::hook = std::move(*h);
+        check(arg_slot<hook_t>::hook);
+    }
+}
+
+TEST_CASE("RV64 AUIPC whose partner lies after the stolen bytes", "[inline]") {
+    SECTION("the partner reads past the stolen bytes: rd is rebuilt exactly") {
+        auto code = make_auipc_lw(28);
+        REQUIRE(code.address() != 0);
+        REQUIRE(code.as<int()>()() == 1234);
+        const auto run = [&](auto &hook) -> void {
+            CHECK(code.as<int()>()() == 1334);
+            CHECK(hook.original()() == 1234);
+            hook.reset();
+            CHECK(code.as<int()>()() == 1234);
+        };
+        SECTION("default trampoline") {
+            using hook_t = inline_hook<int(), patched<patch::rel32_only>>;
+            auto h       = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100);
+            REQUIRE(h.has_value());
+            slot<hook_t>::hook = std::move(*h);
+            run(slot<hook_t>::hook);
+        }
+        SECTION("trampoline beyond JAL reach") {
+            placed_arena mid {code.address(), k_mid_distance};
+            if (!mid.ok()) {
+                SKIP("no page could be mapped 16 MiB or more from the target");
+            }
+            using hook_t = inline_hook<int(), user_policies>;
+            auto h       = hook_t::create(code.as<int()>(),
+                                          &slot<hook_t>::plus_100,
+                                          {.user_arena = &mid.region});
+            REQUIRE(h.has_value());
+            slot<hook_t>::hook = std::move(*h);
+            run(slot<hook_t>::hook);
+        }
+    }
+    SECTION("the partner reads the stolen bytes: refused, target unchanged") {
+        // lw a0, -4(a1) loads the nop, 19, which the patch would replace.
+        auto code = make_auipc_lw(-4);
+        REQUIRE(code.address() != 0);
+        REQUIRE(code.as<int()>()() == 19);
+        const auto before = bytes_at(code.address(), 16);
+        using hook_t      = inline_hook<int(), test_policies>;
+        const auto h      = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100);
+        REQUIRE_FALSE(h.has_value());
+        CHECK(h.error().code == errc::unsupported_instruction);
+        CHECK(bytes_at(code.address(), 16) == before);
+        CHECK(code.as<int()>()() == 19);
+    }
+}
+
+TEST_CASE("RV64 compressed instructions in the stolen bytes", "[inline]") {
+    auto code = make_mixed();
+    REQUIRE(code.address() != 0);
+    const std::uintptr_t target = code.address() + 2;
+    const auto           fn     = reinterpret_cast<int (*)()>(target);
+    REQUIRE(fn() == 502);
+    const auto before = bytes_at(target, 26);
+
+    SECTION("rel32 pads the 2-byte remainder with C.NOP") {
+        using hook_t = inline_hook<int(), patched<patch::rel32_only>>;
+        auto h       = hook_t::create(fn, &slot<hook_t>::plus_100);
+        REQUIRE(h.has_value());
+        slot<hook_t>::hook = std::move(*h);
+        auto &hook         = slot<hook_t>::hook;
+        CHECK(hook.original_bytes().size() == 10);
+        CHECK(half_at(target + 8) == k_c_nop);
+        CHECK(fn() == 602);
+        CHECK(hook.original()() == 502);
+        hook.reset();
+    }
+    SECTION("abs_indirect at a 2-aligned target") {
+        using hook_t = inline_hook<int(), patched<patch::abs_only>>;
+        auto h       = hook_t::create(fn, &slot<hook_t>::plus_100);
+        REQUIRE(h.has_value());
+        slot<hook_t>::hook = std::move(*h);
+        auto &hook         = slot<hook_t>::hook;
+        // 22 bytes of patch, its literal 8-aligned, then a C.NOP over the rest of the last
+        // stolen instruction.
+        CHECK(hook.original_bytes().size() == 24);
+        CHECK(abs_literal(target) % 8 == 0);
+        CHECK(half_at(target + 22) == k_c_nop);
+        CHECK(fn() == 602);
+        CHECK(hook.original()() == 502);
+        hook.reset();
+    }
+    CHECK(bytes_at(target, 26) == before);
+    CHECK(fn() == 502);
+}
+
+TEST_CASE("RV64 jump back skips a t1 the stolen code set", "[inline]") {
+    // li t1, 5; nop; add a0, t1, t1; ret: the add after the stolen bytes reads t1.
+    const auto bytes = a64<4>({0x0050'0313, 0x0000'0013, 0x0063'0533, 0x0000'8067});
+    auto       code  = test::make_code(bytes);
+    REQUIRE(code.address() != 0);
+    REQUIRE(code.as<int()>()() == 10);
+    placed_arena mid {code.address(), k_mid_distance};
+    if (!mid.ok()) {
+        SKIP("no page could be mapped 16 MiB or more from the target");
+    }
+    using hook_t = inline_hook<int(), user_policies>;
+    auto h = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100, {.user_arena = &mid.region});
+    REQUIRE(h.has_value());
+    slot<hook_t>::hook = std::move(*h);
+    auto      &hook    = slot<hook_t>::hook;
+    const auto entry   = reinterpret_cast<std::uintptr_t>(hook.original());
+    // Beyond JAL reach, the jump back after the two copies goes through t3.
+    CHECK(rd_of(word_at(entry + 8)) == k_t3);
+    CHECK(pair_target(entry + 8) == code.address() + 8);
+    CHECK(code.as<int()>()() == 110);
+    CHECK(hook.original()() == 10);
+    hook.reset();
+    CHECK(code.as<int()>()() == 10);
+}
+
+TEST_CASE("RV64 stolen bytes that reference every jump-back register fail", "[inline]") {
+    // add t3, t4, t5; add t1, t6, t1; li a0, 42; ret
+    const auto bytes = a64<4>({0x01EE'8E33, 0x006F'8333, 0x02A0'0513, 0x0000'8067});
+    auto       code  = test::make_code(bytes);
+    REQUIRE(code.address() != 0);
+    using hook_t = inline_hook<int(), test_policies>;
+    const auto h = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100);
+    REQUIRE_FALSE(h.has_value());
+    CHECK(h.error().code == errc::unsupported_instruction);
+    CHECK(bytes_at(code.address(), bytes.size()) == to_vector(bytes));
+}
+
+TEST_CASE("RV64 scratch_register replaces t1", "[inline]") {
+    using hook_t = inline_hook<int(), patched<patch::rel32_only>>;
+    auto code    = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    SECTION("a valid register") {
+        auto h = hook_t::create(code.as<int()>(),
+                                &slot<hook_t>::plus_100,
+                                options {.scratch_register = k_t2});
+        REQUIRE(h.has_value());
+        slot<hook_t>::hook = std::move(*h);
+        CHECK(rd_of(word_at(code.address())) == k_t2);
+        CHECK(code.as<int()>()() == 143);
+        CHECK(slot<hook_t>::hook.original()() == 43);
+        slot<hook_t>::hook.reset();
+    }
+    SECTION("sp, gp, tp and numbers above 31 are refused") {
+        for (const std::uint8_t bad : {2, 3, 4, 32}) {
+            CAPTURE(bad);
+            const auto h = hook_t::create(code.as<int()>(),
+                                          &slot<hook_t>::plus_100,
+                                          options {.scratch_register = bad});
+            REQUIRE_FALSE(h.has_value());
+            CHECK(h.error().code == errc::invalid_argument);
+        }
+    }
+    CHECK(bytes_at(code.address(), k_ret43.size()) == to_vector(k_ret43));
+}
+#endif
+
 TEST_CASE("start_disabled does not patch", "[inline]") {
     using hook_t = inline_hook<int(), test_policies>;
     auto code    = test::make_code(k_ret43);
@@ -1011,11 +1422,15 @@ TEST_CASE("disable maps cover the trampoline jump back", "[inline]") {
     auto h = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100);
     REQUIRE(h.has_value());
     const auto entry = reinterpret_cast<std::uintptr_t>(h->original());
-    // rel32 steals `mov eax, 42` (ARM64: `mov w0, #42`) alone, copied unchanged, so the jump
-    // back follows its copy. On ARM64 the copy comes after the `BTI jc` at the entry.
+    // rel32 steals `mov eax, 42` (ARM64: `mov w0, #42`; RV64: `li a0, 42; li a1, 1`), copied
+    // unchanged, so the jump back follows the copy. On ARM64 the copy comes after the `BTI jc`
+    // at the entry.
 #ifdef SHNG_ARCH_ARM64
     constexpr std::size_t k_stolen = 4;
     constexpr std::size_t k_bti    = 4;
+#elifdef SHNG_ARCH_RV64
+    constexpr std::size_t k_stolen = 8;
+    constexpr std::size_t k_bti    = 0;
 #else
     constexpr std::size_t k_stolen = 5;
     constexpr std::size_t k_bti    = 0;
@@ -1050,5 +1465,3 @@ TEST_CASE("stdcall hook", "[inline]") {
     CHECK(g_triple(4) == 12);
 }
 #endif
-
-#endif // SHNG_ARCH_RV64

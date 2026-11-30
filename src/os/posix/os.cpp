@@ -29,8 +29,11 @@ namespace shng::os {
         ::munmap(reinterpret_cast<void *>(address), size);
     }
 
+#if !(defined(SHNG_OS_LINUX) && defined(SHNG_ARCH_RV64))
+    // Linux RV64 has its own, in src/os/linux/os.cpp.
     void flush_icache(std::uintptr_t address, std::size_t size) {
         __builtin___clear_cache(reinterpret_cast<char *>(address),
                                 reinterpret_cast<char *>(address + size));
     }
+#endif
 } // namespace shng::os

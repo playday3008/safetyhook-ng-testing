@@ -278,7 +278,7 @@ namespace shng {
                 return make_error(errc::ip_relative_out_of_range, target);
             }
 #endif
-            const auto a = detail::analyze_inline(target, form, o);
+            const auto a = detail::analyze_inline(target, form, o, detail::patch_site::any_address);
             if (!a) {
                 return std::unexpected {a.error()};
             }

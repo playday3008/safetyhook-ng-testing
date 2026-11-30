@@ -351,6 +351,30 @@ TEST_CASE("arm64 max_address follows the highest mapping", "[os]") {
 #    endif
 }
 
+TEST_CASE("rv64 max_address follows the highest mapping", "[os]") {
+    constexpr std::uint64_t k4  = 0x1000;
+    constexpr std::uint64_t b37 = std::uint64_t {1} << 37;
+    constexpr std::uint64_t b38 = std::uint64_t {1} << 38;
+    constexpr std::uint64_t b47 = std::uint64_t {1} << 47;
+    // Sv39: the stack ends a little below 2^38.
+    STATIC_REQUIRE(shng::detail::rv64_max_address(0x3F'FFFF'F000, k4) == b38 - k4);
+    STATIC_REQUIRE(shng::detail::rv64_max_address(b38, k4) == b38 - k4);
+    // Sv48.
+    STATIC_REQUIRE(shng::detail::rv64_max_address(0x7FFF'FFFF'F000, k4) == b47 - k4);
+    // Sv57 with a mapping above 47 bits, which needs a hint the library never passes: capped.
+    STATIC_REQUIRE(shng::detail::rv64_max_address(0xFF'FFFF'FFFF'F000, k4) == b47 - k4);
+    // An end just past a power of two rounds up to the next.
+    STATIC_REQUIRE(shng::detail::rv64_max_address((b37 / 2) + k4, k4) == b37 - k4);
+    // Nothing known: Sv39, the smallest user space.
+    STATIC_REQUIRE(shng::detail::rv64_max_address(0, k4) == b38 - k4);
+
+#    ifdef SHNG_ARCH_RV64
+    const auto end = shng::detail::maps::highest_end();
+    REQUIRE(end.has_value());
+    CHECK(shng::os::info().max_address == shng::detail::rv64_max_address(*end, page()));
+#    endif
+}
+
 TEST_CASE("maps parser reports the gap between two mappings as free", "[memory][os]") {
     const auto p   = page();
     auto       mem = shng::os::allocate(3 * p, rw);

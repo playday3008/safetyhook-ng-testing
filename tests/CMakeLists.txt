@@ -22,6 +22,7 @@ add_executable(safetyhook-ng.tests
     test_mid_hook.cpp
     test_pointer_hook.cpp
     test_policy_concepts.cpp
+    test_rv64_inline_plan.cpp
     test_rv64_relocate.cpp
     test_umbrella.cpp
     test_vmt_hook.cpp

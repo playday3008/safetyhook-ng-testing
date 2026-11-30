@@ -31,6 +31,20 @@ namespace shng {
         ///     there on (not read again before it is written).
         /// x16 and x17 are not preserved across a call under AAPCS64, but code inside a function
         /// may still hold values in them, so set this only for targets known not to.
+        /// Ignored on RV64.
         bool allow_scratch_clobber = false;
+        /// RV64 only; ignored elsewhere. The number of an x-register (1..31) that is dead at the
+        /// target and after the stolen instructions, or 0 for none. The library cannot check
+        /// liveness; 2, 3 and 4 (sp, gp, tp) and numbers above 31 fail with
+        /// errc::invalid_argument.
+        ///   - inline_hook: replaces t1 (x6) in the patch (`AUIPC r, hi; JALR x0, lo(r)`, or
+        ///     the absolute form), in the destination thunk, and as the first jump-back
+        ///     candidate. Inline hooks need it only for a target that is not a function entry,
+        ///     where t1 may be live; the psABI makes t1 dead at every entry.
+        ///   - mid_hook: without it the patch and the jump back are `JAL x0` (+/-1 MiB, nothing
+        ///     clobbered); with it they go through this register (+/-2 GiB), and it is the only
+        ///     jump-back register: stolen instructions that reference it fail with
+        ///     errc::unsupported_instruction.
+        std::uint8_t scratch_register = 0;
     };
 } // namespace shng

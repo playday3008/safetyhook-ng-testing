@@ -16,6 +16,17 @@
 #include <safetyhook-ng/policy/threads.hpp>
 
 namespace shng::detail {
+    /// Where an inline patch goes, which decides on RV64 which registers the patch and the jump
+    /// back may clobber. x86, x64 and ARM64 ignore it.
+    enum class patch_site : std::uint8_t {
+        /// A function entry (inline_hook, batch). The psABI makes t1 dead there, so RV64 patches
+        /// through t1 (or options::scratch_register) and the jump back may fall back to t3..t6.
+        function_entry,
+        /// An arbitrary address (mid_hook). Nothing is known dead but
+        /// options::scratch_register; without it RV64 patches and jumps back with `JAL x0`.
+        any_address,
+    };
+
     /// What one jump form needs at `target`, found by decoding alone, before anything is
     /// allocated.
     struct inline_analysis {
@@ -27,15 +38,25 @@ namespace shng::detail {
         /// 14 for abs_indirect, 2 for hot_patch (whose jump also uses the 5 bytes before
         /// `target`). ARM64: 4 for rel32, 16 for abs_indirect, 4 more when the target is
         /// `PACIASP`/`PACIBSP`; after a `BTI c`/`j`/`jc` at the target they are counted from
-        /// target + 4.
+        /// target + 4. RV64: 8 for rel32 with a scratch register, 4 without (`JAL x0`), and
+        /// rv64::abs_jump_size(target), 20 to 26, for abs_indirect.
         std::size_t patch_size {};
-        /// Where the trampoline must live so every rel32 (ARM64: imm26) field in it and in the
-        /// patch reaches.
+        /// Where the trampoline must live so every rel32 (ARM64: imm26; RV64: AUIPC pair, or
+        /// JAL without a scratch register) field in it and in the patch reaches.
         alloc::near_range trampoline_range {};
         /// Upper bound on the trampoline, whatever address it ends up at.
         std::size_t trampoline_size {};
         /// options::allow_scratch_clobber, for the relocation of the stolen instructions.
         bool allow_scratch_clobber {};
+        /// RV64: the register the patch and the destination thunk load, t1 or
+        /// options::scratch_register; 0 when there is none and the patch is `JAL x0`.
+        std::uint8_t scratch {};
+        /// RV64: the jump-back register R, which the stolen instructions do not reference; 0
+        /// when there is no scratch register.
+        std::uint8_t resume_scratch {};
+        /// RV64: the instruction right after the stolen ones, the possible `%pcrel_lo` partner
+        /// of a final AUIPC; `length` 0 when it could not be decoded.
+        decode::insn next {};
     };
 
     /// Everything needed to write, enable and disable one inline hook.
@@ -72,8 +93,15 @@ namespace shng::detail {
     /// on ARM64, a target that is not 4-byte aligned; with errc::ip_relative_out_of_range for
     /// abs_indirect on ARM64 without `o.allow_scratch_clobber`, and on x64 when no address is in
     /// reach of every rip-relative operand. Only `o.allow_scratch_clobber` is read.
-    SHNG_API auto analyze_inline(std::uintptr_t target, jump_form form, const options &o)
-        -> std::expected<inline_analysis, error>;
+    ///
+    /// RV64 reads `o.scratch_register` and `site` instead (rv64::analyze): a target that is not
+    /// 2-byte aligned or a scratch_register of 2, 3, 4 or above 31 fails with
+    /// errc::invalid_argument; with no scratch register (any_address without scratch_register)
+    /// abs_indirect fails with errc::ip_relative_out_of_range; and when the stolen instructions
+    /// reference every jump-back candidate, errc::unsupported_instruction.
+    SHNG_API auto
+        analyze_inline(std::uintptr_t target, jump_form form, const options &o, patch_site site)
+            -> std::expected<inline_analysis, error>;
 
     /// Lays out the trampoline at `trampoline.exec` and encodes the patch that jumps from the
     /// target to `destination`. Reads the original bytes at the target; writes nothing.
@@ -88,6 +116,15 @@ namespace shng::detail {
     /// instructions start at target + 4, and on `PACIASP`/`PACIBSP` (an implicit `BTI c`) the
     /// patch is `BTI c` followed by the jump, and the PACIxSP is stolen and runs in the
     /// trampoline, so the destination is entered with LR unsigned.
+    ///
+    /// RV64 trampoline layout: `AUIPC s, 0; LD s, off(s); JALR x0, 0(s); pad; .quad destination`
+    /// through the scratch register s only when rel32 is used and `destination` is beyond
+    /// AUIPC reach of the target, then the relocated instructions (original_entry), then the jump
+    /// back to target + stolen: `JAL x0` when it reaches, else `AUIPC R, hi; JALR x0, lo(R)`,
+    /// else (abs_indirect, trampoline anywhere) the absolute form through R. The rel32 patch is
+    /// `AUIPC s, hi; JALR x0, lo(s)` to the destination or the thunk, or `JAL x0, destination`
+    /// with no scratch register; abs_indirect is the absolute form through s. Stolen bytes past
+    /// the patch are filled with NOP and, for an odd halfword, C.NOP.
     SHNG_API auto plan_inline(const inline_analysis   &a,
                               std::uintptr_t           destination,
                               const alloc::allocation &trampoline)

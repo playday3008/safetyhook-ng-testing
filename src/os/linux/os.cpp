@@ -4,6 +4,7 @@
 
 #include <expected>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <safetyhook-ng/error.hpp>
@@ -40,13 +41,9 @@ namespace shng::os {
             const auto           end = detail::regions::highest_end();
             const std::uintptr_t top = detail::arm64_max_address(end ? *end : 0, page);
 #elifdef SHNG_ARCH_RV64
-            // Sv39 (the common default), Sv48 or Sv57; read off the highest mapping like ARM64.
+            // Sv39, Sv48 or Sv57; read off the highest mapping like ARM64.
             const auto           end = detail::regions::highest_end();
-            const std::uintptr_t top =
-                (end && *end <= (std::uint64_t {1} << 47)
-                     ? std::min<std::uint64_t>(std::bit_ceil(*end), std::uint64_t {1} << 47)
-                     : std::uint64_t {1} << 38) -
-                page;
+            const std::uintptr_t top = detail::rv64_max_address(end ? *end : 0, page);
 #elifdef SHNG_ARCH_X86
             const std::uintptr_t top = 0xFFFFF000;
 #else
@@ -82,4 +79,23 @@ namespace shng::os {
         }
         return address;
     }
+
+#ifdef SHNG_ARCH_RV64
+    // A local FENCE.I would not reach harts running other threads of the process, frozen or not;
+    // riscv_flush_icache with flags 0 makes the kernel flush every hart the process runs on.
+    // libgcc's and compiler-rt's __clear_cache reach it through a libc symbol musl may lack.
+    // libc's syscall() is used because the raw system call helpers live in the memory policy,
+    // above this layer.
+    void flush_icache(std::uintptr_t address, std::size_t size) {
+        // The generic syscall table number, part of the kernel ABI.
+        constexpr std::int64_t k_riscv_flush_icache = 259;
+#    ifdef SYS_riscv_flush_icache
+        static_assert(SYS_riscv_flush_icache == k_riscv_flush_icache);
+#    endif
+        if (::syscall(k_riscv_flush_icache, address, address + size, 0UL) != 0) {
+            // A kernel before 4.15 or a seccomp filter that denies it: the local hart at least.
+            __asm__ __volatile__("fence.i" ::: "memory");
+        }
+    }
+#endif
 } // namespace shng::os

@@ -24,9 +24,6 @@
 #include "support/counting_threads.hpp"
 #include "support/sample_code.hpp"
 
-// RV64 cannot create these hooks until the inline hook engine (Task 4) lands.
-#ifndef SHNG_ARCH_RV64
-
 namespace {
     using namespace shng;
     using test::counting_threads;
@@ -244,5 +241,3 @@ TEST_CASE("freeze lock is recursive for the owner", "[batch]") {
     detail::freeze_lock_acquire();
     detail::freeze_lock_release();
 }
-
-#endif // SHNG_ARCH_RV64

@@ -8,7 +8,7 @@
 #include <safetyhook-ng/config.hpp>
 
 namespace shng::test {
-    /// AArch64 instruction words as the little-endian bytes the CPU fetches.
+    /// AArch64 (or 32-bit RV64) instruction words as the little-endian bytes the CPU fetches.
     template<std::size_t N>
     constexpr auto a64(const std::array<std::uint32_t, N> &words)
         -> std::array<std::uint8_t, N * 4> {
@@ -26,6 +26,17 @@ namespace shng::test {
     /// jump form fits.
     inline constexpr auto k_ret43 =
         a64<5>({0x5280'0540, 0x5280'0021, 0x0B01'0000, 0xD503'201F, 0xD65F'03C0});
+#elifdef SHNG_ARCH_RV64
+    /// li a0, 42; li a1, 1; add a0, a0, a1; nop x4; ret, all 32-bit. 28 bytes before the ret,
+    /// so every jump form fits at any alignment.
+    inline constexpr auto k_ret43 = a64<8>({0x02A0'0513,
+                                            0x0010'0593,
+                                            0x00B5'0533,
+                                            0x0000'0013,
+                                            0x0000'0013,
+                                            0x0000'0013,
+                                            0x0000'0013,
+                                            0x0000'8067});
 #else
     /// mov eax, 42; mov ecx, 1; add eax, ecx; nop; nop; ret. 14 bytes before the ret, so every
     /// jump form fits, and the same bytes mean the same thing on x86 and x64.

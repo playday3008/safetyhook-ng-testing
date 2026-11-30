@@ -20,6 +20,9 @@
 #elifdef SHNG_ARCH_ARM64
 #    include "arch/arm64/inline_plan.hpp"
 #    include "engine/readable.hpp"
+#elifdef SHNG_ARCH_RV64
+#    include "arch/rv64/inline_plan.hpp"
+#    include "engine/readable.hpp"
 #endif
 
 namespace shng::detail {
@@ -92,8 +95,9 @@ namespace shng::detail {
         }
     } // namespace
 
-    auto analyze_inline(std::uintptr_t target, jump_form form, const options &o)
-        -> std::expected<inline_analysis, error> {
+    auto
+        analyze_inline(std::uintptr_t target, jump_form form, const options &o, patch_site /*site*/)
+            -> std::expected<inline_analysis, error> {
         const std::size_t need = patch_size_of(form);
         if (target == 0 || need == 0) {
             return make_error(errc::invalid_argument, target);
@@ -283,8 +287,9 @@ namespace shng::detail {
         return p;
     }
 #elifdef SHNG_ARCH_ARM64
-    auto analyze_inline(std::uintptr_t target, jump_form form, const options &o)
-        -> std::expected<inline_analysis, error> {
+    auto
+        analyze_inline(std::uintptr_t target, jump_form form, const options &o, patch_site /*site*/)
+            -> std::expected<inline_analysis, error> {
         if (target == 0) {
             return make_error(errc::invalid_argument, target);
         }
@@ -305,16 +310,25 @@ namespace shng::detail {
         return arm64::plan(a, destination, trampoline);
     }
 #elifdef SHNG_ARCH_RV64
-    // The RV64 inline engine arrives in a later step; creation fails cleanly until then.
-    auto analyze_inline(std::uintptr_t target, jump_form, const options &)
+    auto analyze_inline(std::uintptr_t target, jump_form form, const options &o, patch_site site)
         -> std::expected<inline_analysis, error> {
-        return make_error(errc::unsupported_instruction, target);
+        if (target == 0) {
+            return make_error(errc::invalid_argument, target);
+        }
+        std::array<std::uint8_t, rv64::k_analyze_window> window {};
+        const std::size_t                                avail = readable(target, window.size());
+        std::memcpy(window.data(), reinterpret_cast<const void *>(target), avail);
+        return rv64::analyze(target,
+                             form,
+                             o.scratch_register,
+                             site,
+                             std::span {window}.first(avail));
     }
 
-    auto plan_inline(const inline_analysis &,
+    auto plan_inline(const inline_analysis   &a,
                      std::uintptr_t           destination,
-                     const alloc::allocation &) -> std::expected<inline_plan, error> {
-        return make_error(errc::unsupported_instruction, destination);
+                     const alloc::allocation &trampoline) -> std::expected<inline_plan, error> {
+        return rv64::plan(a, destination, trampoline);
     }
 #else
 #    error "safetyhook-ng: no inline hook engine for this architecture"

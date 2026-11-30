@@ -11,15 +11,21 @@
 
 namespace shng {
     /// How the target jumps away. The names are the x86 ones; each form also says what it is on
-    /// ARM64.
+    /// ARM64 and RV64.
     enum class jump_form : std::uint8_t {
         /// The short direct branch. x86/x64: `E9 rel32` at the target; the trampoline must lie
         /// within +/-2 GiB. ARM64: `B imm26`, 4 bytes; the trampoline must lie within +/-128 MiB.
+        /// RV64: `AUIPC t1, hi; JALR x0, lo(t1)`, 8 bytes, clobbering t1 (dead at a function
+        /// entry under the psABI's call-clobber rules) or options::scratch_register; the
+        /// trampoline must lie within +/-2 GiB. A mid hook without scratch_register uses `JAL x0`,
+        /// 4 bytes, +/-1 MiB, clobbering nothing.
         rel32,
         /// x64: `FF 25` absolute jump, 14 bytes; the trampoline may lie anywhere. ARM64:
         /// `LDR x16, #8; BR x16; .quad`, 16 bytes, only with options::allow_scratch_clobber
-        /// (errc::ip_relative_out_of_range otherwise); the trampoline may lie anywhere. Not on
-        /// x86.
+        /// (errc::ip_relative_out_of_range otherwise); the trampoline may lie anywhere. RV64:
+        /// `AUIPC t1, 0; LD t1, off(t1); JALR x0, 0(t1); pad; .quad`, 20 to 26 bytes by the
+        /// target's alignment, clobbering t1 or options::scratch_register like rel32; the
+        /// trampoline may lie anywhere. Not on x86.
         abs_indirect,
         /// x86/x64 only: `EB F9` at the target and `E9 rel32` in the 5 bytes of CC or 90 padding
         /// before it.
@@ -35,6 +41,7 @@ namespace shng {
 
         /// rel32, then (x64) the absolute form when no memory is in rel32 reach. The default. On
         /// ARM64 only rel32, since the absolute form clobbers x16 and needs an explicit opt-in.
+        /// On RV64 only rel32, whose +/-2 GiB alloc::nearby and alloc::pool nearly always find.
         struct prefer_rel32 {
 #ifdef SHNG_ARCH_X64
             static constexpr std::array forms {jump_form::rel32, jump_form::abs_indirect};
@@ -47,7 +54,7 @@ namespace shng {
             static constexpr std::array forms {jump_form::rel32};
         };
 
-#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
         /// The absolute form only. On ARM64 it needs options::allow_scratch_clobber.
         struct abs_only {
             static constexpr std::array forms {jump_form::abs_indirect};
@@ -55,7 +62,7 @@ namespace shng {
 #endif
 
         /// hot_patch where the target has padding before it, otherwise as prefer_rel32. ARM64
-        /// has no hot patch, so there it is rel32 alone.
+        /// and RV64 have no hot patch, so there it is rel32 alone.
         struct hot_patch_first {
 #ifdef SHNG_ARCH_X64
             static constexpr std::array forms {

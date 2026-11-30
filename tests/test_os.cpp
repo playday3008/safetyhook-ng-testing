@@ -95,6 +95,18 @@ TEST_CASE("free gap is reported free") {
     REQUIRE(r->free);
 }
 
+#if defined(SHNG_OS_LINUX) && defined(SHNG_ARCH_RV64)
+TEST_CASE("info reports an RV64 Linux user address space", "[os]") {
+    const auto &i = shng::os::info();
+    // A power of two at most Sv48's 2^47, less a page, above everything mapped.
+    const std::uintptr_t space = i.max_address + i.page_size;
+    CHECK(std::has_single_bit(space));
+    CHECK(space <= (std::uintptr_t {1} << 47));
+    const int local = 0;
+    CHECK(addr(&local) < i.max_address);
+}
+#endif
+
 #ifdef SHNG_OS_FREEBSD
 TEST_CASE("info reports the FreeBSD address limits", "[os]") {
     const auto &i = shng::os::info();

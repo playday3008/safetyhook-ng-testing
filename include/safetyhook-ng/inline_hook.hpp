@@ -159,7 +159,11 @@ namespace shng {
                                     const options    &o,
                                     alloc::near_range within = alloc::anywhere)
                 -> std::expected<basic_inline_hook, error> {
-                const auto a = analyze_inline(target, form, o);
+                // A mid hook's inner hook patches an arbitrary address.
+                constexpr patch_site site = Kind == patch_kind::mid_hook
+                                                ? patch_site::any_address
+                                                : patch_site::function_entry;
+                const auto           a    = analyze_inline(target, form, o, site);
                 if (!a) {
                     return std::unexpected {a.error()};
                 }
@@ -242,6 +246,21 @@ namespace shng {
             /// `o.allow_scratch_clobber` and otherwise fails with
             /// errc::ip_relative_out_of_range; see options::allow_scratch_clobber for what it
             /// permits. A target that is not 4-byte aligned fails with errc::invalid_argument.
+            ///
+            /// On RV64, rel32 patches the target with `AUIPC t1, hi; JALR x0, lo(t1)` (8 bytes) to
+            /// `destination` when that is within +/-2 GiB, and otherwise to an absolute thunk at
+            /// the start of the trampoline, which loads t1 too. t1 is dead at every function entry
+            /// under the psABI's call-clobber rules (each `tail` call clobbers it; see the class
+            /// docs for callers built to narrower ones), so the hook needs no opt-in there; for a
+            /// target that is not a function entry, set `o.scratch_register` to a register known
+            /// dead there and after the stolen instructions, and it replaces t1.
+            /// The trampoline must lie within +/-2 GiB of the target. original() returns with
+            /// `JAL x0` when that reaches, else through R, the first of t1 (or scratch_register),
+            /// t3, t4, t5, t6 that no stolen instruction references, which also carries any far
+            /// branch among them; if every candidate is referenced, creation fails with
+            /// errc::unsupported_instruction. abs_indirect (patch::abs_only) is the 20- to
+            /// 26-byte absolute form through the same register and lets the trampoline lie
+            /// anywhere. A target that is not 2-byte aligned fails with errc::invalid_argument.
             [[nodiscard]] static auto
                 create(fn_type target, fn_type destination, const options &o = {})
                     -> std::expected<Derived, error> {
@@ -308,6 +327,13 @@ namespace shng {
     /// the original. `Sig` is a function type `R(A...)`; on x86 it may carry a calling convention
     /// (`R __stdcall(A...)`, or the GCC/Clang attribute form). Destroying the hook disables it,
     /// then frees the trampoline.
+    ///
+    /// Callers must follow the psABI's call-clobber rules, on every architecture: the destination
+    /// may clobber every register the psABI lets a call clobber. A caller built to rely on a
+    /// narrower set for a callee it knows, as GCC does with -fipa-ra (on by default from -O2) for
+    /// a direct call to a function that binds locally, may keep a value in such a register across
+    /// the call, and hooking that callee breaks it. Build such callers with -fno-ipa-ra. mid_hook
+    /// is not affected, as its stub saves every register around the callback.
     ///
     /// Hooks stacked on one target (a later inline_hook or mid_hook created on a target an
     /// earlier one already patched) must be reset or destroyed in reverse order of creation.

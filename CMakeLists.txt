@@ -87,9 +87,10 @@ if(SHNG_BUILD_TESTS OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|AARCH64|arm64|A
         "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/arm64/relocate.cpp"
     )
 endif()
-# The RV64 encoders and relocator likewise.
+# The RV64 encoders, relocator and trampoline layout likewise.
 if(SHNG_BUILD_TESTS OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(riscv64|RISCV64)$")
     list(APPEND SHNG_SOURCES
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/rv64/inline_plan.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/rv64/jumps.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/rv64/relocate.cpp"
     )
