@@ -27,6 +27,7 @@
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/inline_hook.hpp>
 #include <safetyhook-ng/options.hpp>
+#include <safetyhook-ng/os.hpp>
 #include <safetyhook-ng/policy/default_policies.hpp>
 #include <safetyhook-ng/policy/memory.hpp>
 #include <safetyhook-ng/policy/patch.hpp>
@@ -720,6 +721,12 @@ TEST_CASE("RV64 thread between the patch's AUIPC and JALR goes back to the targe
     std::this_thread::sleep_for(50ms);
 
     const auto off = h->disable();
+    if (!off) {
+        // The worker still spins on the JALR. Writing the original bytes back over the RWX
+        // buffer lets it leave the loop and return, so the join below cannot hang.
+        std::memcpy(reinterpret_cast<void *>(code.address()), k_ret43.data(), k_ret43.size());
+        os::flush_icache(code.address(), k_ret43.size());
+    }
     worker.join();
 
     REQUIRE(off.has_value());

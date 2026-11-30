@@ -431,6 +431,7 @@ TEST_CASE("rip-relative target relocates", "[inline]") {
 #if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
 namespace {
     using test::a64;
+    using test::words;
 
     using user_policies = with_alloc<test_policies, alloc::user>;
 
@@ -995,14 +996,14 @@ namespace {
     /// beqz a0, 16; li a0, 7; ret; nop; li a0, 9; ret: 9 for 0, else 7. rel32 steals the branch
     /// and the first li; the branch target lies past them.
     constexpr auto k_beqz =
-        a64<6>({0x0005'0863, 0x0070'0513, 0x0000'8067, 0x0000'0013, 0x0090'0513, 0x0000'8067});
+        words<6>({0x0005'0863, 0x0070'0513, 0x0000'8067, 0x0000'0013, 0x0090'0513, 0x0000'8067});
 
     /// nop; auipc a1, 0; lw a0, `off`(a1); ret; then 1234 at 32. rel32 steals the nop and the
     /// AUIPC; the LW, its %pcrel_lo partner, stays in place.
     auto make_auipc_lw(std::int32_t off) -> test::code_buffer {
         std::array<std::uint8_t, 36> bytes {};
         const std::uint32_t          lw   = (static_cast<std::uint32_t>(off) << 20) | 0x0005'A503U;
-        const auto                   code = a64<4>({0x0000'0013, 0x0000'0597, lw, 0x0000'8067});
+        const auto                   code = words<4>({0x0000'0013, 0x0000'0597, lw, 0x0000'8067});
         std::ranges::copy(code, bytes.begin());
         const std::uint32_t value = 1234;
         std::memcpy(bytes.data() + 32, &value, sizeof(value));
@@ -1098,7 +1099,7 @@ TEST_CASE("RV64 destination beyond AUIPC reach goes through a thunk", "[inline]"
     REQUIRE(code.address() != 0);
     // li a0, 7; ret
     const auto far =
-        test::make_code_away(code.address(), k_far_distance, a64<2>({0x0070'0513, 0x0000'8067}));
+        test::make_code_away(code.address(), k_far_distance, words<2>({0x0070'0513, 0x0000'8067}));
     if (far.address() == 0) {
         SKIP("no page could be mapped 4 GiB or more from the target");
     }
@@ -1279,7 +1280,7 @@ TEST_CASE("RV64 compressed instructions in the stolen bytes", "[inline]") {
 
 TEST_CASE("RV64 jump back skips a t1 the stolen code set", "[inline]") {
     // li t1, 5; nop; add a0, t1, t1; ret: the add after the stolen bytes reads t1.
-    const auto bytes = a64<4>({0x0050'0313, 0x0000'0013, 0x0063'0533, 0x0000'8067});
+    const auto bytes = words<4>({0x0050'0313, 0x0000'0013, 0x0063'0533, 0x0000'8067});
     auto       code  = test::make_code(bytes);
     REQUIRE(code.address() != 0);
     REQUIRE(code.as<int()>()() == 10);
@@ -1304,7 +1305,7 @@ TEST_CASE("RV64 jump back skips a t1 the stolen code set", "[inline]") {
 
 TEST_CASE("RV64 stolen bytes that reference every jump-back register fail", "[inline]") {
     // add t3, t4, t5; add t1, t6, t1; li a0, 42; ret
-    const auto bytes = a64<4>({0x01EE'8E33, 0x006F'8333, 0x02A0'0513, 0x0000'8067});
+    const auto bytes = words<4>({0x01EE'8E33, 0x006F'8333, 0x02A0'0513, 0x0000'8067});
     auto       code  = test::make_code(bytes);
     REQUIRE(code.address() != 0);
     using hook_t = inline_hook<int(), test_policies>;

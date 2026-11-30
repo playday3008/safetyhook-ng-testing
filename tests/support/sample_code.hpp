@@ -8,17 +8,23 @@
 #include <safetyhook-ng/config.hpp>
 
 namespace shng::test {
-    /// AArch64 (or 32-bit RV64) instruction words as the little-endian bytes the CPU fetches.
+    /// 32-bit instruction words (AArch64, or uncompressed RV64) as the little-endian bytes the
+    /// CPU fetches.
     template<std::size_t N>
-    constexpr auto a64(const std::array<std::uint32_t, N> &words)
-        -> std::array<std::uint8_t, N * 4> {
+    constexpr auto words(const std::array<std::uint32_t, N> &w) -> std::array<std::uint8_t, N * 4> {
         std::array<std::uint8_t, N * 4> out {};
         for (std::size_t i = 0; i < N; ++i) {
             for (std::size_t b = 0; b < 4; ++b) {
-                out.at((i * 4) + b) = static_cast<std::uint8_t>(words.at(i) >> (8 * b));
+                out.at((i * 4) + b) = static_cast<std::uint8_t>(w.at(i) >> (8 * b));
             }
         }
         return out;
+    }
+
+    /// AArch64 instruction words; the same as words.
+    template<std::size_t N>
+    constexpr auto a64(const std::array<std::uint32_t, N> &w) -> std::array<std::uint8_t, N * 4> {
+        return words<N>(w);
     }
 
 #ifdef SHNG_ARCH_ARM64
@@ -29,14 +35,14 @@ namespace shng::test {
 #elifdef SHNG_ARCH_RV64
     /// li a0, 42; li a1, 1; add a0, a0, a1; nop x4; ret, all 32-bit. 28 bytes before the ret,
     /// so every jump form fits at any alignment.
-    inline constexpr auto k_ret43 = a64<8>({0x02A0'0513,
-                                            0x0010'0593,
-                                            0x00B5'0533,
-                                            0x0000'0013,
-                                            0x0000'0013,
-                                            0x0000'0013,
-                                            0x0000'0013,
-                                            0x0000'8067});
+    inline constexpr auto k_ret43 = words<8>({0x02A0'0513,
+                                              0x0010'0593,
+                                              0x00B5'0533,
+                                              0x0000'0013,
+                                              0x0000'0013,
+                                              0x0000'0013,
+                                              0x0000'0013,
+                                              0x0000'8067});
 #else
     /// mov eax, 42; mov ecx, 1; add eax, ecx; nop; nop; ret. 14 bytes before the ret, so every
     /// jump form fits, and the same bytes mean the same thing on x86 and x64.

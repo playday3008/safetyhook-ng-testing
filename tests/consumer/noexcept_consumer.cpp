@@ -119,10 +119,6 @@ template class shng::eat_hook<int(int, int), custom_policies>;
 #endif
 
 auto main() -> int {
-#ifdef SHNG_ARCH_RV64
-    // Only the instantiations above are checked until the RV64 inline engine (Task 4) lands.
-    return 0;
-#else
     auto hook = shng::inline_hook<int(int, int), custom_policies>::create(&add, &add_hooked);
     if (!hook) {
         return 1;
@@ -138,5 +134,4 @@ auto main() -> int {
         return 4;
     }
     return 0;
-#endif
 }

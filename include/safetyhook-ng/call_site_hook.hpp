@@ -405,9 +405,8 @@ namespace shng {
     /// (RV64: 24-byte) allocation is never freed. On x64 it keeps jumping to the destination. On
     /// ARM64 and RV64 reset retargets it to the old target with one aligned atomic store of its
     /// literal, so a later hook chained to it then reaches the original instead; disable alone
-    /// leaves it at the destination. A
-    /// thunk that was never published (a failed create, or start_disabled without an enable) is
-    /// freed on reset.
+    /// leaves it at the destination. A thunk that was never published (a failed create, or
+    /// start_disabled without an enable) is freed on reset.
     ///
     /// Stacking: a later hook on the same site records the earlier hook's destination (or
     /// thunk) as its original. Hooks on one site must be reset or destroyed in reverse order of
