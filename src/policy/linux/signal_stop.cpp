@@ -267,6 +267,14 @@ namespace shng::detail::freeze {
     void set_ip(ucontext_t &uc, std::uintptr_t ip) {
         uc.uc_mcontext.pc = ip;
     }
+#elifdef SHNG_ARCH_RV64
+    auto ip(const ucontext_t &uc) -> std::uintptr_t {
+        return static_cast<std::uintptr_t>(uc.uc_mcontext.__gregs[REG_PC]);
+    }
+
+    void set_ip(ucontext_t &uc, std::uintptr_t ip) {
+        uc.uc_mcontext.__gregs[REG_PC] = static_cast<greg_t>(ip);
+    }
 #else
 #    error "safetyhook-ng: no instruction pointer in ucontext_t for this architecture"
 #endif

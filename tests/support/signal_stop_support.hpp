@@ -95,8 +95,8 @@ namespace shng::test {
     inline constexpr std::size_t k_spin_stolen = 16;
 #endif
 
-#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
-    /// The third integer argument travels in rdx (x2 on ARM64).
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
+    /// The third integer argument travels in rdx (x2 on ARM64, a2 on RV64).
     using spin_fn = int(int, int, const volatile std::uint8_t *);
 
     inline auto spin_seven(int /*a*/, int /*b*/, const volatile std::uint8_t * /*flag*/) -> int {

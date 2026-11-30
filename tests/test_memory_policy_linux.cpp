@@ -30,9 +30,15 @@
 #if defined(SHNG_OS_LINUX)
 
 // The list is a macro because TEMPLATE_TEST_CASE takes the types as macro arguments.
-#    define SHNG_TEST_MEMORY_POLICIES                                  \
-        shng::memory::posix_mprotect, shng::memory::linux_raw_syscall, \
-            shng::memory::linux_proc_self_mem
+#    ifdef SHNG_ARCH_RV64
+// linux_raw_syscall has no RV64 system call until Task 5.
+#        define SHNG_TEST_MEMORY_POLICIES \
+            shng::memory::posix_mprotect, shng::memory::linux_proc_self_mem
+#    else
+#        define SHNG_TEST_MEMORY_POLICIES                                  \
+            shng::memory::posix_mprotect, shng::memory::linux_raw_syscall, \
+                shng::memory::linux_proc_self_mem
+#    endif
 
 namespace {
     using shng::os::access;
@@ -45,6 +51,10 @@ namespace {
     constexpr std::array<std::uint8_t, 4> k_ret {0xC0, 0x03, 0x5F, 0xD6};
     constexpr std::array<std::uint8_t, 8> k_nop_ret {
         0x1F, 0x20, 0x03, 0xD5, 0xC0, 0x03, 0x5F, 0xD6};
+#    elifdef SHNG_ARCH_RV64
+    constexpr std::array<std::uint8_t, 4> k_ret {0x67, 0x80, 0x00, 0x00};
+    constexpr std::array<std::uint8_t, 8> k_nop_ret {
+        0x13, 0x00, 0x00, 0x00, 0x67, 0x80, 0x00, 0x00};
 #    endif
 
     constexpr auto rx  = access::read | access::execute;

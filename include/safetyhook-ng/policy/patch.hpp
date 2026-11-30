@@ -64,6 +64,8 @@ namespace shng {
             static constexpr std::array forms {jump_form::hot_patch, jump_form::rel32};
 #elifdef SHNG_ARCH_ARM64
             static constexpr std::array forms {jump_form::rel32};
+#elifdef SHNG_ARCH_RV64
+            static constexpr std::array forms {jump_form::rel32};
 #else
 #    error "safetyhook-ng: no hot_patch_first forms for this architecture"
 #endif

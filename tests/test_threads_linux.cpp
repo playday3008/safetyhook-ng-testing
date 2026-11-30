@@ -35,6 +35,8 @@
 #include "support/code_buffer.hpp"
 #include "support/signal_stop_support.hpp"
 
+// The helpers serve the hook tests below, which RV64 compiles out.
+#ifndef SHNG_ARCH_RV64
 namespace {
     using namespace shng;
     using namespace std::chrono_literals;
@@ -140,12 +142,17 @@ namespace {
         std::thread        thread_;
     };
 } // namespace
+#endif // SHNG_ARCH_RV64
 
 TEST_CASE("signal_stop is the linux default", "[threads]") {
-    STATIC_REQUIRE(std::is_same_v<default_policies::threads, threads::linux_signal_stop<>>);
-    STATIC_REQUIRE(std::is_same_v<threads::platform_default, threads::linux_signal_stop<>>);
-    STATIC_REQUIRE(threads::thread_policy<threads::linux_signal_stop<3>>);
+    STATIC_REQUIRE(std::is_same_v<shng::default_policies::threads, shng::threads::linux_signal_stop<>>);
+    STATIC_REQUIRE(std::is_same_v<shng::threads::platform_default, shng::threads::linux_signal_stop<>>);
+    STATIC_REQUIRE(shng::threads::thread_policy<shng::threads::linux_signal_stop<3>>);
 }
+
+// The remaining tests run hooks, which RV64 cannot create until the inline hook engine (Task 4)
+// lands; Task 5 checks the thread policies against them.
+#ifndef SHNG_ARCH_RV64
 
 TEST_CASE("hooking a function other threads are spinning in", "[threads]") {
     auto code = test::make_code(k_ret43);
@@ -690,3 +697,5 @@ TEST_CASE("install times out on a freeze lock held by another thread - threads",
                       k_ret43.size()) == 0);
     CHECK(target() == 43);
 }
+
+#endif // SHNG_ARCH_RV64

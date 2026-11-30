@@ -257,6 +257,8 @@ TEST_CASE("native_isa matches the build", "[decode]") {
     CHECK(native_isa() == isa::x86_64);
 #elif defined(SHNG_ARCH_X86)
     CHECK(native_isa() == isa::x86_32);
+#elif defined(SHNG_ARCH_RV64)
+    CHECK(native_isa() == isa::rv64);
 #else
     CHECK(native_isa() == isa::aarch64);
 #endif

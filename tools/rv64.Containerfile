@@ -1,0 +1,6 @@
+# Native riscv64 build environment for the linux-rv64-* presets, run under qemu-user by
+# tools/rv64-container.sh.
+FROM docker.io/library/debian:trixie
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        cmake ninja-build g++ clang lld llvm git python3 ca-certificates \
+    && rm -rf /var/lib/apt/lists/*

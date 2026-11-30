@@ -2,6 +2,8 @@ include_guard(GLOBAL)
 
 # SHNG_CAPSTONE_AARCH64 is set when the Capstone in use carries the AArch64 module.
 set(SHNG_CAPSTONE_AARCH64 OFF)
+# SHNG_CAPSTONE_RISCV is set when the Capstone in use carries the RISC-V module.
+set(SHNG_CAPSTONE_RISCV OFF)
 
 if(SHNG_SYSTEM_CAPSTONE)
     find_package(capstone CONFIG REQUIRED)
@@ -21,6 +23,26 @@ if(SHNG_SYSTEM_CAPSTONE)
         int main() { return static_cast<int>(CS_ARCH_AARCH64); }"
         SHNG_SYSTEM_CAPSTONE_HAS_AARCH64)
     unset(CMAKE_REQUIRED_LIBRARIES)
+    # As in the fetched build, RISC-V decoding is wanted only for an RV64 target or the tests,
+    # which skip the RISC-V cases without it. Capstone 5 has CS_ARCH_RISCV too, but not the
+    # Capstone 6 extension modes the decoder sets, so the probe names one of those.
+    if(SHNG_BUILD_TESTS OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(riscv64|RISCV64)$")
+        set(CMAKE_REQUIRED_LIBRARIES shng::capstone)
+        check_cxx_source_compiles("
+            #include <capstone/capstone.h>
+            int main() {
+                return static_cast<int>(CS_ARCH_RISCV) + static_cast<int>(CS_MODE_RISCV_FD);
+            }"
+            SHNG_SYSTEM_CAPSTONE_HAS_RISCV6)
+        unset(CMAKE_REQUIRED_LIBRARIES)
+        if(SHNG_SYSTEM_CAPSTONE_HAS_RISCV6)
+            set(SHNG_CAPSTONE_RISCV ON)
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(riscv64|RISCV64)$")
+            message(FATAL_ERROR
+                "The system Capstone has no Capstone 6 RISC-V module (CS_MODE_RISCV_FD); "
+                "Capstone 6 is required for RISC-V.")
+        endif()
+    endif()
     if(SHNG_SYSTEM_CAPSTONE_HAS_AARCH64)
         set(SHNG_CAPSTONE_AARCH64 ON)
     elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|AARCH64|arm64|ARM64)$")
@@ -45,17 +67,25 @@ set(CAPSTONE_ARCHITECTURE_DEFAULT OFF CACHE BOOL "" FORCE)
 # so the decoder tests of each architecture also run on the other.
 set(_shng_cs_x86 OFF)
 set(_shng_cs_aarch64 OFF)
+set(_shng_cs_riscv OFF)
 if(SHNG_BUILD_TESTS OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")
     set(_shng_cs_x86 ON)
 endif()
 if(SHNG_BUILD_TESTS OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|AARCH64|arm64|ARM64)$")
     set(_shng_cs_aarch64 ON)
 endif()
+if(SHNG_BUILD_TESTS OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(riscv64|RISCV64)$")
+    set(_shng_cs_riscv ON)
+endif()
 if(_shng_cs_aarch64)
     set(SHNG_CAPSTONE_AARCH64 ON)
 endif()
+if(_shng_cs_riscv)
+    set(SHNG_CAPSTONE_RISCV ON)
+endif()
 set(CAPSTONE_X86_SUPPORT     ${_shng_cs_x86}     CACHE BOOL "" FORCE)
 set(CAPSTONE_AARCH64_SUPPORT ${_shng_cs_aarch64} CACHE BOOL "" FORCE)
+set(CAPSTONE_RISCV_SUPPORT   ${_shng_cs_riscv}   CACHE BOOL "" FORCE)
 set(CAPSTONE_BUILD_STATIC_LIBS     ON  CACHE BOOL "" FORCE)
 set(CAPSTONE_BUILD_SHARED_LIBS     OFF CACHE BOOL "" FORCE)
 set(CAPSTONE_BUILD_DIET            OFF CACHE BOOL "" FORCE)

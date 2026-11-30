@@ -28,6 +28,9 @@
 #include "support/code_buffer.hpp"
 #include "support/sample_code.hpp"
 
+// RV64 cannot create these hooks until the call-site engine (Task 5) lands.
+#ifndef SHNG_ARCH_RV64
+
 namespace {
     using namespace shng;
 
@@ -665,3 +668,5 @@ TEST_CASE("unreadable or null call site rejected") {
     REQUIRE_FALSE(null_site.has_value());
     CHECK(null_site.error().code == errc::invalid_argument);
 }
+
+#endif // SHNG_ARCH_RV64

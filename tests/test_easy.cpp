@@ -16,6 +16,9 @@
 #include "support/code_buffer.hpp"
 #include "support/sample_code.hpp"
 
+// RV64 cannot create these hooks until the inline and mid hooks (Tasks 4 and 6) land.
+#ifndef SHNG_ARCH_RV64
+
 #if defined(_MSC_VER)
 #    define SHNG_TEST_NOINLINE __declspec(noinline)
 #elif defined(__clang__)
@@ -98,3 +101,5 @@ TEST_CASE("easy mid hook forwards the callback", "[easy]") {
     REQUIRE(disabled);
     CHECK(!disabled->enabled());
 }
+
+#endif // SHNG_ARCH_RV64

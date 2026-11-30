@@ -136,7 +136,7 @@ namespace shng::elf {
         constexpr std::uintptr_t df_1_now = DF_1_NOW;
 #endif
 
-#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
         using reloc_t                      = ElfW(Rela);
         constexpr ElfW(Sxword) reloc_table = DT_RELA;
         constexpr ElfW(Sxword) reloc_size  = DT_RELASZ;
@@ -149,6 +149,10 @@ namespace shng::elf {
         constexpr std::uint32_t jump_slot = R_X86_64_JUMP_SLOT;
 #        endif
         constexpr std::uint32_t glob_dat = R_X86_64_GLOB_DAT;
+#    elifdef SHNG_ARCH_RV64
+        // RISC-V has no GLOB_DAT; a global's GOT slot takes an absolute 64-bit relocation.
+        constexpr std::uint32_t jump_slot = R_RISCV_JUMP_SLOT;
+        constexpr std::uint32_t glob_dat  = R_RISCV_64;
 #    else
         constexpr std::uint32_t jump_slot = R_AARCH64_JUMP_SLOT;
         constexpr std::uint32_t glob_dat  = R_AARCH64_GLOB_DAT;

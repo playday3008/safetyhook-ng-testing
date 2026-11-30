@@ -25,6 +25,9 @@
 #include "support/counting_heap.hpp"
 #include "support/sample_code.hpp"
 
+// RV64 cannot create these hooks until the mid hook stub (Task 6) lands.
+#ifndef SHNG_ARCH_RV64
+
 namespace {
     using namespace shng;
 
@@ -1065,3 +1068,5 @@ TEST_CASE("ARM64 every register round-trips through the context", "[mid]") {
     }
 }
 #endif
+
+#endif // SHNG_ARCH_RV64

@@ -26,6 +26,9 @@ namespace shng::os {
             const std::uintptr_t top = (std::uintptr_t {1} << 47) - page;
 #elifdef SHNG_ARCH_ARM64
             const std::uintptr_t top = (std::uintptr_t {1} << 48) - page;
+#elifdef SHNG_ARCH_RV64
+            // Sv39, the FreeBSD riscv default.
+            const std::uintptr_t top = (std::uintptr_t {1} << 38) - page;
 #elifdef SHNG_ARCH_X86
             // The user limit of a native i386 kernel; a 32-bit process on amd64 has a higher
             // one, so this is safe for both.

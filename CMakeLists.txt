@@ -24,13 +24,14 @@ option(SHNG_WERROR "Treat warnings as errors" OFF)
 option(SHNG_SHARED "Build a shared library" OFF)
 option(SHNG_BUILD_MODULE "Build the C++ module interface" OFF)
 option(SHNG_SYSTEM_CAPSTONE "Use a system-provided Capstone" OFF)
-# The linux-arm64-* presets build natively in the aarch64 container or on an ARM64 host; on any
-# other host they would build native code under an ARM64 name.
+# The linux-arm64-* and linux-rv64-* presets build natively in their containers or on a matching
+# host; on any other host they would build native code under the wrong name.
 set(SHNG_REQUIRE_PROCESSOR "" CACHE STRING "Regex CMAKE_SYSTEM_PROCESSOR must match, or empty")
 if(SHNG_REQUIRE_PROCESSOR AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "${SHNG_REQUIRE_PROCESSOR}")
     message(FATAL_ERROR "CMAKE_SYSTEM_PROCESSOR is ${CMAKE_SYSTEM_PROCESSOR}, but this "
         "configuration needs one matching ${SHNG_REQUIRE_PROCESSOR}; on an x86 host, run the "
-        "linux-arm64-* presets through tools/arm64-container.sh")
+        "linux-arm64-* presets through tools/arm64-container.sh and the linux-rv64-* presets "
+        "through tools/rv64-container.sh")
 endif()
 # The freebsd-* presets build natively on a FreeBSD host, such as the VM tools/freebsd-vm.sh runs.
 set(SHNG_REQUIRE_SYSTEM "" CACHE STRING "Regex CMAKE_SYSTEM_NAME must match, or empty")

@@ -1,3 +1,4 @@
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 
@@ -78,6 +79,12 @@ namespace shng::memory {
             // NOLINTEND(misc-const-correctness)
             __asm__ __volatile__("svc #0" : "+r"(x0) : "r"(nr), "r"(x1), "r"(x2) : "memory");
             const auto ret = static_cast<std::intptr_t>(x0);
+#elifdef SHNG_ARCH_RV64
+            // The RV64 raw system call arrives in a later step; fail as an unsupported call.
+            static_cast<void>(address);
+            static_cast<void>(size);
+            static_cast<void>(prot);
+            const std::intptr_t ret = -ENOSYS;
 #else
 #    error "safetyhook-ng: no raw mprotect system call for this architecture"
 #endif

@@ -30,6 +30,9 @@
 #include "support/counting_threads.hpp"
 #include "support/sample_code.hpp"
 
+// RV64 cannot create these hooks until the inline hook engine (Task 4) lands.
+#ifndef SHNG_ARCH_RV64
+
 #if defined(_MSC_VER)
 #    define SHNG_TEST_NOINLINE __declspec(noinline)
 #elif defined(__clang__)
@@ -1047,3 +1050,5 @@ TEST_CASE("stdcall hook", "[inline]") {
     CHECK(g_triple(4) == 12);
 }
 #endif
+
+#endif // SHNG_ARCH_RV64

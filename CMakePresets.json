@@ -133,6 +133,44 @@
             }
         },
         {
+            "name": "linux-rv64-gcc",
+            "displayName": "Linux RV64 GCC",
+            "generator": "Ninja Multi-Config",
+            "binaryDir": "${sourceDir}/build/linux-rv64-gcc",
+            "cacheVariables": {
+                "CMAKE_CONFIGURATION_TYPES": "Release;Debug",
+                "SHNG_BUILD_TESTS": "ON",
+                "SHNG_WERROR": "ON",
+                "SHNG_REQUIRE_PROCESSOR": "^riscv64$",
+                "CMAKE_C_COMPILER": "gcc",
+                "CMAKE_CXX_COMPILER": "g++"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            }
+        },
+        {
+            "name": "linux-rv64-clang",
+            "displayName": "Linux RV64 Clang",
+            "generator": "Ninja Multi-Config",
+            "binaryDir": "${sourceDir}/build/linux-rv64-clang",
+            "cacheVariables": {
+                "CMAKE_CONFIGURATION_TYPES": "Release;Debug",
+                "SHNG_BUILD_TESTS": "ON",
+                "SHNG_WERROR": "ON",
+                "SHNG_REQUIRE_PROCESSOR": "^riscv64$",
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_COMPILER": "clang++"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            }
+        },
+        {
             "name": "linux-arm64-clang-module",
             "displayName": "Linux ARM64 Clang module",
             "generator": "Ninja Multi-Config",
@@ -488,6 +526,26 @@
             "configuration": "Debug"
         },
         {
+            "name": "linux-rv64-gcc-release",
+            "configurePreset": "linux-rv64-gcc",
+            "configuration": "Release"
+        },
+        {
+            "name": "linux-rv64-gcc-debug",
+            "configurePreset": "linux-rv64-gcc",
+            "configuration": "Debug"
+        },
+        {
+            "name": "linux-rv64-clang-release",
+            "configurePreset": "linux-rv64-clang",
+            "configuration": "Release"
+        },
+        {
+            "name": "linux-rv64-clang-debug",
+            "configurePreset": "linux-rv64-clang",
+            "configuration": "Debug"
+        },
+        {
             "name": "linux-arm64-clang-module-debug",
             "configurePreset": "linux-arm64-clang-module",
             "configuration": "Debug"
@@ -791,6 +849,50 @@
         {
             "name": "linux-arm64-clang-debug",
             "configurePreset": "linux-arm64-clang",
+            "configuration": "Debug",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "linux-rv64-gcc-release",
+            "configurePreset": "linux-rv64-gcc",
+            "configuration": "Release",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "linux-rv64-gcc-debug",
+            "configurePreset": "linux-rv64-gcc",
+            "configuration": "Debug",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "linux-rv64-clang-release",
+            "configurePreset": "linux-rv64-clang",
+            "configuration": "Release",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "linux-rv64-clang-debug",
+            "configurePreset": "linux-rv64-clang",
             "configuration": "Debug",
             "output": {
                 "outputOnFailure": true

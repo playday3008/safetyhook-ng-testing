@@ -29,9 +29,19 @@
 #    error "safetyhook-ng: unsupported operating system"
 #endif
 
-#if !(defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)) || \
+#if !(defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64) || \
+      defined(SHNG_ARCH_RV64)) ||                                                     \
     !(defined(SHNG_OS_WINDOWS) || defined(SHNG_OS_LINUX) || defined(SHNG_OS_FREEBSD))
-#    error "safetyhook-ng: supports x86, x64 and ARM64 on Windows, Linux and FreeBSD only"
+#    error "safetyhook-ng: supports x86, x64, ARM64 and RV64 on Windows, Linux and FreeBSD only"
+#endif
+
+#if defined(SHNG_ARCH_RV64) && defined(SHNG_OS_WINDOWS)
+#    error "safetyhook-ng: RV64 is supported on Linux and FreeBSD only"
+#endif
+
+// The mid-hook stub saves the f registers as doubles and the context holds them as such.
+#if defined(SHNG_ARCH_RV64) && (!defined(__riscv_flen) || __riscv_flen < 64)
+#    error "safetyhook-ng: RV64 needs the D extension (RV64GC, LP64D)"
 #endif
 
 #ifdef SHNG_SHARED

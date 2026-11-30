@@ -39,6 +39,14 @@ namespace shng::os {
             // highest mapping.
             const auto           end = detail::regions::highest_end();
             const std::uintptr_t top = detail::arm64_max_address(end ? *end : 0, page);
+#elifdef SHNG_ARCH_RV64
+            // Sv39 (the common default), Sv48 or Sv57; read off the highest mapping like ARM64.
+            const auto           end = detail::regions::highest_end();
+            const std::uintptr_t top =
+                (end && *end <= (std::uint64_t {1} << 47)
+                     ? std::min<std::uint64_t>(std::bit_ceil(*end), std::uint64_t {1} << 47)
+                     : std::uint64_t {1} << 38) -
+                page;
 #elifdef SHNG_ARCH_X86
             const std::uintptr_t top = 0xFFFFF000;
 #else

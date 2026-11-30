@@ -192,6 +192,8 @@ namespace shng::detail::decode {
 #else
             return make_error(errc::invalid_argument);
 #endif
+        } else if (mode == isa::rv64) {
+            return make_error(errc::unsupported_instruction);
         }
 
         csh          handle = 0;

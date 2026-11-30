@@ -169,6 +169,16 @@ namespace shng::detail {
         p.new_disp    = retarget(i, thunk->exec);
         return p;
     }
+#elifdef SHNG_ARCH_RV64
+    // The RV64 call-site engine arrives in a later step; creation fails cleanly until then.
+    auto analyze_call_site(std::uintptr_t site) -> std::expected<decode::insn, error> {
+        return make_error(errc::unsupported_instruction, site);
+    }
+
+    auto plan_call_site(const decode::insn &i, std::uintptr_t, const alloc::allocation *)
+        -> std::expected<call_site_plan, error> {
+        return make_error(errc::unsupported_instruction, i.address);
+    }
 #else
 #    error "safetyhook-ng: no call-site engine for this architecture"
 #endif

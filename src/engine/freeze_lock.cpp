@@ -49,6 +49,8 @@ namespace shng::detail {
 #    else
             __asm__ __volatile__("yield");
 #    endif
+#elifdef SHNG_ARCH_RV64
+            __asm__ __volatile__("nop"); // Zihintpause's pause is not assumed present.
 #else
 #    error "safetyhook-ng: no spin-wait hint for this architecture"
 #endif
