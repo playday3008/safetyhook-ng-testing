@@ -4,39 +4,19 @@
 #
 #   tools/rv64-container.sh <preset> [debug|release] [ctest-args...]
 #
-# The build lands in build/<preset> of this checkout. The image is built from
-# tools/rv64.Containerfile the first time it is missing.
+# The build lands in build/<preset> of this checkout. A linux-rv64-musl-* preset runs in the
+# Alpine image built from tools/rv64-musl.Containerfile, every other one in the Debian image
+# built from tools/rv64.Containerfile; each is built the first time it is missing.
 set -euo pipefail
+# shellcheck source=tools/container-run.sh
+source "$(dirname "${BASH_SOURCE[0]}")/container-run.sh"
 
-if [[ $# -lt 1 ]]; then
-    echo "usage: $0 <preset> [debug|release] [ctest-args...]" >&2
+if [[ $# -gt 0 && $1 != linux-rv64-* ]]; then
+    echo "$0 runs the linux-rv64-* presets, not $1" >&2
     exit 2
 fi
-preset=$1
-shift
-config=debug
-if [[ $# -gt 0 && ( $1 == debug || $1 == release ) ]]; then
-    config=$1
-    shift
+if [[ ${1-} == linux-rv64-musl-* ]]; then
+    shng_container_run riscv64 localhost/shng-rv64-musl-build rv64-musl.Containerfile qemu "$@"
+else
+    shng_container_run riscv64 localhost/shng-rv64-build rv64.Containerfile qemu "$@"
 fi
-
-repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-image=localhost/shng-rv64-build
-
-if ! podman image exists "$image"; then
-    podman build --arch riscv64 -t "$image" -f "$repo/tools/rv64.Containerfile" "$repo/tools"
-fi
-
-# keep-id maps the host user into the container, so build/ stays owned by them.
-# SHNG_TEST_UNDER_QEMU tells the tests that they run under qemu-user (see
-# tests/test_threads_linux.cpp).
-exec podman run --rm --arch riscv64 --userns=keep-id \
-    -v "$repo":/src:Z -w /src -e SHNG_TEST_UNDER_QEMU=1 \
-    "$image" \
-    bash -euo pipefail -c '
-        preset=$1 config=$2
-        shift 2
-        cmake --preset "$preset"
-        cmake --build --preset "$preset-$config" -j "$(nproc)"
-        ctest --preset "$preset-$config" "$@"
-    ' bash "$preset" "$config" "$@"

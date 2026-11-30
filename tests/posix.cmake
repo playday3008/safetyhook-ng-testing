@@ -18,7 +18,8 @@ function(shng_got_test_library name)
     )
 endfunction()
 
-# Lazy, no RELRO: its getppid slot points at its own PLT until the first call.
+# Lazy, no RELRO: with glibc and FreeBSD, its getppid slot points at its own PLT until the first
+# call. musl binds every slot at load time.
 shng_got_test_library(safetyhook-ng.got_lazy "${CMAKE_CURRENT_LIST_DIR}/support/got_lazy_lib.cpp")
 target_link_options(safetyhook-ng.got_lazy PRIVATE "LINKER:-z,lazy" "LINKER:-z,norelro")
 
