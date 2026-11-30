@@ -137,6 +137,25 @@ namespace shng::memory {
             __asm__ __volatile__("ecall" : "+r"(a0) : "r"(nr), "r"(a1), "r"(a2) : "memory");
 #    endif
             const auto ret = static_cast<std::intptr_t>(a0);
+#elifdef SHNG_ARCH_ARM32
+            static_assert(SYS_mprotect == 125);
+            // The EABI number travels in r7, the arguments in r0-r2 and the result comes back
+            // in r0; the kernel preserves every other register. r7 is the frame pointer in
+            // Thumb code, so it is parked in r12 around the trap instead of being named as an
+            // operand.
+            // NOLINTBEGIN(misc-const-correctness)
+            register std::uintptr_t r0 __asm__("r0") = address;
+            register std::size_t    r1 __asm__("r1") = size;
+            register std::intptr_t  r2 __asm__("r2") = prot;
+            // NOLINTEND(misc-const-correctness)
+            __asm__ __volatile__("mov r12, r7\n\t"
+                                 "mov r7, %[nr]\n\t"
+                                 "svc #0\n\t"
+                                 "mov r7, r12"
+                                 : "+r"(r0)
+                                 : [nr] "r"(SYS_mprotect), "r"(r1), "r"(r2)
+                                 : "r12", "memory");
+            const auto ret = static_cast<std::intptr_t>(r0);
 #else
 #    error "safetyhook-ng: no raw mprotect system call for this architecture"
 #endif

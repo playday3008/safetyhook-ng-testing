@@ -5,12 +5,17 @@
 #
 #   shng_container_run <arch> <image> <containerfile> <native|qemu> <preset> [debug|release] [ctest-args...]
 #
-# <arch> is Podman's --arch, <containerfile> is relative to tools/, and qemu marks a foreign-arch
+# <arch> is Podman's --arch, plus --variant when SHNG_CONTAINER_VARIANT is set (armv7 is arm with
+# variant v7), <containerfile> is relative to tools/, and qemu marks a foreign-arch
 # image that runs under qemu-user. The build lands in build/<preset> of this checkout.
 
 shng_container_run() {
     local arch=$1 image=$2 containerfile=$3 emulation=$4
     shift 4
+    local platform=(--arch "$arch")
+    if [[ -n ${SHNG_CONTAINER_VARIANT-} ]]; then
+        platform+=(--variant "$SHNG_CONTAINER_VARIANT")
+    fi
 
     if [[ $# -lt 1 ]]; then
         echo "usage: $0 <preset> [debug|release] [ctest-args...]" >&2
@@ -28,7 +33,7 @@ shng_container_run() {
     repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
     if ! podman image exists "$image"; then
-        podman build --arch "$arch" -t "$image" -f "$repo/tools/$containerfile" "$repo/tools"
+        podman build "${platform[@]}" -t "$image" -f "$repo/tools/$containerfile" "$repo/tools"
     fi
 
     # SHNG_TEST_UNDER_QEMU tells the tests that they run under qemu-user (see
@@ -39,7 +44,7 @@ shng_container_run() {
     fi
 
     # keep-id maps the host user into the container, so build/ stays owned by them.
-    exec podman run --rm --arch "$arch" --userns=keep-id \
+    exec podman run --rm "${platform[@]}" --userns=keep-id \
         -v "$repo":/src:Z -w /src "${env[@]}" \
         "$image" \
         bash -euo pipefail -c '

@@ -43,9 +43,10 @@ namespace shng {
 
         /// rel32, then (x64) the absolute form when no memory is in rel32 reach. The default. On
         /// ARM64 only rel32, since the absolute form clobbers x16 and needs an explicit opt-in.
-        /// On RV64 only rel32, whose +/-2 GiB alloc::nearby and alloc::pool nearly always find.
+        /// On RV64 only rel32, whose +/-2 GiB alloc::nearby and alloc::pool nearly always find. On
+        /// ARM32 both forms are clobber-free, so the absolute form is the fallback as on x64.
         struct prefer_rel32 {
-#ifdef SHNG_ARCH_X64
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM32)
             static constexpr std::array forms {jump_form::rel32, jump_form::abs_indirect};
 #else
             static constexpr std::array forms {jump_form::rel32};
@@ -56,7 +57,8 @@ namespace shng {
             static constexpr std::array forms {jump_form::rel32};
         };
 
-#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64) || \
+    defined(SHNG_ARCH_ARM32)
         /// The absolute form only. On ARM64 it needs options::allow_scratch_clobber.
         struct abs_only {
             static constexpr std::array forms {jump_form::abs_indirect};
@@ -75,6 +77,8 @@ namespace shng {
             static constexpr std::array forms {jump_form::rel32};
 #elifdef SHNG_ARCH_RV64
             static constexpr std::array forms {jump_form::rel32};
+#elifdef SHNG_ARCH_ARM32
+            static constexpr std::array forms {jump_form::rel32, jump_form::abs_indirect};
 #else
 #    error "safetyhook-ng: no hot_patch_first forms for this architecture"
 #endif

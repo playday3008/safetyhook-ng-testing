@@ -49,6 +49,11 @@ namespace {
     constexpr std::array<std::uint8_t, 4> k_ret {0x67, 0x80, 0x00, 0x00};
     constexpr std::array<std::uint8_t, 8> k_nop_ret {
         0x13, 0x00, 0x00, 0x00, 0x67, 0x80, 0x00, 0x00};
+#    elifdef SHNG_ARCH_ARM32
+    // A32 `bx lr`, and `nop; bx lr`; the buffers are called as A32 code.
+    constexpr std::array<std::uint8_t, 4> k_ret {0x1E, 0xFF, 0x2F, 0xE1};
+    constexpr std::array<std::uint8_t, 8> k_nop_ret {
+        0x00, 0xF0, 0x20, 0xE3, 0x1E, 0xFF, 0x2F, 0xE1};
 #    endif
 
     constexpr auto rx  = access::read | access::execute;

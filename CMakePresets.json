@@ -152,6 +152,25 @@
             }
         },
         {
+            "name": "linux-arm32-gcc",
+            "displayName": "Linux ARM32 GCC",
+            "generator": "Ninja Multi-Config",
+            "binaryDir": "${sourceDir}/build/linux-arm32-gcc",
+            "cacheVariables": {
+                "CMAKE_CONFIGURATION_TYPES": "Release;Debug",
+                "SHNG_BUILD_TESTS": "ON",
+                "SHNG_WERROR": "ON",
+                "SHNG_REQUIRE_PROCESSOR": "^armv[78]l$",
+                "CMAKE_C_COMPILER": "gcc",
+                "CMAKE_CXX_COMPILER": "g++"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            }
+        },
+        {
             "name": "linux-rv64-clang",
             "displayName": "Linux RV64 Clang",
             "generator": "Ninja Multi-Config",
@@ -161,6 +180,25 @@
                 "SHNG_BUILD_TESTS": "ON",
                 "SHNG_WERROR": "ON",
                 "SHNG_REQUIRE_PROCESSOR": "^riscv64$",
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_COMPILER": "clang++"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            }
+        },
+        {
+            "name": "linux-arm32-clang",
+            "displayName": "Linux ARM32 Clang",
+            "generator": "Ninja Multi-Config",
+            "binaryDir": "${sourceDir}/build/linux-arm32-clang",
+            "cacheVariables": {
+                "CMAKE_CONFIGURATION_TYPES": "Release;Debug",
+                "SHNG_BUILD_TESTS": "ON",
+                "SHNG_WERROR": "ON",
+                "SHNG_REQUIRE_PROCESSOR": "^armv[78]l$",
                 "CMAKE_C_COMPILER": "clang",
                 "CMAKE_CXX_COMPILER": "clang++"
             },
@@ -216,6 +254,25 @@
                 "SHNG_BUILD_TESTS": "ON",
                 "SHNG_WERROR": "ON",
                 "SHNG_REQUIRE_PROCESSOR": "^riscv64$",
+                "CMAKE_C_COMPILER": "gcc",
+                "CMAKE_CXX_COMPILER": "g++"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            }
+        },
+        {
+            "name": "linux-arm32-musl-gcc",
+            "displayName": "Linux ARM32 musl GCC",
+            "generator": "Ninja Multi-Config",
+            "binaryDir": "${sourceDir}/build/linux-arm32-musl-gcc",
+            "cacheVariables": {
+                "CMAKE_CONFIGURATION_TYPES": "Release;Debug",
+                "SHNG_BUILD_TESTS": "ON",
+                "SHNG_WERROR": "ON",
+                "SHNG_REQUIRE_PROCESSOR": "^armv[78]l$",
                 "CMAKE_C_COMPILER": "gcc",
                 "CMAKE_CXX_COMPILER": "g++"
             },
@@ -608,8 +665,18 @@
             "configuration": "Release"
         },
         {
+            "name": "linux-arm32-gcc-release",
+            "configurePreset": "linux-arm32-gcc",
+            "configuration": "Release"
+        },
+        {
             "name": "linux-rv64-gcc-debug",
             "configurePreset": "linux-rv64-gcc",
+            "configuration": "Debug"
+        },
+        {
+            "name": "linux-arm32-gcc-debug",
+            "configurePreset": "linux-arm32-gcc",
             "configuration": "Debug"
         },
         {
@@ -618,8 +685,18 @@
             "configuration": "Release"
         },
         {
+            "name": "linux-arm32-clang-release",
+            "configurePreset": "linux-arm32-clang",
+            "configuration": "Release"
+        },
+        {
             "name": "linux-rv64-clang-debug",
             "configurePreset": "linux-rv64-clang",
+            "configuration": "Debug"
+        },
+        {
+            "name": "linux-arm32-clang-debug",
+            "configurePreset": "linux-arm32-clang",
             "configuration": "Debug"
         },
         {
@@ -648,8 +725,18 @@
             "configuration": "Release"
         },
         {
+            "name": "linux-arm32-musl-gcc-release",
+            "configurePreset": "linux-arm32-musl-gcc",
+            "configuration": "Release"
+        },
+        {
             "name": "linux-rv64-musl-gcc-debug",
             "configurePreset": "linux-rv64-musl-gcc",
+            "configuration": "Debug"
+        },
+        {
+            "name": "linux-arm32-musl-gcc-debug",
+            "configurePreset": "linux-arm32-musl-gcc",
             "configuration": "Debug"
         },
         {
@@ -986,8 +1073,30 @@
             }
         },
         {
+            "name": "linux-arm32-gcc-release",
+            "configurePreset": "linux-arm32-gcc",
+            "configuration": "Release",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
             "name": "linux-rv64-gcc-debug",
             "configurePreset": "linux-rv64-gcc",
+            "configuration": "Debug",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "linux-arm32-gcc-debug",
+            "configurePreset": "linux-arm32-gcc",
             "configuration": "Debug",
             "output": {
                 "outputOnFailure": true
@@ -1008,8 +1117,30 @@
             }
         },
         {
+            "name": "linux-arm32-clang-release",
+            "configurePreset": "linux-arm32-clang",
+            "configuration": "Release",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
             "name": "linux-rv64-clang-debug",
             "configurePreset": "linux-rv64-clang",
+            "configuration": "Debug",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "linux-arm32-clang-debug",
+            "configurePreset": "linux-arm32-clang",
             "configuration": "Debug",
             "output": {
                 "outputOnFailure": true
@@ -1074,8 +1205,30 @@
             }
         },
         {
+            "name": "linux-arm32-musl-gcc-release",
+            "configurePreset": "linux-arm32-musl-gcc",
+            "configuration": "Release",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
             "name": "linux-rv64-musl-gcc-debug",
             "configurePreset": "linux-rv64-musl-gcc",
+            "configuration": "Debug",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "linux-arm32-musl-gcc-debug",
+            "configurePreset": "linux-arm32-musl-gcc",
             "configuration": "Debug",
             "output": {
                 "outputOnFailure": true

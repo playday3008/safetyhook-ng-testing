@@ -46,6 +46,10 @@ namespace shng::os {
             const std::uintptr_t top = detail::rv64_max_address(end ? *end : 0, page);
 #elifdef SHNG_ARCH_X86
             const std::uintptr_t top = 0xFFFFF000;
+#elifdef SHNG_ARCH_ARM32
+            // TASK_SIZE is 3 GiB by default and 4 GiB under an arm64 kernel; the 4 GiB value is
+            // a bound every process stays under, and a mapping above the real limit just fails.
+            const std::uintptr_t top = 0xFFFFF000;
 #else
 #    error "safetyhook-ng: no address space limit for this architecture"
 #endif

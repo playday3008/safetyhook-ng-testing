@@ -4,6 +4,12 @@ include_guard(GLOBAL)
 set(SHNG_CAPSTONE_AARCH64 OFF)
 # SHNG_CAPSTONE_RISCV is set when the Capstone in use carries the RISC-V module.
 set(SHNG_CAPSTONE_RISCV OFF)
+# SHNG_CAPSTONE_ARM32 is set when the Capstone in use carries the ARM module (Capstone 6).
+set(SHNG_CAPSTONE_ARM32 OFF)
+set(_shng_arm32_target FALSE)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|ARM|armv[0-9]+[a-z]*|armhf)$")
+    set(_shng_arm32_target TRUE)
+endif()
 
 if(SHNG_SYSTEM_CAPSTONE)
     find_package(capstone CONFIG REQUIRED)
@@ -43,6 +49,25 @@ if(SHNG_SYSTEM_CAPSTONE)
                 "Capstone 6 is required for RISC-V.")
         endif()
     endif()
+    # Capstone 5 has CS_ARCH_ARM too, but its condition codes are ARM_CC_*; ARMCC_AL exists only in
+    # Capstone 6, whose ARM detail the decoder reads.
+    if(SHNG_BUILD_TESTS OR _shng_arm32_target)
+        set(CMAKE_REQUIRED_LIBRARIES shng::capstone)
+        check_cxx_source_compiles("
+            #include <capstone/capstone.h>
+            int main() {
+                return static_cast<int>(CS_ARCH_ARM) + static_cast<int>(ARMCC_AL);
+            }"
+            SHNG_SYSTEM_CAPSTONE_HAS_ARM6)
+        unset(CMAKE_REQUIRED_LIBRARIES)
+        if(SHNG_SYSTEM_CAPSTONE_HAS_ARM6)
+            set(SHNG_CAPSTONE_ARM32 ON)
+        elseif(_shng_arm32_target)
+            message(FATAL_ERROR
+                "The system Capstone has no Capstone 6 ARM module (ARMCC_AL); "
+                "Capstone 6 is required for ARM32.")
+        endif()
+    endif()
     if(SHNG_SYSTEM_CAPSTONE_HAS_AARCH64)
         set(SHNG_CAPSTONE_AARCH64 ON)
     elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|AARCH64|arm64|ARM64)$")
@@ -63,11 +88,12 @@ FetchContent_Declare(capstone
 )
 
 set(CAPSTONE_ARCHITECTURE_DEFAULT OFF CACHE BOOL "" FORCE)
-# The library decodes only its own architecture. Test builds compile both modules on every host,
-# so the decoder tests of each architecture also run on the other.
+# The library decodes only its own architecture. Test builds compile all four modules on every
+# host, so the decoder tests of each architecture also run on the others.
 set(_shng_cs_x86 OFF)
 set(_shng_cs_aarch64 OFF)
 set(_shng_cs_riscv OFF)
+set(_shng_cs_arm OFF)
 if(SHNG_BUILD_TESTS OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")
     set(_shng_cs_x86 ON)
 endif()
@@ -76,6 +102,12 @@ if(SHNG_BUILD_TESTS OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|AARCH64|arm64|A
 endif()
 if(SHNG_BUILD_TESTS OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(riscv64|RISCV64)$")
     set(_shng_cs_riscv ON)
+endif()
+if(SHNG_BUILD_TESTS OR _shng_arm32_target)
+    set(_shng_cs_arm ON)
+endif()
+if(_shng_cs_arm)
+    set(SHNG_CAPSTONE_ARM32 ON)
 endif()
 if(_shng_cs_aarch64)
     set(SHNG_CAPSTONE_AARCH64 ON)
@@ -86,6 +118,7 @@ endif()
 set(CAPSTONE_X86_SUPPORT     ${_shng_cs_x86}     CACHE BOOL "" FORCE)
 set(CAPSTONE_AARCH64_SUPPORT ${_shng_cs_aarch64} CACHE BOOL "" FORCE)
 set(CAPSTONE_RISCV_SUPPORT   ${_shng_cs_riscv}   CACHE BOOL "" FORCE)
+set(CAPSTONE_ARM_SUPPORT     ${_shng_cs_arm}     CACHE BOOL "" FORCE)
 set(CAPSTONE_BUILD_STATIC_LIBS     ON  CACHE BOOL "" FORCE)
 set(CAPSTONE_BUILD_SHARED_LIBS     OFF CACHE BOOL "" FORCE)
 set(CAPSTONE_BUILD_DIET            OFF CACHE BOOL "" FORCE)

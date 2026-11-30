@@ -157,7 +157,7 @@ namespace shng::test {
     inline auto call_spin(spin_fn *fn, const volatile std::uint8_t *flag) -> int {
         return fn(0, 0, flag);
     }
-#else
+#elif defined(SHNG_ARCH_X86)
     /// The second fastcall argument travels in edx, and nothing is left on the stack.
     using spin_fn = int __attribute__((fastcall)) (int, const volatile std::uint8_t *);
 

@@ -37,6 +37,8 @@
 #include "support/code_buffer.hpp"
 #include "support/signal_stop_support.hpp"
 
+// The helpers serve the hook tests below, which ARM32 compiles out.
+#ifndef SHNG_ARCH_ARM32
 namespace {
     using namespace shng;
     using namespace std::chrono_literals;
@@ -176,12 +178,18 @@ namespace {
         std::thread        thread_;
     };
 } // namespace
+#endif // SHNG_ARCH_ARM32
 
 TEST_CASE("signal_stop is the linux default", "[threads]") {
-    STATIC_REQUIRE(std::is_same_v<default_policies::threads, threads::linux_signal_stop<>>);
-    STATIC_REQUIRE(std::is_same_v<threads::platform_default, threads::linux_signal_stop<>>);
-    STATIC_REQUIRE(threads::thread_policy<threads::linux_signal_stop<3>>);
+    STATIC_REQUIRE(
+        std::is_same_v<shng::default_policies::threads, shng::threads::linux_signal_stop<>>);
+    STATIC_REQUIRE(
+        std::is_same_v<shng::threads::platform_default, shng::threads::linux_signal_stop<>>);
+    STATIC_REQUIRE(shng::threads::thread_policy<shng::threads::linux_signal_stop<3>>);
 }
+
+// The remaining tests run hooks, which ARM32 cannot create until the inline hook engine lands.
+#ifndef SHNG_ARCH_ARM32
 
 TEST_CASE("hooking a function other threads are spinning in", "[threads]") {
     auto code = test::make_code(k_ret43);
@@ -764,7 +772,7 @@ TEST_CASE("install times out on a freeze lock held by another thread - threads",
     CHECK(target() == 43);
 }
 
-#ifdef SHNG_ARCH_RV64
+#    ifdef SHNG_ARCH_RV64
 TEST_CASE("RV64 thread between the patch's AUIPC and JALR goes back to the target on disable",
           "[threads]") {
     using hook_t = inline_hook<int(int), with_patch<stop_policies, patch::rel32_only>>;
@@ -803,4 +811,6 @@ TEST_CASE("RV64 thread between the patch's AUIPC and JALR goes back to the targe
     CHECK(result.load() == 43);
     CHECK(fn(0) == 43);
 }
-#endif
+#    endif
+
+#endif // SHNG_ARCH_ARM32

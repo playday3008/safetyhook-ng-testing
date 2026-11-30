@@ -275,6 +275,16 @@ namespace shng::detail::freeze {
     void set_ip(ucontext_t &uc, std::uintptr_t ip) {
         uc.uc_mcontext.__gregs[REG_PC] = static_cast<greg_t>(ip);
     }
+#elifdef SHNG_ARCH_ARM32
+    // The Thumb state travels in the T bit of cpsr, not in bit 0 of pc, so pc is the plain
+    // address in both states.
+    auto ip(const ucontext_t &uc) -> std::uintptr_t {
+        return static_cast<std::uintptr_t>(uc.uc_mcontext.arm_pc);
+    }
+
+    void set_ip(ucontext_t &uc, std::uintptr_t ip) {
+        uc.uc_mcontext.arm_pc = static_cast<unsigned long>(ip);
+    }
 #else
 #    error "safetyhook-ng: no instruction pointer in ucontext_t for this architecture"
 #endif

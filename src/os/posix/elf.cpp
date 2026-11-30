@@ -164,13 +164,20 @@ namespace shng::elf {
         constexpr auto reloc_sym(ElfW(Xword) info) -> std::size_t {
             return static_cast<std::size_t>(ELF64_R_SYM(info));
         }
-#elifdef SHNG_ARCH_X86
+#elif defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_ARM32)
         using reloc_t                     = ElfW(Rel);
         constexpr ElfW(Sword) reloc_table = DT_REL;
         constexpr ElfW(Sword) reloc_size  = DT_RELSZ;
         constexpr ElfW(Sword) reloc_entry = DT_RELENT;
+#    ifdef SHNG_ARCH_ARM32
+        constexpr std::uint32_t jump_slot = R_ARM_JUMP_SLOT;
+        constexpr std::uint32_t glob_dat  = R_ARM_GLOB_DAT;
+        // A GOT slot a linker fills with the symbol's address through a data relocation.
+        constexpr std::uint32_t abs_data = R_ARM_ABS32;
+#    else
         constexpr std::uint32_t jump_slot = R_386_JMP_SLOT;
         constexpr std::uint32_t glob_dat  = R_386_GLOB_DAT;
+#    endif
 
         constexpr auto reloc_type(ElfW(Word) info) -> std::uint32_t {
             return static_cast<std::uint32_t>(ELF32_R_TYPE(info));
@@ -181,6 +188,14 @@ namespace shng::elf {
 #else
 #    error "safetyhook-ng: no ELF relocation types for this architecture"
 #endif
+
+#ifndef SHNG_ARCH_ARM32
+        constexpr std::uint32_t abs_data = glob_dat;
+#endif
+        /// A slot that is always bound at load, as opposed to a possibly lazy JUMP_SLOT.
+        constexpr auto is_data_slot(std::uint32_t type) -> bool {
+            return type == glob_dat || type == abs_data;
+        }
 
         /// The d_val and d_ptr entries find_got needs, as read from PT_DYNAMIC.
         struct dynamic_info {
@@ -335,7 +350,7 @@ namespace shng::elf {
             for (const auto &r : relocs) {
                 const auto type = reloc_type(r.r_info);
                 const auto sym  = reloc_sym(r.r_info);
-                if ((type != jump_slot && type != glob_dat) || sym == 0) {
+                if ((type != jump_slot && !is_data_slot(type)) || sym == 0) {
                     continue;
                 }
                 const auto name = symbol_name(m, d, sym, symbol);
@@ -346,7 +361,7 @@ namespace shng::elf {
                     continue;
                 }
                 // A GLOB_DAT slot is always bound at load; a JUMP_SLOT may still be lazy.
-                const bool resolved = type == glob_dat || d.bind_now;
+                const bool resolved = is_data_slot(type) || d.bind_now;
                 if (auto added = add_slot(m, r.r_offset, resolved, out); !added) {
                     return added;
                 }

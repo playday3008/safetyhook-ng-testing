@@ -11,7 +11,7 @@
 #include <safetyhook-ng/error.hpp>
 
 namespace shng::detail::decode {
-    enum class isa : std::uint8_t { x86_32, x86_64, aarch64, rv64 };
+    enum class isa : std::uint8_t { x86_32, x86_64, aarch64, rv64, arm, thumb };
 
     /// One Capstone handle. Not thread-safe: decode reuses internal scratch state.
     class decoder {
@@ -55,6 +55,10 @@ namespace shng::detail::decode {
 #elifdef SHNG_ARCH_RV64
     constexpr auto native_isa() -> isa {
         return isa::rv64;
+    }
+#elifdef SHNG_ARCH_ARM32
+    constexpr auto native_isa() -> isa {
+        return isa::arm;
     }
 #else
 #    error "unsupported architecture"

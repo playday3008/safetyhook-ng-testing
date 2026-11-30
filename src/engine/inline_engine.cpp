@@ -330,6 +330,17 @@ namespace shng::detail {
                      const alloc::allocation &trampoline) -> std::expected<inline_plan, error> {
         return rv64::plan(a, destination, trampoline);
     }
+#elifdef SHNG_ARCH_ARM32
+    // The ARM32 inline engine arrives in a later step; creation fails cleanly until then.
+    auto analyze_inline(std::uintptr_t target, jump_form, const options &, patch_site)
+        -> std::expected<inline_analysis, error> {
+        return make_error(errc::unsupported_instruction, target);
+    }
+
+    auto plan_inline(const inline_analysis &, std::uintptr_t destination, const alloc::allocation &)
+        -> std::expected<inline_plan, error> {
+        return make_error(errc::unsupported_instruction, destination);
+    }
 #else
 #    error "safetyhook-ng: no inline hook engine for this architecture"
 #endif

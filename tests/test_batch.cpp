@@ -29,6 +29,8 @@ namespace {
     using test::counting_threads;
     using test::k_ret43;
 
+// ARM32 cannot create hooks until the inline hook engine lands; the helpers below serve those.
+#ifndef SHNG_ARCH_ARM32
     auto bytes_at(std::uintptr_t address, std::size_t size) -> std::vector<std::uint8_t> {
         std::vector<std::uint8_t> out(size);
         std::memcpy(out.data(), reinterpret_cast<const void *>(address), size);
@@ -48,11 +50,11 @@ namespace {
     /// begins original() on ARM64.
     template<class Hook>
     auto first_copy(const Hook &h) -> std::uintptr_t {
-#ifdef SHNG_ARCH_ARM64
+#    ifdef SHNG_ARCH_ARM64
         return entry(h) + 4;
-#else
+#    else
         return entry(h);
-#endif
+#    endif
     }
 
     auto seven() -> int {
@@ -75,6 +77,7 @@ namespace {
             return default_policies::memory::write(address, bytes);
         }
     };
+#endif // SHNG_ARCH_ARM32
 
     struct counting_observer {
         static inline int patches   = 0;
@@ -95,9 +98,11 @@ namespace {
 
     using counted =
         with_observer<with_threads<default_policies, counting_threads>, counting_observer>;
+#ifndef SHNG_ARCH_ARM32
     using failing = with_memory<counted, failing_memory>;
 
     constexpr options k_disabled {.start_disabled = true};
+#endif // SHNG_ARCH_ARM32
 
     void reset_counters() {
         counting_threads::calls      = 0;
@@ -106,6 +111,7 @@ namespace {
     }
 } // namespace
 
+#ifndef SHNG_ARCH_ARM32
 TEST_CASE("batch enables all with one freeze", "[batch]") {
     using hook_t  = inline_hook<int(), counted>;
     using hook1_t = inline_hook<int(int), counted>;
@@ -208,6 +214,8 @@ TEST_CASE("batch rolls back on failure", "[batch]") {
     CHECK(c0.as<int()>()() == 7);
     CHECK(c1.as<int()>()() == 7);
 }
+
+#endif // SHNG_ARCH_ARM32
 
 TEST_CASE("empty batch does not freeze", "[batch]") {
     reset_counters();

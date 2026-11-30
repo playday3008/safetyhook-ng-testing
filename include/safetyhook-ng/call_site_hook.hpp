@@ -42,6 +42,11 @@ namespace shng {
         inline constexpr std::size_t call_site_thunk_target = 16;
         inline constexpr std::size_t call_site_thunk_size   = 24;
         inline constexpr std::size_t call_site_thunk_insns  = 3;
+#elifdef SHNG_ARCH_ARM32
+        /// A32 and T32 `BL` reach at least +/-16 MiB; the ARM32 engine arrives in a later step.
+        inline constexpr std::uintptr_t call_site_reach       = (std::uintptr_t {1} << 24) - 16;
+        inline constexpr std::size_t    call_site_thunk_size  = 16;
+        inline constexpr std::size_t    call_site_thunk_insns = 1;
 #else
         inline constexpr std::uintptr_t call_site_reach       = (std::uintptr_t {1} << 31) - 16;
         inline constexpr std::size_t    call_site_thunk_size  = 16;

@@ -65,7 +65,6 @@ namespace {
     constexpr std::uint32_t k_j_far   = 0x0008'006FU; // j .+0x80000
     // The absolute thunk at an 8-aligned address: auipc t1, 0; ld t1, 16(t1); jr t1; nop.
     constexpr std::uint32_t k_auipc_t1_0 = 0x0000'0317U;
-    constexpr std::uint32_t k_ld_t1_16   = 0x0103'3303U;
     constexpr std::uint32_t k_ld_t1_14   = 0x00E3'3303U;
     constexpr std::uint32_t k_jr_t1      = 0x0003'0067U;
 
@@ -362,6 +361,8 @@ TEST_CASE("rv64 inline plan to a near destination", "[rv64]") {
 }
 
 #    ifdef SHNG_TEST_BEYOND_2G
+constexpr std::uint32_t k_ld_t1_16 = 0x0103'3303U; // ld t1, 16(t1)
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_CASE("rv64 inline plan to a far destination goes through a thunk", "[rv64]") {
     const auto a = analyze(jump_form::rel32, le(k_ret43));

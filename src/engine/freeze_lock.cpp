@@ -51,6 +51,8 @@ namespace shng::detail {
 #    endif
 #elifdef SHNG_ARCH_RV64
             __asm__ __volatile__("nop"); // Zihintpause's pause is not assumed present.
+#elifdef SHNG_ARCH_ARM32
+            __asm__ __volatile__("yield"); // A hint NOP on ARMv6K and later.
 #else
 #    error "safetyhook-ng: no spin-wait hint for this architecture"
 #endif

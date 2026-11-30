@@ -30,9 +30,30 @@
 #endif
 
 #if !(defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64) || \
-      defined(SHNG_ARCH_RV64)) ||                                                     \
+      defined(SHNG_ARCH_RV64) || defined(SHNG_ARCH_ARM32)) ||                         \
     !(defined(SHNG_OS_WINDOWS) || defined(SHNG_OS_LINUX) || defined(SHNG_OS_FREEBSD))
-#    error "safetyhook-ng: supports x86, x64, ARM64 and RV64 on Windows, Linux and FreeBSD only"
+#    error \
+        "safetyhook-ng: supports x86, x64, ARM64, ARM32 and RV64 on Windows, Linux and FreeBSD only"
+#endif
+
+#if defined(SHNG_ARCH_ARM32) && defined(SHNG_OS_WINDOWS)
+#    error "safetyhook-ng: ARM32 is supported on Linux and FreeBSD only"
+#endif
+
+// The mid-hook stub saves the VFP registers, the code assumes the Thumb-2 and A32 encodings of
+// ARMv7, and the context fields and the stub are little-endian.
+#if defined(SHNG_ARCH_ARM32) && (!defined(__ARM_ARCH) || __ARM_ARCH < 7 || \
+                                 !defined(__ARM_ARCH_PROFILE) || __ARM_ARCH_PROFILE != 'A')
+#    error "safetyhook-ng: ARM32 needs ARMv7-A or later"
+#endif
+
+#if defined(SHNG_ARCH_ARM32) && !defined(__ARM_PCS_VFP)
+#    error "safetyhook-ng: ARM32 needs the hard-float ABI (armhf)"
+#endif
+
+#if defined(SHNG_ARCH_ARM32) && \
+    (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__)
+#    error "safetyhook-ng: ARM32 needs little-endian"
 #endif
 
 #if defined(SHNG_ARCH_RV64) && defined(SHNG_OS_WINDOWS)

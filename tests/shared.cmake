@@ -31,7 +31,7 @@ catch_discover_tests(safetyhook-ng.tests-shared DISCOVERY_MODE PRE_TEST TEST_PRE
 
 add_test(NAME shared.isolated.alloc_free_no_heap COMMAND safetyhook-ng.tests-shared "[isolated_alloc]")
 add_test(NAME shared.isolated.vtable_block COMMAND safetyhook-ng.tests-shared "[isolated_vmt]")
-if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64$")
+if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(riscv64|arm|armv[0-9]+[a-z]*)$")
     add_test(NAME shared.isolated.mid_hook_box COMMAND safetyhook-ng.tests-shared "[isolated_mid]")
 endif()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")

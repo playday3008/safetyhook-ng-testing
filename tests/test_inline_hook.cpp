@@ -31,21 +31,24 @@
 #include "support/counting_threads.hpp"
 #include "support/sample_code.hpp"
 
-#if defined(_MSC_VER)
-#    define SHNG_TEST_NOINLINE __declspec(noinline)
-#elif defined(__clang__)
-#    define SHNG_TEST_NOINLINE [[gnu::noinline]]
-#else
-#    define SHNG_TEST_NOINLINE [[gnu::noipa]]
-#endif
+// ARM32 cannot create these hooks until the inline hook engine lands.
+#ifndef SHNG_ARCH_ARM32
 
-#if defined(SHNG_ARCH_X86)
 #    if defined(_MSC_VER)
-#        define SHNG_TEST_STDCALL __stdcall
+#        define SHNG_TEST_NOINLINE __declspec(noinline)
+#    elif defined(__clang__)
+#        define SHNG_TEST_NOINLINE [[gnu::noinline]]
 #    else
-#        define SHNG_TEST_STDCALL __attribute__((stdcall))
+#        define SHNG_TEST_NOINLINE [[gnu::noipa]]
 #    endif
-#endif
+
+#    if defined(SHNG_ARCH_X86)
+#        if defined(_MSC_VER)
+#            define SHNG_TEST_STDCALL __stdcall
+#        else
+#            define SHNG_TEST_STDCALL __attribute__((stdcall))
+#        endif
+#    endif
 
 namespace {
     using namespace shng;
@@ -159,7 +162,7 @@ namespace {
         }
     };
 
-#if defined(SHNG_ARCH_X86)
+#    if defined(SHNG_ARCH_X86)
     SHNG_TEST_NOINLINE auto SHNG_TEST_STDCALL triple(int x) -> int {
         g_sink = x;
         return x * 3;
@@ -173,7 +176,7 @@ namespace {
     auto SHNG_TEST_STDCALL triple_destination(int x) -> int {
         return g_triple_hook.original()(x) + 1;
     }
-#endif
+#    endif
 } // namespace
 
 TEST_CASE("hooks a compiled function", "[inline]") {
@@ -204,7 +207,7 @@ TEST_CASE("rel32 form installs", "[inline]") {
     CHECK(code.as<int()>()() == 43);
 }
 
-#if defined(SHNG_ARCH_X64)
+#    if defined(SHNG_ARCH_X64)
 TEST_CASE("abs form installs", "[inline]") {
     using hook_t = inline_hook<int(), patched<patch::abs_only>>;
     auto code    = test::make_code(k_ret43);
@@ -218,7 +221,7 @@ TEST_CASE("abs form installs", "[inline]") {
     slot<hook_t>::hook.reset();
     CHECK(code.as<int()>()() == 43);
 }
-#endif
+#    endif
 
 TEST_CASE("every attempt is recorded", "[inline]") {
     using hook_t = inline_hook<int(), with_alloc<test_policies, always_fail_alloc>>;
@@ -228,15 +231,15 @@ TEST_CASE("every attempt is recorded", "[inline]") {
     REQUIRE_FALSE(h.has_value());
     const error &e = h.error();
     CHECK(e.code == errc::no_memory_in_range);
-#if defined(SHNG_ARCH_X64)
+#    if defined(SHNG_ARCH_X64)
     REQUIRE(e.attempt_count == 2);
     CHECK(e.attempts[0].form == jump_form::rel32);
     CHECK(e.attempts[1].form == jump_form::abs_indirect);
     CHECK(e.attempts[1].code == errc::no_memory_in_range);
-#else
+#    else
     REQUIRE(e.attempt_count == 1);
     CHECK(e.attempts[0].form == jump_form::rel32);
-#endif
+#    endif
     CHECK(e.attempts[0].code == errc::no_memory_in_range);
     CHECK(bytes_at(code.address(), k_ret43.size()) == to_vector(k_ret43));
 }
@@ -266,7 +269,7 @@ TEST_CASE("enable failure is reported once and not as a form attempt", "[inline]
     CHECK(bytes_at(code.address(), k_ret43.size()) == to_vector(k_ret43));
 }
 
-#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+#    if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
 TEST_CASE("hot patch over CC padding", "[inline]") {
     using hook_t = inline_hook<int(), patched<patch::hot_patch_first>>;
     constexpr std::array<std::uint8_t, 12>
@@ -359,9 +362,9 @@ TEST_CASE("hook over an internal branch into the stolen range runs", "[inline]")
     slot<hook_t>::hook.reset();
     CHECK(code.as<int()>()() == 1);
 }
-#endif
+#    endif
 
-#if defined(SHNG_ARCH_X64)
+#    if defined(SHNG_ARCH_X64)
 namespace {
     auto forty_three() -> int {
         return 43;
@@ -426,9 +429,9 @@ TEST_CASE("rip-relative target relocates", "[inline]") {
     CHECK(code.as<int()>()() == static_cast<int>(k_word) + 100);
     slot<hook_t>::hook.reset();
 }
-#endif
+#    endif
 
-#if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
+#    if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
 namespace {
     using test::a64;
     using test::words;
@@ -469,9 +472,9 @@ namespace {
         arena             region {mem.address(), mem.address(), mem.size()};
     };
 } // namespace
-#endif
+#    endif
 
-#ifdef SHNG_ARCH_ARM64
+#    ifdef SHNG_ARCH_ARM64
 namespace {
     constexpr std::uint32_t k_bti_jc    = 0xD503'24DFU;
     constexpr std::uint32_t k_ldr_x16_8 = 0x5800'0050U;
@@ -554,14 +557,14 @@ namespace {
     /// Remaps `code` read-execute with PROT_BTI, so an indirect branch into it that lands on no
     /// pad faults. False where there is no BTI: Windows, or a kernel or CPU without it.
     auto guard_bti([[maybe_unused]] const test::code_buffer &code) -> bool {
-#    ifdef SHNG_OS_LINUX
+#        ifdef SHNG_OS_LINUX
         constexpr int k_prot_bti = 0x10;
         return ::mprotect(reinterpret_cast<void *>(code.address()),
                           code.size(),
                           PROT_READ | PROT_EXEC | k_prot_bti) == 0;
-#    else
+#        else
         return false;
-#    endif
+#        endif
     }
 
     /// Hooks a function that starts with a landing pad and calls it through a function pointer
@@ -600,7 +603,7 @@ TEST_CASE("ARM64 hook keeps the landing pad of a BTI-guarded function", "[inline
     SECTION("PACIBSP, default memory policy") {
         check_pad_hook<rel32_policies>(k_pacibsp43, 2);
     }
-#    ifdef SHNG_OS_LINUX
+#        ifdef SHNG_OS_LINUX
     // Writes through /proc/self/mem leave the page protection, PROT_BTI included, untouched,
     // also under qemu-user.
     using mem_policies = with_memory<rel32_policies, memory::linux_proc_self_mem>;
@@ -613,7 +616,7 @@ TEST_CASE("ARM64 hook keeps the landing pad of a BTI-guarded function", "[inline
     SECTION("PACIBSP, proc_self_mem") {
         check_pad_hook<mem_policies>(k_pacibsp43, 2);
     }
-#    endif
+#        endif
 }
 
 TEST_CASE("ARM64 destination beyond B reach goes through a thunk", "[inline]") {
@@ -933,9 +936,9 @@ TEST_CASE("ARM64 has no hot patch and needs aligned targets", "[inline]") {
     }
     CHECK(bytes_at(code.address(), k_ret43.size()) == to_vector(k_ret43));
 }
-#endif
+#    endif
 
-#ifdef SHNG_ARCH_RV64
+#    ifdef SHNG_ARCH_RV64
 namespace {
     constexpr std::uint8_t k_t1 = 6;
     constexpr std::uint8_t k_t2 = 7;
@@ -1342,7 +1345,7 @@ TEST_CASE("RV64 scratch_register replaces t1", "[inline]") {
     }
     CHECK(bytes_at(code.address(), k_ret43.size()) == to_vector(k_ret43));
 }
-#endif
+#    endif
 
 TEST_CASE("start_disabled does not patch", "[inline]") {
     using hook_t = inline_hook<int(), test_policies>;
@@ -1426,16 +1429,16 @@ TEST_CASE("disable maps cover the trampoline jump back", "[inline]") {
     // rel32 steals `mov eax, 42` (ARM64: `mov w0, #42`; RV64: `li a0, 42; li a1, 1`), copied
     // unchanged, so the jump back follows the copy. On ARM64 the copy comes after the `BTI jc`
     // at the entry.
-#ifdef SHNG_ARCH_ARM64
+#    ifdef SHNG_ARCH_ARM64
     constexpr std::size_t k_stolen = 4;
     constexpr std::size_t k_bti    = 4;
-#elifdef SHNG_ARCH_RV64
+#    elifdef SHNG_ARCH_RV64
     constexpr std::size_t k_stolen = 8;
     constexpr std::size_t k_bti    = 0;
-#else
+#    else
     constexpr std::size_t k_stolen = 5;
     constexpr std::size_t k_bti    = 0;
-#endif
+#    endif
     const std::size_t stolen = h->original_bytes().size();
     REQUIRE(stolen == k_stolen);
     const std::uintptr_t copy = entry + k_bti;
@@ -1447,14 +1450,7 @@ TEST_CASE("disable maps cover the trampoline jump back", "[inline]") {
     h->reset();
 }
 
-TEST_CASE("default policy pack satisfies policy_pack", "[inline]") {
-    STATIC_REQUIRE(policy_pack<default_policies>);
-    STATIC_REQUIRE(policy_pack<test_policies>);
-    STATIC_REQUIRE_FALSE(policy_pack<int>);
-    STATIC_REQUIRE(std::is_same_v<inline_hook<int(int)>::fn_type, int (*)(int)>);
-}
-
-#if defined(SHNG_ARCH_X86)
+#    if defined(SHNG_ARCH_X86)
 TEST_CASE("stdcall hook", "[inline]") {
     STATIC_REQUIRE(std::is_same_v<triple_hook::fn_type, int(SHNG_TEST_STDCALL *)(int)>);
     REQUIRE(g_triple(4) == 12);
@@ -1465,4 +1461,14 @@ TEST_CASE("stdcall hook", "[inline]") {
     g_triple_hook.reset();
     CHECK(g_triple(4) == 12);
 }
-#endif
+#    endif
+
+#endif // SHNG_ARCH_ARM32
+
+TEST_CASE("default policy pack satisfies policy_pack", "[inline]") {
+    using test_policies = shng::with_threads<shng::default_policies, shng::threads::none>;
+    STATIC_REQUIRE(shng::policy_pack<shng::default_policies>);
+    STATIC_REQUIRE(shng::policy_pack<test_policies>);
+    STATIC_REQUIRE_FALSE(shng::policy_pack<int>);
+    STATIC_REQUIRE(std::is_same_v<shng::inline_hook<int(int)>::fn_type, int (*)(int)>);
+}

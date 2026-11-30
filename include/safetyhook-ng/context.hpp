@@ -8,6 +8,8 @@
 #    include <safetyhook-ng/arch/arm64/context.hpp>
 #elifdef SHNG_ARCH_RV64
 #    include <safetyhook-ng/arch/rv64/context.hpp>
+#elifdef SHNG_ARCH_ARM32
+#    include <safetyhook-ng/arch/arm32/context.hpp>
 #endif
 
 namespace shng {
@@ -23,5 +25,8 @@ namespace shng {
 #elifdef SHNG_ARCH_RV64
     /// Register context a mid-hook callback receives on this architecture.
     using context = rv64::context;
+#elifdef SHNG_ARCH_ARM32
+    /// Register context a mid-hook callback receives on this architecture.
+    using context = arm32::context;
 #endif
 } // namespace shng

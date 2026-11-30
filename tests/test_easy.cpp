@@ -16,13 +16,16 @@
 #include "support/code_buffer.hpp"
 #include "support/sample_code.hpp"
 
-#if defined(_MSC_VER)
-#    define SHNG_TEST_NOINLINE __declspec(noinline)
-#elif defined(__clang__)
-#    define SHNG_TEST_NOINLINE [[gnu::noinline]]
-#else
-#    define SHNG_TEST_NOINLINE [[gnu::noipa]]
-#endif
+// ARM32 cannot create these hooks until the inline and mid hook engines land.
+#ifndef SHNG_ARCH_ARM32
+
+#    if defined(_MSC_VER)
+#        define SHNG_TEST_NOINLINE __declspec(noinline)
+#    elif defined(__clang__)
+#        define SHNG_TEST_NOINLINE [[gnu::noinline]]
+#    else
+#        define SHNG_TEST_NOINLINE [[gnu::noipa]]
+#    endif
 
 namespace {
     volatile int g_sink;
@@ -43,28 +46,28 @@ namespace {
 
     /// `x + 1` for an int argument, with the 5-byte `add eax, imm32` (ARM64: `add w0, w0, #1`;
     /// RV64: `addiw a0, a0, 1`) at k_add_at.
-#if defined(SHNG_ARCH_ARM64)
+#    if defined(SHNG_ARCH_ARM64)
     // nop; add w0, w0, #1; ret
     constexpr auto        k_plus1  = shng::test::a64<3>({0xD503'201F, 0x1100'0400, 0xD65F'03C0});
     constexpr std::size_t k_add_at = 4;
-#elif defined(SHNG_ARCH_RV64)
+#    elif defined(SHNG_ARCH_RV64)
     // nop; addiw a0, a0, 1; ret
     constexpr auto        k_plus1  = shng::test::words<3>({0x0000'0013, 0x0015'051B, 0x0000'8067});
     constexpr std::size_t k_add_at = 4;
-#elif defined(SHNG_ARCH_X64) && defined(SHNG_OS_WINDOWS)
+#    elif defined(SHNG_ARCH_X64) && defined(SHNG_OS_WINDOWS)
     // mov eax, ecx; add eax, 1; ret
     constexpr std::array<std::uint8_t, 8> k_plus1 {0x89, 0xC8, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3};
     constexpr std::size_t                 k_add_at = 2;
-#elif defined(SHNG_ARCH_X64)
+#    elif defined(SHNG_ARCH_X64)
     // mov eax, edi; add eax, 1; ret
     constexpr std::array<std::uint8_t, 8> k_plus1 {0x89, 0xF8, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3};
     constexpr std::size_t                 k_add_at = 2;
-#else
+#    else
     // mov eax, [esp + 4]; add eax, 1; ret
     constexpr std::array<std::uint8_t, 10> k_plus1 {
         0x8B, 0x44, 0x24, 0x04, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3};
     constexpr std::size_t k_add_at = 4;
-#endif
+#    endif
 } // namespace
 
 TEST_CASE("easy hook deduces signature", "[easy]") {
@@ -102,3 +105,5 @@ TEST_CASE("easy mid hook forwards the callback", "[easy]") {
     REQUIRE(disabled);
     CHECK(!disabled->enabled());
 }
+
+#endif // SHNG_ARCH_ARM32

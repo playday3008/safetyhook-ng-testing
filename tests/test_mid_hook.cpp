@@ -29,6 +29,9 @@
 #include "support/counting_heap.hpp"
 #include "support/sample_code.hpp"
 
+// ARM32 cannot create these hooks until the mid hook stub lands.
+#ifndef SHNG_ARCH_ARM32
+
 namespace {
     using namespace shng;
 
@@ -36,146 +39,146 @@ namespace {
 
     /// `x + 1` for an int argument, with the 5-byte `add eax, imm32` (ARM64: `add w0, w0, #1`)
     /// at k_add_at so a hook there steals exactly that instruction.
-#if defined(SHNG_ARCH_ARM64)
+#    if defined(SHNG_ARCH_ARM64)
     // nop; add w0, w0, #1; ret
     constexpr auto        k_plus1  = test::a64<3>({0xD503'201F, 0x1100'0400, 0xD65F'03C0});
     constexpr std::size_t k_add_at = 4;
-#elif defined(SHNG_ARCH_RV64)
+#    elif defined(SHNG_ARCH_RV64)
     // nop; addiw a0, a0, 1; ret
     constexpr auto        k_plus1  = test::words<3>({0x0000'0013, 0x0015'051B, 0x0000'8067});
     constexpr std::size_t k_add_at = 4;
-#elif defined(SHNG_ARCH_X64) && defined(SHNG_OS_WINDOWS)
+#    elif defined(SHNG_ARCH_X64) && defined(SHNG_OS_WINDOWS)
     // mov eax, ecx; add eax, 1; ret
     constexpr std::array<std::uint8_t, 8> k_plus1 {0x89, 0xC8, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3};
     constexpr std::size_t                 k_add_at = 2;
-#elif defined(SHNG_ARCH_X64)
+#    elif defined(SHNG_ARCH_X64)
     // mov eax, edi; add eax, 1; ret
     constexpr std::array<std::uint8_t, 8> k_plus1 {0x89, 0xF8, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3};
     constexpr std::size_t                 k_add_at = 2;
-#else
+#    else
     // mov eax, [esp + 4]; add eax, 1; ret
     constexpr std::array<std::uint8_t, 10> k_plus1 {
         0x8B, 0x44, 0x24, 0x04, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3};
     constexpr std::size_t k_add_at = 4;
-#endif
+#    endif
 
     /// Returns its float argument (the second one on x64 and ARM64) through the native float
     /// return path, with a nop at k_float_hook_at while xmm0 (ARM64: q0) holds the value. RV64
     /// passes a double through f0 (ft0), which is not the return register, so the hook sees it
     /// there.
-#if defined(SHNG_ARCH_RV64)
+#    if defined(SHNG_ARCH_RV64)
     // fmv.d ft0, fa1; nop; fmv.d fa0, ft0; ret
     constexpr auto k_float = test::words<4>({0x22B5'8053, 0x0000'0013, 0x2200'0553, 0x0000'8067});
     constexpr std::size_t k_float_hook_at = 4;
     using float_fn                        = double(double, double);
-#elif defined(SHNG_ARCH_ARM64)
+#    elif defined(SHNG_ARCH_ARM64)
     // fmov s0, s1; nop; ret
     constexpr auto        k_float         = test::a64<3>({0x1E20'4020, 0xD503'201F, 0xD65F'03C0});
     constexpr std::size_t k_float_hook_at = 4;
     using float_fn                        = float(float, float);
-#elif defined(SHNG_ARCH_X64)
+#    elif defined(SHNG_ARCH_X64)
     // movss xmm0, xmm1; nop5; ret
     constexpr std::array<std::uint8_t, 10> k_float {
         0xF3, 0x0F, 0x10, 0xC1, 0x0F, 0x1F, 0x44, 0x00, 0x00, 0xC3};
     constexpr std::size_t k_float_hook_at = 4;
     using float_fn                        = float(float, float);
-#else
+#    else
     // movss xmm0, [esp + 4]; nop5; movss [esp + 4], xmm0; fld dword [esp + 4]; ret
     constexpr std::array<std::uint8_t, 22> k_float {0xF3, 0x0F, 0x10, 0x44, 0x24, 0x04, 0x0F, 0x1F,
                                                     0x44, 0x00, 0x00, 0xF3, 0x0F, 0x11, 0x44, 0x24,
                                                     0x04, 0xD9, 0x44, 0x24, 0x04, 0xC3};
     constexpr std::size_t                  k_float_hook_at = 6;
     using float_fn                                         = float(float);
-#endif
+#    endif
 
-#if defined(SHNG_ARCH_ARM64)
+#    if defined(SHNG_ARCH_ARM64)
     /// mov w0, #7; ret. Redirect target.
     constexpr auto k_ret7 = test::a64<2>({0x5280'00E0, 0xD65F'03C0});
     /// Bytes the patch at k_add_at replaces.
     constexpr std::size_t k_patch_size = 4;
-#elif defined(SHNG_ARCH_RV64)
+#    elif defined(SHNG_ARCH_RV64)
     /// li a0, 7; ret. Redirect target.
     constexpr auto k_ret7 = test::words<2>({0x0070'0513, 0x0000'8067});
     /// Bytes the patch at k_add_at replaces: `JAL x0` without a scratch register.
     constexpr std::size_t k_patch_size = 4;
-#else
+#    else
     /// mov eax, 1; ret. Hooked at its first instruction.
     constexpr std::array<std::uint8_t, 6> k_ret1 {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
     /// mov eax, 7; ret. Redirect target.
     constexpr std::array<std::uint8_t, 6> k_ret7 {0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3};
     /// Bytes the patch at k_add_at replaces.
     constexpr std::size_t k_patch_size = 5;
-#endif
+#    endif
 
     auto at(const test::code_buffer &code, std::size_t offset) -> void * {
         return reinterpret_cast<void *>(code.address() + offset);
     }
 
     auto call_float(const test::code_buffer &code, float value) -> float {
-#if defined(SHNG_ARCH_RV64)
+#    if defined(SHNG_ARCH_RV64)
         return static_cast<float>(code.as<float_fn>()(-1.0, value));
-#elif defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
+#    elif defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
         return code.as<float_fn>()(-1.0F, value);
-#else
+#    else
         return code.as<float_fn>()(value);
-#endif
+#    endif
     }
 
     void set_ax(context &ctx, std::uintptr_t v) {
-#if defined(SHNG_ARCH_ARM64)
+#    if defined(SHNG_ARCH_ARM64)
         ctx.x0 = v;
-#elif defined(SHNG_ARCH_RV64)
+#    elif defined(SHNG_ARCH_RV64)
         ctx.a0 = v;
-#elif defined(SHNG_ARCH_X64)
+#    elif defined(SHNG_ARCH_X64)
         ctx.rax = v;
-#else
+#    else
         ctx.eax = v;
-#endif
+#    endif
     }
 
     /// The first integer argument as seen at the hook point, which has not moved the stack.
     auto first_arg(const context &ctx) -> std::uintptr_t {
-#if defined(SHNG_ARCH_ARM64)
+#    if defined(SHNG_ARCH_ARM64)
         return ctx.x0;
-#elif defined(SHNG_ARCH_RV64)
+#    elif defined(SHNG_ARCH_RV64)
         return ctx.a0;
-#elif defined(SHNG_ARCH_X64) && defined(SHNG_OS_WINDOWS)
+#    elif defined(SHNG_ARCH_X64) && defined(SHNG_OS_WINDOWS)
         return ctx.rcx;
-#elif defined(SHNG_ARCH_X64)
+#    elif defined(SHNG_ARCH_X64)
         return ctx.rdi;
-#else
+#    else
         std::uint32_t arg {};
         std::memcpy(&arg, reinterpret_cast<const void *>(ctx.esp + 4), sizeof(arg));
         return arg;
-#endif
+#    endif
     }
 
-#if !defined(SHNG_ARCH_ARM64) && !defined(SHNG_ARCH_RV64)
+#    if !defined(SHNG_ARCH_ARM64) && !defined(SHNG_ARCH_RV64)
     auto stack_of(const context &ctx) -> std::uintptr_t {
-#    if defined(SHNG_ARCH_X64)
+#        if defined(SHNG_ARCH_X64)
         return ctx.rsp;
-#    else
+#        else
         return ctx.esp;
-#    endif
+#        endif
     }
 
     auto trampoline_stack(context &ctx) -> std::uintptr_t & {
-#    if defined(SHNG_ARCH_X64)
+#        if defined(SHNG_ARCH_X64)
         return ctx.trampoline_rsp;
-#    else
+#        else
         return ctx.trampoline_esp;
-#    endif
+#        endif
     }
-#endif
+#    endif
 
     auto ip_of(context &ctx) -> auto & {
-#if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
+#    if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
         return ctx.pc;
-#elif defined(SHNG_ARCH_X64)
+#    elif defined(SHNG_ARCH_X64)
         return ctx.rip;
-#else
+#    else
         return ctx.eip;
-#endif
+#    endif
     }
 
     struct calls {
@@ -196,23 +199,23 @@ namespace {
     }
 
     void write_xmm0(context &ctx) {
-#if defined(SHNG_ARCH_ARM64)
+#    if defined(SHNG_ARCH_ARM64)
         calls::xmm0   = ctx.q0.f32[0];
         ctx.q0.f32[0] = 2.5F;
-#elif defined(SHNG_ARCH_RV64)
+#    elif defined(SHNG_ARCH_RV64)
         calls::xmm0 = static_cast<float>(ctx.f0.f64);
         ctx.f0.f64  = 2.5;
-#else
+#    else
         calls::xmm0     = ctx.xmm0.f32[0];
         ctx.xmm0.f32[0] = 2.5F;
-#endif
+#    endif
     }
 
     void redirect_rip(context &ctx) {
         ip_of(ctx) = calls::redirect;
     }
 
-#if !defined(SHNG_ARCH_ARM64) && !defined(SHNG_ARCH_RV64)
+#    if !defined(SHNG_ARCH_ARM64) && !defined(SHNG_ARCH_RV64)
     void redirect_through_slot(context &ctx) {
         *reinterpret_cast<std::uintptr_t *>(trampoline_stack(ctx)) = calls::redirect;
     }
@@ -221,7 +224,7 @@ namespace {
         set_ax(ctx, 99);
         trampoline_stack(ctx) = stack_of(ctx);
     }
-#endif
+#    endif
 
     void count_user(context & /*ctx*/, void *user) {
         ++*static_cast<int *>(user);
@@ -321,7 +324,7 @@ TEST_CASE("f32[0] of the first vector register (xmm0, q0) is writable", "[mid]")
     CHECK(calls::xmm0 == 1.25F);
 }
 
-#if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
+#    if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
 TEST_CASE("pc redirect", "[mid]") {
     auto code = test::make_code(k_plus1);
     auto alt  = test::make_code(k_ret7);
@@ -332,7 +335,7 @@ TEST_CASE("pc redirect", "[mid]") {
     REQUIRE(h.has_value());
     CHECK(code.as<int(int)>()(5) == 7);
 }
-#else
+#    else
 TEST_CASE("rip redirect via trampoline_rsp", "[mid]") {
     auto code = test::make_code(k_plus1);
     auto alt  = test::make_code(k_ret7);
@@ -359,9 +362,9 @@ TEST_CASE("trampoline_rsp at entry rsp returns to the caller", "[mid]") {
     REQUIRE(h.has_value());
     CHECK(code.as<int()>()() == 99);
 }
-#endif
+#    endif
 
-#if defined(SHNG_ARCH_X64) && !defined(SHNG_OS_WINDOWS)
+#    if defined(SHNG_ARCH_X64) && !defined(SHNG_OS_WINDOWS)
 TEST_CASE("sysv red zone survives", "[mid]") {
     // Copies 128 bytes from rdi into [rsp - 128, rsp), runs a 5-byte nop (hooked), then copies
     // [rsp - 128, rsp) out to rsi.
@@ -387,7 +390,7 @@ TEST_CASE("sysv red zone survives", "[mid]") {
     CHECK(calls::count == 1);
     CHECK(before == after);
 }
-#endif
+#    endif
 
 TEST_CASE("user pointer and capturing lambda", "[mid]") {
     auto code = test::make_code(k_plus1);
@@ -519,7 +522,7 @@ TEST_CASE("mid hook rejects bad arguments and records attempts", "[mid]") {
                                                                        &count_only);
     REQUIRE_FALSE(failed.has_value());
     const error &e = failed.error();
-#if defined(SHNG_ARCH_X64)
+#    if defined(SHNG_ARCH_X64)
     // The 14-byte absolute form runs into the ret, so it fails before allocating.
     CHECK(e.code == errc::not_enough_space);
     REQUIRE(e.attempt_count == 2);
@@ -527,15 +530,15 @@ TEST_CASE("mid hook rejects bad arguments and records attempts", "[mid]") {
     CHECK(e.attempts[0].code == errc::no_memory_in_range);
     CHECK(e.attempts[1].form == jump_form::abs_indirect);
     CHECK(e.attempts[1].code == errc::not_enough_space);
-#else
+#    else
     CHECK(e.code == errc::no_memory_in_range);
     REQUIRE(e.attempt_count == 1);
     CHECK(e.attempts[0].form == jump_form::rel32);
     CHECK(e.attempts[0].code == errc::no_memory_in_range);
-#endif
+#    endif
 }
 
-#if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
+#    if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
 namespace {
     auto word_at(std::uintptr_t address) -> std::uint32_t {
         std::uint32_t w {};
@@ -630,9 +633,9 @@ namespace {
         static void free(const alloc::allocation &a) { alloc::user::free(a); }
     };
 } // namespace
-#endif
+#    endif
 
-#if defined(SHNG_ARCH_ARM64)
+#    if defined(SHNG_ARCH_ARM64)
 namespace {
     constexpr std::uint32_t k_bti_j  = 0xD503'249FU;
     constexpr std::uint32_t k_bti_jc = 0xD503'24DFU;
@@ -868,11 +871,11 @@ namespace {
     }
 
     /// x18 holds the TEB pointer on Windows, so only other systems give it a new value.
-#    ifdef SHNG_OS_WINDOWS
+#        ifdef SHNG_OS_WINDOWS
     constexpr bool k_write_x18 = false;
-#    else
+#        else
     constexpr bool k_write_x18 = true;
-#    endif
+#        endif
 
     /// Checks the context against `in`, then overwrites every register with `want` (x18 only
     /// where k_write_x18) and ctx.sp with garbage, which the stub must ignore.
@@ -1100,9 +1103,9 @@ TEST_CASE("ARM64 every register round-trips through the context", "[mid]") {
         CHECK(out.q.at(n).u64[1] == round_trip::want.q.at(n).u64[1]);
     }
 }
-#endif
+#    endif
 
-#if defined(SHNG_ARCH_RV64)
+#    if defined(SHNG_ARCH_RV64)
 namespace {
     namespace rv = shng::detail::rv64;
 
@@ -1537,4 +1540,6 @@ TEST_CASE("RV64 mid hook trampoline stays in JAL reach of the stub", "[mid]") {
     h->reset();
     CHECK(code.as<int(int)>()(5) == 6);
 }
-#endif
+#    endif
+
+#endif // SHNG_ARCH_ARM32

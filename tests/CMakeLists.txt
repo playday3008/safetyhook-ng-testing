@@ -69,6 +69,9 @@ endif()
 if(SHNG_CAPSTONE_RISCV)
     target_compile_definitions(safetyhook-ng.tests PRIVATE SHNG_CAPSTONE_RISCV)
 endif()
+if(SHNG_CAPSTONE_ARM32)
+    target_compile_definitions(safetyhook-ng.tests PRIVATE SHNG_CAPSTONE_ARM32)
+endif()
 
 set_target_properties(safetyhook-ng.tests PROPERTIES
     CXX_STANDARD 23
@@ -89,7 +92,10 @@ add_test(NAME isolated.set_heap_after_use COMMAND safetyhook-ng.tests "[isolated
 add_test(NAME isolated.alloc_free_no_heap COMMAND safetyhook-ng.tests "[isolated_alloc]")
 add_test(NAME isolated.decoder_heap COMMAND safetyhook-ng.tests "[isolated_decode]")
 add_test(NAME isolated.vtable_block COMMAND safetyhook-ng.tests "[isolated_vmt]")
-add_test(NAME isolated.mid_hook_box COMMAND safetyhook-ng.tests "[isolated_mid]")
+# test_mid_hook.cpp is compiled out on ARM32 until its mid hook stub lands.
+if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|armv[0-9]+[a-z]*)$")
+    add_test(NAME isolated.mid_hook_box COMMAND safetyhook-ng.tests "[isolated_mid]")
+endif()
 
 # Header-only consumers must build without exceptions and RTTI, the way the library does.
 add_executable(safetyhook-ng.noexcept-consumer consumer/noexcept_consumer.cpp)
