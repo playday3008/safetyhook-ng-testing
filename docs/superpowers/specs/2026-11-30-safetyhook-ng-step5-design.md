@@ -47,7 +47,7 @@ Mid hooks target arbitrary addresses, where t1 may be live.
   - with `JAL x0, trampoline` when ctx.pc is unchanged (the trampoline is in the same allocation, so within reach), clobbering nothing;
   - through t1 when the callback changed ctx.pc. The changed path documents that t1 is clobbered, as ARM64 documents x16.
   - gp and tp are saved and restored but never written otherwise.
-- **`shng::rv64::context`** holds `x[32]` (x0 reads as 0) with psABI aliases (`ra`, `sp`, `gp`, `tp`, `t0`..`t6`, `s0`..`s11`, `fp` = s0, `a0`..`a7`), `pc`, `f[32]` as a 64-bit union (`f64`, `f32` low half, `u64`), and `fcsr`. The layout the stub produces is checked with `static_assert`. The stub is a `.S` source assembled by `tools/gen_stubs.py` with the clang integrated assembler (`--target=riscv64-linux-gnu -march=rv64gc`), into a checked-in `.inc`, as on the other arches.
+- **`shng::rv64::context`** holds named `std::uint64_t` fields `x0`..`x31` (x0 reads as 0), each in an anonymous union with its psABI name as a data member (`zero`, `ra`, `sp`, `gp`, `tp`, `t0`..`t6`, `s0`..`s11`, `fp` = s0, `a0`..`a7`), the same style as the ARM64 context's `x29`/`fp`; then `pc`, `f0`..`f31` as a 64-bit union (`f64`, `f32` low half, `u64`) with their psABI names (`ft0`..`ft11`, `fs0`..`fs11`, `fa0`..`fa7`) as union aliases, and `fcsr`. Registers are used as `ctx.a0`, never through accessor functions. The layout the stub produces is checked with `static_assert`. The stub is a `.S` source assembled by `tools/gen_stubs.py` with the clang integrated assembler (`--target=riscv64-linux-gnu -march=rv64gc`), into a checked-in `.inc`, as on the other arches.
 
 ### Relocator rules
 
