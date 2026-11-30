@@ -27,8 +27,9 @@ namespace shng::os {
 #elifdef SHNG_ARCH_ARM64
             const std::uintptr_t top = (std::uintptr_t {1} << 48) - page;
 #elifdef SHNG_ARCH_RV64
-            // Sv39, the FreeBSD riscv default.
-            const std::uintptr_t top = (std::uintptr_t {1} << 38) - page;
+            // Sv39 by default, Sv48 with vm.pmap.mode=1; read off the highest mapping.
+            const auto           end = detail::regions::highest_end();
+            const std::uintptr_t top = detail::rv64_max_address(end ? *end : 0, page);
 #elifdef SHNG_ARCH_X86
             // The user limit of a native i386 kernel; a 32-bit process on amd64 has a higher
             // one, so this is safe for both.
@@ -61,4 +62,25 @@ namespace shng::os {
         }
         return address;
     }
+
+#ifdef SHNG_ARCH_RV64
+    // A local FENCE.I would not reach harts that run, or later run, other threads of the
+    // process, and FreeBSD has no system call for this: sysarch() on riscv is ENOTSUP and
+    // compiler-rt's __clear_cache aborts there. But the riscv pmap_enter() calls
+    // pmap_sync_icache() for every executable mapping it enters, which runs FENCE.I on this hart
+    // and has the SBI run it on every other hart of the system (sys/riscv/riscv/pmap.c). So the
+    // flush maps a fresh read-execute page and reads it: the fault enters it with
+    // VM_PROT_EXECUTE. The whole instruction cache is flushed, whatever the range.
+    void flush_icache(std::uintptr_t /*address*/, std::size_t /*size*/) {
+        const std::size_t page = info().page_size;
+        void *p = ::mmap(nullptr, page, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) {
+            // Out of memory: the local hart at least.
+            __asm__ __volatile__("fence.i" ::: "memory");
+            return;
+        }
+        static_cast<void>(*static_cast<volatile const std::uint8_t *>(p));
+        ::munmap(p, page);
+    }
+#endif
 } // namespace shng::os

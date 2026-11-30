@@ -37,6 +37,10 @@ namespace {
     constexpr std::array<std::uint8_t, 4> k_ret {0xC0, 0x03, 0x5F, 0xD6};
     constexpr std::array<std::uint8_t, 8> k_nop_ret {
         0x1F, 0x20, 0x03, 0xD5, 0xC0, 0x03, 0x5F, 0xD6};
+#elifdef SHNG_ARCH_RV64
+    constexpr std::array<std::uint8_t, 4> k_ret {0x67, 0x80, 0x00, 0x00};
+    constexpr std::array<std::uint8_t, 8> k_nop_ret {
+        0x13, 0x00, 0x00, 0x00, 0x67, 0x80, 0x00, 0x00};
 #endif
 
     constexpr auto rx  = access::read | access::execute;

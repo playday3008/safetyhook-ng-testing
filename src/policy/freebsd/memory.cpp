@@ -90,10 +90,26 @@ namespace shng::memory {
                                  : "r"(nr), "r"(x2)
                                  : "memory");
             ret = x0;
+#elifdef SHNG_ARCH_RV64
+            // cpu_fetch_syscall_args (sys/riscv/riscv/trap.c) takes the number from t0 and the
+            // arguments from a0-a2. cpu_set_syscall_retval (vm_machdep.c) writes a0 and a1 and
+            // clears t0 on success, or writes the errno to a0 and sets t0 to 1 on failure, and
+            // load_registers (exception.S) restores every other register from the trap frame.
+            // So t0, a0 and a1 are the outputs and nothing else is clobbered.
+            // NOLINTBEGIN(misc-const-correctness)
+            register std::uintptr_t t0 __asm__("t0") = ret;
+            register std::uintptr_t a0 __asm__("a0") = address;
+            register std::size_t    a1 __asm__("a1") = size;
+            register std::intptr_t  a2 __asm__("a2") = prot;
+            // NOLINTEND(misc-const-correctness)
+            __asm__ __volatile__("ecall" : "+r"(t0), "+r"(a0), "+r"(a1) : "r"(a2) : "memory");
+            failed = t0 != 0;
+            ret    = a0;
 #else
 #    error "safetyhook-ng: no raw mprotect system call for this architecture"
 #endif
-            // On failure the carry flag is set and the result register holds a positive errno.
+            // On failure the error flag (the carry flag, or t0 on RV64) is set and the result
+            // register holds a positive errno.
             return failed ? static_cast<int>(ret) : 0;
         }
 

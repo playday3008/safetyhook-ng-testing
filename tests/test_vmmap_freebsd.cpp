@@ -186,6 +186,18 @@ TEST_CASE("vmmap highest_end is at or above the stack", "[os][vmmap]") {
     CHECK(*end > addr(&local));
 }
 
+#ifdef SHNG_ARCH_RV64
+TEST_CASE("rv64 max_address follows the highest mapping", "[os][vmmap]") {
+    const auto end = shng::detail::regions::highest_end();
+    REQUIRE(end.has_value());
+    const auto page = shng::os::info().page_size;
+    CHECK(shng::os::info().max_address == shng::detail::rv64_max_address(*end, page));
+    // Sv39 or Sv48 (sys/riscv/include/vmparam.h).
+    CHECK((shng::os::info().max_address == (std::uintptr_t {1} << 38) - page ||
+           shng::os::info().max_address == (std::uintptr_t {1} << 47) - page));
+}
+#endif
+
 TEST_CASE("vmmap walk retries when mappings are added after the size probe", "[os][vmmap]") {
     // Each page is its own entry, a packed record of 144 bytes or more, so each batch outgrows
     // the probe's headroom by far.

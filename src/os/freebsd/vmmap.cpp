@@ -101,7 +101,8 @@ namespace shng::detail::vmmap {
         if (::sysctl(mib.data(), namelen, nullptr, &probe, nullptr, 0) != 0) {
             return make_error(errc::failed_to_query, 0, errno_code());
         }
-        const auto page = os::info().page_size;
+        // Not os::info(): on RV64 its first call walks the mappings to find max_address.
+        const auto page = static_cast<std::size_t>(::getpagesize());
         auto       size = ((probe * 4 / 3) + k_slack + page - 1) & ~(page - 1);
         after_probe();
 

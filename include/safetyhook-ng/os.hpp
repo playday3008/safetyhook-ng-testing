@@ -63,5 +63,12 @@ namespace shng::os {
 
     SHNG_API void free(std::uintptr_t address, std::size_t size);
 
+    /// Makes instructions written to `[address, address + size)` visible to instruction fetch on
+    /// every core. On RV64 that takes the kernel: Linux has the `riscv_flush_icache` system call.
+    /// FreeBSD has none, so this maps a read-execute page and reads it, and the fault has the
+    /// kernel's pmap run FENCE.I on every hart (`pmap_sync_icache`). That costs an mmap, a page
+    /// fault, an SBI request to every other hart and a munmap per call, and rests on how the
+    /// riscv pmap enters executable mappings, not on a documented interface. If the page cannot
+    /// be mapped, only the calling hart is flushed.
     SHNG_API void flush_icache(std::uintptr_t address, std::size_t size);
 } // namespace shng::os

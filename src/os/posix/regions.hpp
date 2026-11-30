@@ -2,6 +2,8 @@
 
 #include <cstdint>
 
+#include <algorithm>
+#include <bit>
 #include <expected>
 #include <sys/mman.h>
 
@@ -23,6 +25,25 @@ namespace shng::detail {
             prot |= PROT_EXEC;
         }
         return prot;
+    }
+
+    /// The highest address the library uses on RV64, given the end of the highest mapping of
+    /// the process (0 if none is known): min(2^47, bit_ceil(highest_end)) - page, or 2^38 - page
+    /// when nothing is known. Linux ends user space below 2^38 under Sv39, 2^47 under Sv48 and
+    /// 2^56 under Sv57, but maps nothing above 2^47 without an address hint there, and the
+    /// library never passes one. FreeBSD runs Sv39 or Sv48 and maps its shared page just below
+    /// the top of user space, 2^38 or 2^47 (VM_MAX_USER_ADDRESS_SV39 and _SV48 in
+    /// sys/riscv/include/vmparam.h).
+    constexpr auto rv64_max_address(std::uint64_t highest_end, std::uint64_t page) noexcept
+        -> std::uint64_t {
+        constexpr std::uint64_t cap = std::uint64_t {1} << 47;
+        if (highest_end == 0) {
+            return (std::uint64_t {1} << 38) - page;
+        }
+        if (highest_end > cap) {
+            return cap - page;
+        }
+        return std::min(cap, std::bit_ceil(highest_end)) - page;
     }
 } // namespace shng::detail
 

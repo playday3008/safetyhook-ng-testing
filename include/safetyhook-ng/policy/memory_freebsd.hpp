@@ -20,9 +20,10 @@
 
 namespace shng::memory {
     /// `mprotect` (`SYS_mprotect`, 74) issued with an inline `syscall` (x64), `int $0x80`
-    /// (x86) or `svc #0` (ARM64) instead of libc, so an interposed `mprotect` or `syscall()` never
-    /// sees it. FreeBSD reports a failed call with the carry flag set and a positive errno in the
-    /// result register, which becomes the error's os_code as with posix_mprotect.
+    /// (x86), `svc #0` (ARM64) or `ecall` (RV64) instead of libc, so an interposed `mprotect` or
+    /// `syscall()` never sees it. FreeBSD reports a failed call with the carry flag (t0 on RV64)
+    /// set and a positive errno in the result register, which becomes the error's os_code as
+    /// with posix_mprotect.
     struct freebsd_raw_syscall {
         /// Same contract as posix_mprotect::prepare.
         SHNG_API static void prepare();

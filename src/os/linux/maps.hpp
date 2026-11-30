@@ -26,23 +26,6 @@ namespace shng::detail {
         }
         return std::min(cap, std::bit_ceil(highest_end)) - page;
     }
-
-    /// The highest address the library uses on RV64 Linux, given the end of the highest mapping
-    /// of the process (0 if none is known): min(2^47, bit_ceil(highest_end)) - page, or
-    /// 2^38 - page when nothing is known. User space ends below 2^38 under Sv39, 2^47 under Sv48
-    /// and 2^56 under Sv57, but the kernel maps nothing above 2^47 without an address hint there,
-    /// and the library never passes one.
-    constexpr auto rv64_max_address(std::uint64_t highest_end, std::uint64_t page) noexcept
-        -> std::uint64_t {
-        constexpr std::uint64_t cap = std::uint64_t {1} << 47;
-        if (highest_end == 0) {
-            return (std::uint64_t {1} << 38) - page;
-        }
-        if (highest_end > cap) {
-            return cap - page;
-        }
-        return std::min(cap, std::bit_ceil(highest_end)) - page;
-    }
 } // namespace shng::detail
 
 namespace shng::detail::maps {

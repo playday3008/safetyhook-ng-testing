@@ -348,6 +348,28 @@
             }
         },
         {
+            "name": "freebsd-rv64-clang",
+            "displayName": "FreeBSD RV64 Clang (cross)",
+            "description": "Cross-builds FreeBSD RV64 on a Linux host. tools/freebsd-vm.sh riscv64 runs the tests in a VM, so there is no test preset.",
+            "generator": "Ninja Multi-Config",
+            "binaryDir": "${sourceDir}/build/freebsd-rv64-clang",
+            "toolchainFile": "${sourceDir}/cmake/toolchains/freebsd-rv64.cmake",
+            "cacheVariables": {
+                "CMAKE_CONFIGURATION_TYPES": "Release;Debug",
+                "SHNG_BUILD_TESTS": "ON",
+                "SHNG_WERROR": "ON",
+                "SHNG_REQUIRE_PROCESSOR": "^riscv64$",
+                "SHNG_REQUIRE_SYSTEM": "^FreeBSD$",
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_COMPILER": "clang++"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            }
+        },
+        {
             "name": "wine-x64",
             "displayName": "Wine x64",
             "generator": "Ninja Multi-Config",
@@ -683,6 +705,16 @@
         {
             "name": "freebsd-arm64-clang-debug",
             "configurePreset": "freebsd-arm64-clang",
+            "configuration": "Debug"
+        },
+        {
+            "name": "freebsd-rv64-clang-release",
+            "configurePreset": "freebsd-rv64-clang",
+            "configuration": "Release"
+        },
+        {
+            "name": "freebsd-rv64-clang-debug",
+            "configurePreset": "freebsd-rv64-clang",
             "configuration": "Debug"
         },
         {
