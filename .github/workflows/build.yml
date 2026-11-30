@@ -274,3 +274,83 @@ jobs:
 
       - name: Test Debug
         run: ctest --preset windows-arm64-debug
+
+  freebsd:
+    name: FreeBSD ${{ matrix.release }} ${{ matrix.arch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.arch == 'aarch64' && 180 || 45 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { release: '14.5', arch: amd64 }
+          - { release: '15.1', arch: amd64 }
+          - { release: '15.1', arch: aarch64 }
+    steps:
+      - uses: actions/checkout@v7
+
+      # Base clang is the compiler. The x86 preset builds against the base system's lib32.
+      - name: Build and test on amd64
+        if: matrix.arch == 'amd64'
+        uses: vmactions/freebsd-vm@v1.6.0
+        with:
+          release: ${{ matrix.release }}
+          arch: ${{ matrix.arch }}
+          usesh: true
+          copyback: false
+          prepare: |
+            pkg install -y cmake ninja git python3
+            mount | grep -q ' on /proc ' || mount -t procfs proc /proc
+          run: |
+            set -e
+            for preset in freebsd-x64-clang-debug freebsd-x64-clang-release freebsd-x86-clang-debug freebsd-x86-clang-release freebsd-x64-clang-shared-debug freebsd-x64-clang-module-debug; do
+              configure=${preset%-debug}
+              configure=${configure%-release}
+              cmake --preset "$configure"
+              cmake --build --preset "$preset"
+              ctest --preset "$preset"
+              case $preset in
+              freebsd-x64-clang-shared-debug)
+                # libc++ puts std in the inline namespace __1, which is dropped before the check.
+                for so in build/$configure/lib/*/libsafetyhook-ng.so; do
+                  echo "== $so"
+                  syms=$(nm -D --defined-only "$so" | c++filt | cut -d' ' -f3- | sed 's/std::__1::/std::/g')
+                  printf '%s\n' "$syms"
+                  if printf '%s\n' "$syms" | grep -v '^shng::'; then
+                    echo "::error::$so exports symbols outside namespace shng"
+                    exit 1
+                  fi
+                  if printf '%s\n' "$syms" | grep -oE 'std::[A-Za-z_]+' | grep -vxE 'std::(expected|span|string_view|basic_string_view|char_traits)'; then
+                    echo "::error::$so exports a signature with a disallowed std:: type"
+                    exit 1
+                  fi
+                done
+                ;;
+              esac
+            done
+
+      # Emulated guest CPU starvation makes the signal_stop test case below fail, not the code under
+      # test, so it is left out of both ctest runs and the threads.freebsd aggregate runs without it.
+      # The amd64 jobs run it.
+      - name: Build and test on aarch64
+        if: matrix.arch == 'aarch64'
+        uses: vmactions/freebsd-vm@v1.6.0
+        with:
+          release: ${{ matrix.release }}
+          arch: ${{ matrix.arch }}
+          usesh: true
+          copyback: false
+          prepare: |
+            pkg install -y cmake ninja git python3
+            mount | grep -q ' on /proc ' || mount -t procfs proc /proc
+          run: |
+            set -e
+            slow='signal_stop freezes more threads than the kernel queues signals for'
+            tests=build/freebsd-arm64-clang/tests
+            cmake --preset freebsd-arm64-clang
+            cmake --build --preset freebsd-arm64-clang-debug
+            ctest --preset freebsd-arm64-clang-debug -E "^threads\.freebsd\$|$slow"
+            "$tests/Debug/safetyhook-ng.tests" "[threads]~\"$slow\""
+            cmake --build --preset freebsd-arm64-clang-release
+            ctest --preset freebsd-arm64-clang-release -R 'memory|threads' -E "^threads\.freebsd\$|$slow"
+            "$tests/Release/safetyhook-ng.tests" "[threads]~\"$slow\""
