@@ -255,12 +255,15 @@ namespace shng {
             /// target that is not a function entry, set `o.scratch_register` to a register known
             /// dead there and after the stolen instructions, and it replaces t1.
             /// The trampoline must lie within +/-2 GiB of the target. original() returns with
-            /// `JAL x0` when that reaches, else through R, the first of t1 (or scratch_register),
-            /// t3, t4, t5, t6 that no stolen instruction references, which also carries any far
-            /// branch among them; if every candidate is referenced, creation fails with
-            /// errc::unsupported_instruction. abs_indirect (patch::abs_only) is the 20- to
-            /// 26-byte absolute form through the same register and lets the trampoline lie
-            /// anywhere. A target that is not 2-byte aligned fails with errc::invalid_argument.
+            /// `JAL x0` when that reaches, else through R, which also carries any far branch
+            /// among the stolen instructions: the first of t1, t3, t4, t5, t6 that no stolen
+            /// instruction references, or with `o.scratch_register` set, that register alone. If
+            /// no candidate is left, creation fails with errc::unsupported_instruction.
+            /// abs_indirect (patch::abs_only) is the 20- to 26-byte absolute form through the
+            /// same register and lets the trampoline lie anywhere; it steals at most 8
+            /// instructions, so on a prologue of compressed ones it often fails with
+            /// errc::not_enough_space. A target that is not 2-byte aligned fails with
+            /// errc::invalid_argument.
             [[nodiscard]] static auto
                 create(fn_type target, fn_type destination, const options &o = {})
                     -> std::expected<Derived, error> {

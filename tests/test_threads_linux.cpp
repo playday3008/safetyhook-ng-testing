@@ -35,8 +35,6 @@
 #include "support/code_buffer.hpp"
 #include "support/signal_stop_support.hpp"
 
-// The helpers serve the hook tests below, which RV64 compiles out.
-#ifndef SHNG_ARCH_RV64
 namespace {
     using namespace shng;
     using namespace std::chrono_literals;
@@ -142,17 +140,12 @@ namespace {
         std::thread        thread_;
     };
 } // namespace
-#endif // SHNG_ARCH_RV64
 
 TEST_CASE("signal_stop is the linux default", "[threads]") {
-    STATIC_REQUIRE(std::is_same_v<shng::default_policies::threads, shng::threads::linux_signal_stop<>>);
-    STATIC_REQUIRE(std::is_same_v<shng::threads::platform_default, shng::threads::linux_signal_stop<>>);
-    STATIC_REQUIRE(shng::threads::thread_policy<shng::threads::linux_signal_stop<3>>);
+    STATIC_REQUIRE(std::is_same_v<default_policies::threads, threads::linux_signal_stop<>>);
+    STATIC_REQUIRE(std::is_same_v<threads::platform_default, threads::linux_signal_stop<>>);
+    STATIC_REQUIRE(threads::thread_policy<threads::linux_signal_stop<3>>);
 }
-
-// The remaining tests run hooks, which RV64 cannot create until the inline hook engine (Task 4)
-// lands; Task 5 checks the thread policies against them.
-#ifndef SHNG_ARCH_RV64
 
 TEST_CASE("hooking a function other threads are spinning in", "[threads]") {
     auto code = test::make_code(k_ret43);
@@ -211,7 +204,7 @@ TEST_CASE("ip inside stolen bytes is moved to trampoline", "[threads]") {
     std::this_thread::sleep_for(50ms);
 
     options o;
-    // The absolute form on ARM64 clobbers x16, which k_spin leaves dead.
+    // The absolute form on ARM64 clobbers x16, which k_spin leaves dead. RV64 ignores it.
     o.allow_scratch_clobber = true;
     auto h                  = hook_t::create(code.as<spin_fn>(), &spin_seven, o);
     flag                    = 1;
@@ -310,7 +303,9 @@ TEST_CASE("signal_stop no deadlock with malloc-hammering threads", "[threads]") 
     workers.stop();
 
     CHECK(failures == 0);
-    CHECK(elapsed < 30s);
+    // A deadlock would hang for good; the bound only has to separate that from slow progress.
+    // Under qemu-user the 100 freezes of four busy RV64 threads took up to 34 s.
+    CHECK(elapsed < (under_qemu() ? 120s : 30s));
 }
 
 TEST_CASE("signal_stop goes on without a thread that keeps the signal blocked", "[threads]") {
@@ -393,8 +388,10 @@ TEST_CASE("signal_stop freeze failure is not retried with the next form", "[thre
 
     stalled_thread stalled;
 
-    constexpr int timeout_ms = 300;
-    options       o;
+    // Under qemu-user one RV64 freeze overran a 300 ms timeout by up to 275 ms, so the timeout
+    // there is long enough that one freeze plus that overrun stays well under two freezes.
+    const int timeout_ms = under_qemu() ? 1000 : 300;
+    options   o;
     o.freeze_timeout_ms     = timeout_ms;
     o.allow_scratch_clobber = true;
     const auto short_hook   = retry_hook::create(short_code.as<int()>(), &seven, o);
@@ -698,4 +695,37 @@ TEST_CASE("install times out on a freeze lock held by another thread - threads",
     CHECK(target() == 43);
 }
 
-#endif // SHNG_ARCH_RV64
+#ifdef SHNG_ARCH_RV64
+TEST_CASE("RV64 thread between the patch's AUIPC and JALR goes back to the target on disable",
+          "[threads]") {
+    using hook_t = inline_hook<int(int), with_patch<stop_policies, patch::rel32_only>>;
+    auto code    = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    auto *fn = code.as<int(int)>();
+
+    // With the destination at target + 4, the patch is `AUIPC t1, 0; JALR x0, 4(t1)`, whose
+    // JALR jumps to itself: a thread that enters the target stays at target + 4 with only the
+    // AUIPC run.
+    auto h = hook_t::create(fn, reinterpret_cast<int (*)(int)>(code.address() + 4));
+    REQUIRE(h.has_value());
+
+    std::atomic<bool> entered {false};
+    std::atomic<int>  result {-1};
+    std::thread       worker([&] {
+        entered.store(true);
+        result.store(fn(0));
+    });
+    wait_for([&] { return entered.load(); });
+    // Long enough that the worker sits on the JALR when it is frozen.
+    std::this_thread::sleep_for(50ms);
+
+    const auto off = h->disable();
+    worker.join();
+
+    REQUIRE(off.has_value());
+    // 43 only if the worker was sent back to the target; resumed at target + 4 in the original
+    // code it would skip `li a0, 42` and return 0 + 1.
+    CHECK(result.load() == 43);
+    CHECK(fn(0) == 43);
+}
+#endif

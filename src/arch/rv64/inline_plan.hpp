@@ -23,9 +23,10 @@ namespace shng::detail::rv64 {
     /// The scratch register s is `scratch_register` when it is not 0, else t1 at a function
     /// entry, else none. With s, rel32 is the 8-byte `AUIPC s; JALR x0` and abs_indirect the
     /// abs_jump_size(target)-byte absolute form through s, and the jump-back register R is
-    /// pick_scratch(insns, s, site == function_entry), failing with
-    /// errc::unsupported_instruction when it is 0. Without s, rel32 is `JAL x0` (4 bytes) with no
-    /// R, and abs_indirect fails with errc::ip_relative_out_of_range.
+    /// pick_scratch(insns, s, allow_fallbacks), with the t3..t6 fallbacks allowed only at a
+    /// function entry with no `scratch_register`; it fails with errc::unsupported_instruction
+    /// when R is 0. Without s, rel32 is `JAL x0` (4 bytes) with no R, and abs_indirect fails
+    /// with errc::ip_relative_out_of_range.
     ///
     /// trampoline_range is +/-2 GiB (less a page and the trampoline size) around the stolen
     /// bytes for rel32 with s; +/-1 MiB (less the trampoline size) without s, narrowed so that
@@ -34,9 +35,10 @@ namespace shng::detail::rv64 {
     ///
     /// Fails with errc::invalid_argument for a null or odd target, hot_patch, or a
     /// `scratch_register` of 2, 3, 4 or above 31; errc::failed_to_query when `code` ends before
-    /// the patch is covered; the decoder's error; errc::not_enough_space when the function ends
-    /// (or more than 8 instructions are needed) before the patch is covered, or when the
-    /// worst-case trampoline or its ip maps would not fit an inline_plan.
+    /// the patch is covered, partway through an instruction included; the decoder's error;
+    /// errc::not_enough_space when the function ends (or more than 8 instructions are needed)
+    /// before the patch is covered, or when the worst-case trampoline or its ip maps would not
+    /// fit an inline_plan.
     auto analyze(std::uintptr_t                target,
                  jump_form                     form,
                  std::uint8_t                  scratch_register,

@@ -271,11 +271,16 @@ TEST_CASE("rv64 inline analysis", "[rv64]") {
         const auto refs_t2 = le({k_li_t2, k_li_a0, k_ret});
         CHECK(analyze_error(jump_form::rel32, refs_t2, k_target, patch_site::any_address, k_t2) ==
               errc::unsupported_instruction);
-        // At an entry t3..t6 remain behind it.
-        const auto e =
-            analyze(jump_form::rel32, refs_t2, k_target, patch_site::function_entry, k_t2);
-        CHECK(e.scratch == k_t2);
-        CHECK(e.resume_scratch == k_t3);
+    }
+    SECTION("scratch_register at an entry is the only jump-back register too") {
+        const auto a = analyze(jump_form::rel32, code, k_target, patch_site::function_entry, k_t2);
+        CHECK(a.scratch == k_t2);
+        CHECK(a.resume_scratch == k_t2);
+        // t3..t6 are not known dead where the user names a register, so none stands in.
+        const auto refs_t2 = le({k_li_t2, k_li_a0, k_ret});
+        CHECK(
+            analyze_error(jump_form::rel32, refs_t2, k_target, patch_site::function_entry, k_t2) ==
+            errc::unsupported_instruction);
     }
     SECTION("R is chosen past a referenced t1") {
         const auto a = analyze(jump_form::rel32, le({k_li_t1, k_li_a0, k_ret}));
@@ -317,6 +322,13 @@ TEST_CASE("rv64 inline analysis", "[rv64]") {
         CHECK(analyze_error(jump_form::abs_indirect, c_nops) == errc::not_enough_space);
         // Bytes that run out before the patch is covered.
         CHECK(analyze_error(jump_form::rel32, le({k_li_a0})) == errc::failed_to_query);
+        // Bytes that run out partway through an instruction inside the patch range.
+        auto cut = le({k_li_a0, k_nop});
+        for (const std::size_t keep : {std::size_t {5}, std::size_t {6}, std::size_t {7}}) {
+            CAPTURE(keep);
+            CHECK(analyze_error(jump_form::rel32, std::span {cut}.first(keep)) ==
+                  errc::failed_to_query);
+        }
     }
 }
 

@@ -93,6 +93,56 @@ namespace shng::test {
     /// The patch that steals exactly the loop of k_spin; B would steal only the first word.
     using spin_patch                           = patch::abs_only;
     inline constexpr std::size_t k_spin_stolen = 16;
+#elifdef SHNG_ARCH_RV64
+    /// li a0, 42; li a1, 1; add a0, a0, a1; nop x4; ret.
+    inline constexpr std::array<std::uint8_t, 32> k_ret43 {0x13, 0x05, 0xA0, 0x02, 0x93, 0x05, 0x10,
+                                                           0x00, 0x33, 0x05, 0xB5, 0x00, 0x13, 0x00,
+                                                           0x00, 0x00, 0x13, 0x00, 0x00, 0x00, 0x13,
+                                                           0x00, 0x00, 0x00, 0x13, 0x00, 0x00, 0x00,
+                                                           0x67, 0x80, 0x00, 0x00};
+
+    /// li a0, 43; ret, then ebreak padding: the 8-byte rel32 fits, the absolute form does not,
+    /// because stealing stops at the ret (src/arch/rv64/inline_plan.cpp).
+    inline constexpr std::array<std::uint8_t, 16> k_short43 {0x13,
+                                                             0x05,
+                                                             0xB0,
+                                                             0x02,
+                                                             0x67,
+                                                             0x80,
+                                                             0x00,
+                                                             0x00,
+                                                             0x73,
+                                                             0x00,
+                                                             0x10,
+                                                             0x00,
+                                                             0x73,
+                                                             0x00,
+                                                             0x10,
+                                                             0x00};
+
+    /// lbu t0, 0(a2); beqz t0, -4; li a0, 42; ret. The loop at offset 0 spins while the byte a2
+    /// points at is 0, and is exactly the 8 bytes the rel32 patch steals, so its relocated copy
+    /// in the trampoline reads the same flag. It references neither t1 nor anything t1 holds.
+    inline constexpr std::array<std::uint8_t, 16> k_spin {0x83,
+                                                          0x42,
+                                                          0x06,
+                                                          0x00,
+                                                          0xE3,
+                                                          0x8E,
+                                                          0x02,
+                                                          0xFE,
+                                                          0x13,
+                                                          0x05,
+                                                          0xA0,
+                                                          0x02,
+                                                          0x67,
+                                                          0x80,
+                                                          0x00,
+                                                          0x00};
+
+    /// The patch that steals exactly the loop of k_spin.
+    using spin_patch                           = patch::rel32_only;
+    inline constexpr std::size_t k_spin_stolen = 8;
 #endif
 
 #if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
@@ -124,8 +174,8 @@ namespace shng::test {
         return 7;
     }
 
-#ifdef SHNG_ARCH_ARM64
-    /// prefer_rel32 has a single form on ARM64; with the absolute form after it, a retry
+#if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
+    /// prefer_rel32 has a single form on ARM64 and RV64; with the absolute form after it, a retry
     /// after a failed freeze would show.
     struct rel32_then_abs {
         static constexpr std::array forms {jump_form::rel32, jump_form::abs_indirect};

@@ -25,7 +25,9 @@ namespace shng {
         /// (errc::ip_relative_out_of_range otherwise); the trampoline may lie anywhere. RV64:
         /// `AUIPC t1, 0; LD t1, off(t1); JALR x0, 0(t1); pad; .quad`, 20 to 26 bytes by the
         /// target's alignment, clobbering t1 or options::scratch_register like rel32; the
-        /// trampoline may lie anywhere. Not on x86.
+        /// trampoline may lie anywhere. It steals at most 8 instructions, so a prologue of
+        /// mostly compressed (2-byte) ones often fails with errc::not_enough_space; rel32 needs
+        /// only 8 bytes. Not on x86.
         abs_indirect,
         /// x86/x64 only: `EB F9` at the target and `E9 rel32` in the 5 bytes of CC or 90 padding
         /// before it.

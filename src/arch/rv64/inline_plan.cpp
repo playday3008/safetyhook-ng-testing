@@ -160,7 +160,14 @@ namespace shng::detail::rv64 {
             if (out.insn_count == k_max_insns) {
                 return make_error(errc::not_enough_space, target + covered);
             }
-            const auto i = dec->decode(target + covered, code.subspan(covered));
+            const auto rest = code.subspan(covered);
+            // The readable bytes end partway through this instruction: its length comes from
+            // the low bits of its first halfword (11 means 32-bit).
+            if (rest.size() < k_c_insn_size ||
+                (rest.size() < k_insn_size && (rest.front() & 3U) == 3U)) {
+                return make_error(errc::failed_to_query, target + covered);
+            }
+            const auto i = dec->decode(target + covered, rest);
             if (!i) {
                 return std::unexpected {i.error()};
             }
@@ -183,7 +190,9 @@ namespace shng::detail::rv64 {
 
         const auto insns = std::span {out.insns}.first(out.insn_count);
         if (s != 0) {
-            out.resume_scratch = pick_scratch(insns, s, entry);
+            // t3..t6 are dead only at an entry patched through the default t1; a register the
+            // user names is the only one known dead where they name it.
+            out.resume_scratch = pick_scratch(insns, s, entry && scratch_register == 0);
             if (out.resume_scratch == 0) {
                 return make_error(errc::unsupported_instruction, target);
             }

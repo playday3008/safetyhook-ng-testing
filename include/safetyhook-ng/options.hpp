@@ -38,9 +38,12 @@ namespace shng {
         /// liveness; 2, 3 and 4 (sp, gp, tp) and numbers above 31 fail with
         /// errc::invalid_argument.
         ///   - inline_hook: replaces t1 (x6) in the patch (`AUIPC r, hi; JALR x0, lo(r)`, or
-        ///     the absolute form), in the destination thunk, and as the first jump-back
-        ///     candidate. Inline hooks need it only for a target that is not a function entry,
-        ///     where t1 may be live; the psABI makes t1 dead at every entry.
+        ///     the absolute form), in the destination thunk, and as the jump-back register.
+        ///     Inline hooks need it only for a target that is not a function entry, where t1
+        ///     may be live; the psABI's call-clobber rules make t1 dead at every entry (see
+        ///     inline_hook for callers built to narrower ones). With it set, it is the only
+        ///     jump-back register (t3..t6 are not known dead there either): stolen instructions
+        ///     that reference it fail with errc::unsupported_instruction.
         ///   - mid_hook: without it the patch and the jump back are `JAL x0` (+/-1 MiB, nothing
         ///     clobbered); with it they go through this register (+/-2 GiB), and it is the only
         ///     jump-back register: stolen instructions that reference it fail with

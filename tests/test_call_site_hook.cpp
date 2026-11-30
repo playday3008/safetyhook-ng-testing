@@ -28,9 +28,6 @@
 #include "support/code_buffer.hpp"
 #include "support/sample_code.hpp"
 
-// RV64 cannot create these hooks until the call-site engine (Task 5) lands.
-#ifndef SHNG_ARCH_RV64
-
 namespace {
     using namespace shng;
 
@@ -132,11 +129,18 @@ namespace {
 
     using hook_t = call_site_hook<int(), test_policies>;
 
-    /// `mov eax, 1; ret`, `mov eax, 2; ret` and `mov eax, 3; ret` (ARM64: `mov w0, #n; ret`),
-    /// placed after the caller in every buffer.
+    /// `mov eax, 1; ret`, `mov eax, 2; ret` and `mov eax, 3; ret` (ARM64: `mov w0, #n; ret`,
+    /// RV64: `li a0, n; ret`), placed after the caller in every buffer.
+#ifdef SHNG_ARCH_RV64
+    constexpr std::size_t k_f_off = 32;
+    constexpr std::size_t k_g_off = 40;
+    constexpr std::size_t k_h_off = 48;
+#else
     constexpr std::size_t k_f_off = 16;
     constexpr std::size_t k_g_off = 24;
     constexpr std::size_t k_h_off = 32;
+#endif
+    constexpr std::size_t k_code_size = k_h_off + 8;
 #ifdef SHNG_ARCH_ARM64
     constexpr auto k_ret1 = test::a64<2>({0x5280'0020, 0xD65F'03C0});
     constexpr auto k_ret2 = test::a64<2>({0x5280'0040, 0xD65F'03C0});
@@ -153,6 +157,42 @@ namespace {
     constexpr std::size_t k_disp_off    = 0;
     /// brk #0
     constexpr auto k_fill = test::a64<1>({0xD420'0000});
+#elifdef SHNG_ARCH_RV64
+    constexpr auto k_ret1 = test::a64<2>({0x0010'0513, 0x0000'8067});
+    constexpr auto k_ret2 = test::a64<2>({0x0020'0513, 0x0000'8067});
+    constexpr auto k_ret3 = test::a64<2>({0x0030'0513, 0x0000'8067});
+
+    // The caller saves its link register across the call: addi sp, sp, -16; sd ra, 8(sp), then
+    // ld ra, 8(sp); addi sp, sp, 16; ret.
+    constexpr auto          k_prologue = test::a64<2>({0xFF01'0113, 0x0011'3423});
+    constexpr auto          k_tail     = test::a64<3>({0x0081'3083, 0x0101'0113, 0x0000'8067});
+    constexpr std::uint32_t k_call_op  = 0x0000'00EF; // JAL ra
+    /// `AUIPC ra, 0` then `JALR ra, lo(ra)`: the unrelaxed `call`.
+    constexpr std::uint32_t k_pair_op = 0x0000'0097;
+    /// The whole instruction word (both words of a pair) is the displacement.
+    constexpr std::size_t k_branch_size = 4;
+    constexpr std::size_t k_pair_size   = 8;
+    constexpr std::size_t k_disp_off    = 0;
+    /// ebreak
+    constexpr auto k_fill = test::a64<1>({0x0010'0073});
+
+    /// `JAL rd, delta`, encoded here independently of the library.
+    constexpr auto jal_word(std::uint32_t rd, std::int64_t delta) -> std::uint32_t {
+        const auto d = static_cast<std::uint32_t>(delta);
+        return (((d >> 20) & 1U) << 31) | (((d >> 1) & 0x3FFU) << 21) | (((d >> 11) & 1U) << 20) |
+               (((d >> 12) & 0xFFU) << 12) | (rd << 7) | 0x6FU;
+    }
+
+    auto sext(std::uint64_t v, unsigned bits) -> std::int64_t {
+        const std::uint64_t sign = std::uint64_t {1} << (bits - 1);
+        return static_cast<std::int64_t>(v ^ sign) - static_cast<std::int64_t>(sign);
+    }
+
+    auto word_at(std::uintptr_t a) -> std::uint32_t {
+        std::uint32_t w {};
+        std::memcpy(&w, reinterpret_cast<const void *>(a), sizeof(w));
+        return w;
+    }
 #else
     constexpr std::array<std::uint8_t, 6> k_ret1 {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
     constexpr std::array<std::uint8_t, 6> k_ret2 {0xB8, 0x02, 0x00, 0x00, 0x00, 0xC3};
@@ -173,12 +213,12 @@ namespace {
     constexpr std::array<std::uint8_t, 1> k_fill {0xCC};
 #endif
 
-    /// Code buffer whose entry runs `head`, then `opcode rel32` (ARM64: B or BL imm26) to f,
-    /// then `tail`.
+    /// Code buffer whose entry runs `head`, then `opcode rel32` (ARM64: B or BL imm26; RV64:
+    /// JAL ra, or AUIPC ra; JALR ra for k_pair_op) to f, then `tail`.
     auto make_branch(std::uint32_t                 opcode,
                      std::span<const std::uint8_t> head,
                      std::span<const std::uint8_t> tail) -> test::code_buffer {
-        std::vector<std::uint8_t> code(40);
+        std::vector<std::uint8_t> code(k_code_size);
         for (std::size_t i = 0; i < code.size(); ++i) {
             code[i] = k_fill.at(i % k_fill.size());
         }
@@ -187,13 +227,32 @@ namespace {
 #ifdef SHNG_ARCH_ARM64
         const std::uint32_t word = opcode | static_cast<std::uint32_t>((k_f_off - site) / 4);
         std::ranges::copy(test::a64<1>({word}), code.begin() + static_cast<std::ptrdiff_t>(site));
+#elifdef SHNG_ARCH_RV64
+        const auto delta = static_cast<std::int64_t>(k_f_off - site);
+        if (opcode == k_pair_op) {
+            // jalr ra, delta(ra)
+            const auto jalr = (static_cast<std::uint32_t>(delta) << 20) | 0x0000'80E7U;
+            std::ranges::copy(test::a64<2>({k_pair_op, jalr}),
+                              code.begin() + static_cast<std::ptrdiff_t>(site));
+            std::ranges::copy(tail, code.begin() + static_cast<std::ptrdiff_t>(site + k_pair_size));
+        } else {
+            std::ranges::copy(test::a64<1>({jal_word((opcode >> 7) & 0x1FU, delta)}),
+                              code.begin() + static_cast<std::ptrdiff_t>(site));
+        }
 #else
         code[site]     = static_cast<std::uint8_t>(opcode);
         const auto rel = static_cast<std::int32_t>(static_cast<std::ptrdiff_t>(k_f_off) -
                                                    static_cast<std::ptrdiff_t>(site + 5));
         std::memcpy(&code[site + 1], &rel, sizeof(rel));
 #endif
+#ifdef SHNG_ARCH_RV64
+        if (opcode != k_pair_op) {
+            std::ranges::copy(tail,
+                              code.begin() + static_cast<std::ptrdiff_t>(site + k_branch_size));
+        }
+#else
         std::ranges::copy(tail, code.begin() + static_cast<std::ptrdiff_t>(site + k_branch_size));
+#endif
         std::ranges::copy(k_ret1, code.begin() + k_f_off);
         std::ranges::copy(k_ret2, code.begin() + k_g_off);
         std::ranges::copy(k_ret3, code.begin() + k_h_off);
@@ -206,10 +265,18 @@ namespace {
         return make_branch(k_call_op, k_prologue, k_tail);
     }
 
+#ifdef SHNG_ARCH_RV64
+    /// `addi sp; sd ra; auipc ra; jalr ra; ld ra; addi sp; ret`, with the pair at prologue
+    /// size.
+    auto make_pair() -> test::code_buffer {
+        return make_branch(k_pair_op, k_prologue, k_tail);
+    }
+#else
     /// `jmp f` (ARM64: `b f`) at offset 0.
     auto make_jmp() -> test::code_buffer {
         return make_branch(k_jmp_op, {}, {});
     }
+#endif
 
     /// Where the branch at `site` goes now.
     auto branch_target(std::uintptr_t site) -> std::uintptr_t {
@@ -221,6 +288,19 @@ namespace {
             imm -= 0x0400'0000;
         }
         return site + static_cast<std::uintptr_t>(imm * 4);
+#elifdef SHNG_ARCH_RV64
+        const std::uint32_t w = word_at(site);
+        if ((w & 0x7FU) == 0x6FU) {
+            const std::uint32_t imm = (((w >> 31) & 1U) << 20) | (((w >> 21) & 0x3FFU) << 1) |
+                                      (((w >> 20) & 1U) << 11) | (((w >> 12) & 0xFFU) << 12);
+            return site + static_cast<std::uintptr_t>(sext(imm, 21));
+        }
+        REQUIRE((w & 0xFFFU) == 0x097U); // auipc ra
+        const std::uint32_t j = word_at(site + 4);
+        REQUIRE((j & 0xF'FFFFU) == 0x0'80E7U); // jalr ra, lo(ra)
+        const std::int64_t hi = sext(w & 0xFFFF'F000U, 32);
+        const std::int64_t lo = sext(j >> 20, 12);
+        return site + static_cast<std::uintptr_t>(hi + lo);
 #else
         std::int32_t disp {};
         std::memcpy(&disp, reinterpret_cast<const void *>(site + 1), sizeof(disp));
@@ -253,7 +333,7 @@ namespace {
         return 8;
     }
 
-#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
     auto frees() -> std::ptrdiff_t {
         return std::ranges::count(record::events, event::free);
     }
@@ -332,6 +412,7 @@ TEST_CASE("call rel32 redirect") {
     CHECK(maps_are(record::maps[1], {{.from = site, .to = site}}));
 }
 
+#ifndef SHNG_ARCH_RV64
 TEST_CASE("jmp rel32 redirect") {
     auto buf = make_jmp();
     REQUIRE(buf.address() != 0);
@@ -365,8 +446,61 @@ TEST_CASE("jmp rel32 redirect") {
     CHECK(entry() == 1);
     CHECK(bytes_at(buf.address(), k_branch_size) == before);
 }
+#else
+// Catch2's assertion macros count as branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("RV64 call site AUIPC ra; JALR ra pair redirect") {
+    auto buf = make_pair();
+    REQUIRE(buf.address() != 0);
+    const auto entry  = buf.as<int()>();
+    const auto f      = at(buf, k_f_off);
+    const auto g      = at(buf, k_g_off);
+    const auto site   = buf.address() + k_prologue.size();
+    const auto before = bytes_at(site, k_pair_size);
+    REQUIRE(entry() == 1);
 
-#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
+    record::clear();
+    auto hook = hook_t::create(reinterpret_cast<void *>(site), g, options {.start_disabled = true});
+    REQUIRE(hook.has_value());
+    CHECK_FALSE(hook->enabled());
+    CHECK(record::events.empty());
+    CHECK(entry() == 1);
+    CHECK(hook->original() == f);
+
+    // Both words are rewritten in place, as AUIPC ra and JALR ra again. A thread stopped
+    // between them has run only the AUIPC into ra, which the JALR overwrites, so it maps back to
+    // the site, on enable and on disable alike.
+    REQUIRE(hook->enable().has_value());
+    CHECK(entry() == 2);
+    CHECK(branch_target(site) == reinterpret_cast<std::uintptr_t>(g));
+    CHECK(record::events == std::vector {event::freeze, event::thaw});
+    REQUIRE(record::maps.size() == 1);
+    CHECK(maps_are(record::maps[0], {{.from = site, .to = site}, {.from = site + 4, .to = site}}));
+    CHECK(record::address == site);
+    CHECK(record::original == before);
+    CHECK(record::replacement == bytes_at(site, k_pair_size));
+    CHECK(hook->enable().error().code == errc::already_enabled);
+
+    REQUIRE(hook->disable().has_value());
+    CHECK(entry() == 1);
+    CHECK(bytes_at(site, k_pair_size) == before);
+    REQUIRE(record::maps.size() == 2);
+    CHECK(maps_are(record::maps[1], {{.from = site, .to = site}, {.from = site + 4, .to = site}}));
+    CHECK(record::restored == before);
+    CHECK(hook->disable().error().code == errc::not_enabled);
+    REQUIRE(hook->enable().has_value());
+    CHECK(entry() == 2);
+
+    hook_t moved = std::move(*hook);
+    CHECK_FALSE(static_cast<bool>(*hook));
+    CHECK(moved.enabled());
+    moved.reset();
+    CHECK(entry() == 1);
+    CHECK(bytes_at(site, k_pair_size) == before);
+}
+#endif
+
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
 TEST_CASE("far destination uses a thunk") {
     auto buf = make_call();
     REQUIRE(buf.address() != 0);
@@ -401,6 +535,10 @@ TEST_CASE("far destination uses a thunk") {
 #    ifdef SHNG_ARCH_ARM64
     // ldr x16, #8; br x16
     std::vector<std::uint8_t> head {0x50, 0x00, 0x00, 0x58, 0x00, 0x02, 0x1F, 0xD6};
+#    elifdef SHNG_ARCH_RV64
+    // auipc t1, 0; ld t1, 16(t1); jr t1; nop
+    const auto words = test::a64<4>({0x0000'0317, 0x0103'3303, 0x0003'0067, 0x0000'0013});
+    std::vector<std::uint8_t> head {words.begin(), words.end()};
 #    else
     std::vector<std::uint8_t> head {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};
 #    endif
@@ -410,7 +548,8 @@ TEST_CASE("far destination uses a thunk") {
 
     // A thread stopped on the thunk while the hook is removed resumes at the old target. The
     // thunk has been published, so a later hook may have recorded it as its original: it is
-    // never freed. On x64 it still jumps to g; on ARM64 it is retargeted to the old target.
+    // never freed. On x64 it still jumps to g; on ARM64 and RV64 it is retargeted to the old
+    // target.
     record::events.clear();
     record::maps.clear();
     hook->reset();
@@ -422,6 +561,14 @@ TEST_CASE("far destination uses a thunk") {
     CHECK(maps_are(
         record::maps[0],
         {{.from = site, .to = site}, {.from = thunk, .to = old}, {.from = thunk + 4, .to = old}}));
+    expect = head;
+    std::ranges::copy(quad(old), std::back_inserter(expect));
+#    elifdef SHNG_ARCH_RV64
+    CHECK(maps_are(record::maps[0],
+                   {{.from = site, .to = site},
+                    {.from = thunk, .to = old},
+                    {.from = thunk + 4, .to = old},
+                    {.from = thunk + 8, .to = old}}));
     expect = head;
     std::ranges::copy(quad(old), std::back_inserter(expect));
 #    else
@@ -492,8 +639,8 @@ TEST_CASE("stacked call-site hooks keep the earlier hook's thunk") {
         CHECK(reinterpret_cast<std::uintptr_t>(b->original()) == thunk);
 
         // A finds B's displacement at the site and leaves it; B still calls through A's thunk,
-        // which on ARM64 now forwards to the original.
-#    ifdef SHNG_ARCH_ARM64
+        // which on ARM64 and RV64 now forwards to the original.
+#    if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
         constexpr int k_through_thunk = 1;
 #    else
         constexpr int k_through_thunk = 2;
@@ -591,6 +738,9 @@ TEST_CASE("non-branch site rejected") {
 #ifdef SHNG_ARCH_ARM64
     // mov w0, #42; ret
     constexpr auto code = test::a64<2>({0x5280'0540, 0xD65F'03C0});
+#elifdef SHNG_ARCH_RV64
+    // li a0, 42; ret
+    constexpr auto code = test::a64<2>({0x02A0'0513, 0x0000'8067});
 #else
     constexpr std::array<std::uint8_t, 6> code {0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3};
 #endif
@@ -639,6 +789,133 @@ TEST_CASE("misaligned destination rejected without allocating") {
     CHECK(bytes_at(site, k_branch_size) == before);
     CHECK(buf.as<int()>()() == 1);
 }
+#elifdef SHNG_ARCH_RV64
+TEST_CASE("RV64 call site far AUIPC ra; JALR ra pair uses a thunk") {
+    auto buf = make_pair();
+    REQUIRE(buf.address() != 0);
+    const auto entry  = buf.as<int()>();
+    const auto f      = at(buf, k_f_off);
+    const auto site   = buf.address() + k_prologue.size();
+    const auto before = bytes_at(site, k_pair_size);
+    const auto far    = map_far(buf.address());
+    if (far == 0) {
+        SKIP("no page could be mapped 3 GiB or more from the call site");
+    }
+
+    record::clear();
+    auto hook = hook_t::create(reinterpret_cast<void *>(site), reinterpret_cast<fn_t>(far));
+    REQUIRE(hook.has_value());
+    CHECK(entry() == 2);
+    CHECK(record::events == std::vector {event::allocate, event::freeze, event::thaw});
+    const std::uintptr_t thunk = branch_target(site);
+    CHECK(thunk == record::last_alloc.exec);
+    std::uint64_t literal {};
+    std::memcpy(&literal, reinterpret_cast<const void *>(thunk + 16), sizeof(literal));
+    CHECK(literal == far);
+
+    record::maps.clear();
+    hook->reset();
+    CHECK(entry() == 1);
+    CHECK(bytes_at(site, k_pair_size) == before);
+    const auto old = reinterpret_cast<std::uintptr_t>(f);
+    REQUIRE(record::maps.size() == 1);
+    CHECK(maps_are(record::maps[0],
+                   {{.from = site, .to = site},
+                    {.from = site + 4, .to = site},
+                    {.from = thunk, .to = old},
+                    {.from = thunk + 4, .to = old},
+                    {.from = thunk + 8, .to = old}}));
+    std::memcpy(&literal, reinterpret_cast<const void *>(thunk + 16), sizeof(literal));
+    CHECK(literal == old);
+
+    os::free(far, os::info().page_size);
+}
+
+TEST_CASE("RV64 call sites other than JAL ra and AUIPC ra; JALR ra rejected") {
+    // j .+8; jal t0, .+4; auipc ra, 0 + addi a0, a0, 1; auipc t1, 0 + jr t1 (a tail call);
+    // beq a0, a0, .+4; then li a0, 42; ret.
+    constexpr auto code = test::a64<9>({0x0080'006F,
+                                        0x0040'02EF,
+                                        0x0000'0097,
+                                        0x0015'0513,
+                                        0x0000'0317,
+                                        0x0003'0067,
+                                        0x00A5'0263,
+                                        0x02A0'0513,
+                                        0x0000'8067});
+    auto           buf  = test::make_code(code);
+    REQUIRE(buf.address() != 0);
+    record::clear();
+    // Each instruction above, and an odd address.
+    for (const std::size_t off : std::array<std::size_t, 6> {0, 4, 8, 16, 24, 1}) {
+        CAPTURE(off);
+        auto hook = hook_t::create(reinterpret_cast<void *>(buf.address() + off), at(buf, 28));
+        REQUIRE_FALSE(hook.has_value());
+        CHECK(hook.error().code == errc::invalid_argument);
+    }
+    CHECK(bytes_at(buf.address(), code.size()) == to_vector(code));
+    CHECK(record::events.empty());
+}
+
+TEST_CASE("RV64 call site odd destination rejected without allocating") {
+    auto buf = make_call();
+    REQUIRE(buf.address() != 0);
+    const auto site   = buf.address() + k_prologue.size();
+    const auto before = bytes_at(site, k_branch_size);
+    // In reach of the site and odd: no JAL can encode it.
+    const auto near_odd = reinterpret_cast<fn_t>(buf.address() + k_g_off + 1);
+    // Out of reach and odd: would otherwise take a thunk.
+    const auto far_odd = reinterpret_cast<fn_t>(buf.address() + (std::uintptr_t {1} << 24) + 1);
+    for (const fn_t dest : {near_odd, far_odd}) {
+        record::clear();
+        auto hook = hook_t::create(reinterpret_cast<void *>(site), dest);
+        REQUIRE_FALSE(hook.has_value());
+        CHECK(hook.error().code == errc::invalid_argument);
+        CHECK(record::events.empty());
+    }
+    CHECK(bytes_at(site, k_branch_size) == before);
+    CHECK(buf.as<int()>()() == 1);
+}
+
+TEST_CASE("RV64 call site JAL ra beyond 1 MiB goes through a thunk in JAL reach") {
+    auto buf = make_call();
+    REQUIRE(buf.address() != 0);
+    const auto entry = buf.as<int()>();
+    const auto site  = buf.address() + k_prologue.size();
+    // A page 16 MiB away: beyond JAL reach, inside AUIPC reach.
+    const auto    &info = os::info();
+    const auto     rwx  = os::access::read | os::access::write | os::access::execute;
+    std::uintptr_t mid  = 0;
+    for (const std::uintptr_t want :
+         {site + (std::uintptr_t {16} << 20), site - (std::uintptr_t {16} << 20)}) {
+        const std::uintptr_t page =
+            want / info.allocation_granularity * info.allocation_granularity;
+        if (mid == 0) {
+            if (const auto got = os::allocate_at(page, info.page_size, rwx)) {
+                mid = *got;
+            }
+        }
+    }
+    if (mid == 0) {
+        SKIP("no page could be mapped 16 MiB from the call site");
+    }
+    std::memcpy(reinterpret_cast<void *>(mid), k_ret3.data(), k_ret3.size());
+    os::flush_icache(mid, k_ret3.size());
+
+    record::clear();
+    auto hook = hook_t::create(reinterpret_cast<void *>(site), reinterpret_cast<fn_t>(mid));
+    REQUIRE(hook.has_value());
+    CHECK(entry() == 3);
+    const std::uintptr_t thunk = branch_target(site);
+    CHECK(thunk == record::last_alloc.exec);
+    const auto delta = static_cast<std::intptr_t>(thunk - site);
+    CHECK(delta >= -(std::intptr_t {1} << 20));
+    CHECK(delta < (std::intptr_t {1} << 20));
+    hook->reset();
+    CHECK(entry() == 1);
+
+    os::free(mid, info.page_size);
+}
 #else
 TEST_CASE("short jmp rejected") {
     constexpr std::array<std::uint8_t, 3> code {0xEB, 0x00, 0xC3};
@@ -668,5 +945,3 @@ TEST_CASE("unreadable or null call site rejected") {
     REQUIRE_FALSE(null_site.has_value());
     CHECK(null_site.error().code == errc::invalid_argument);
 }
-
-#endif // SHNG_ARCH_RV64

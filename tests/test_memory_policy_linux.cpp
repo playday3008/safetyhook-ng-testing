@@ -30,15 +30,9 @@
 #if defined(SHNG_OS_LINUX)
 
 // The list is a macro because TEMPLATE_TEST_CASE takes the types as macro arguments.
-#    ifdef SHNG_ARCH_RV64
-// linux_raw_syscall has no RV64 system call until Task 5.
-#        define SHNG_TEST_MEMORY_POLICIES \
-            shng::memory::posix_mprotect, shng::memory::linux_proc_self_mem
-#    else
-#        define SHNG_TEST_MEMORY_POLICIES                                  \
-            shng::memory::posix_mprotect, shng::memory::linux_raw_syscall, \
-                shng::memory::linux_proc_self_mem
-#    endif
+#    define SHNG_TEST_MEMORY_POLICIES                                  \
+        shng::memory::posix_mprotect, shng::memory::linux_raw_syscall, \
+            shng::memory::linux_proc_self_mem
 
 namespace {
     using shng::os::access;
