@@ -8,6 +8,7 @@ endif()
 
 add_executable(safetyhook-ng.tests
     test_alloc.cpp
+    test_arm32_relocate.cpp
     test_arm64_inline.cpp
     test_arm64_relocate.cpp
     test_arm64_stubs.cpp

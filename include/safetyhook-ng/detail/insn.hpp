@@ -53,9 +53,10 @@ namespace shng::detail::decode {
         /// AArch64: B, BR and the BRAA family, RET and the RETAA family; never BL or BLR*. The
         /// pc-relative RETAASPPC/RETABSPPC are kind::unsupported with ends_flow set.
         /// RV64: JAL, JALR, C.J and C.JR with rd = x0.
-        /// ARM32: when cond is AL, B and every pc write except BLX (register), including the
-        /// pc-relative ones (LDR pc literal, ADR/ADD pc, and unsupported forms such as BX pc).
-        /// A T32 instruction counts as unconditional: IT state is not known to the decoder.
+        /// ARM32: when cond is AL, B and every pc write except the calls (BL, BLX imm and BLX
+        /// register), including the pc-relative ones (LDR pc literal, ADR/ADD pc, and unsupported
+        /// forms such as BX pc). A T32 instruction counts as unconditional: IT state is not known
+        /// to the decoder.
         bool                         ends_flow {};
         std::array<std::uint8_t, 15> bytes {};
         /// AArch64 and RV64: the instruction word, little-endian; on RV64 the low 16 bits for a
