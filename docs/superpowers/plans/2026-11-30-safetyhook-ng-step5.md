@@ -30,7 +30,7 @@
 1. **An `AUIPC` stolen without its `%pcrel_lo` partner** (the partner lies just past the stolen range). The relocated AUIPC must leave rd holding exactly the original value, so the partner, running in the original code, computes the same address. Covered in Task 3 (unit) and Task 4 (executed).
 2. **Compressed instructions in the stolen range**, leaving a 2-byte remainder and a 2-byte-aligned target. The patch must be padded with `C.NOP`, and every 2-byte boundary must have an ip map. Covered in Tasks 3 and 4.
 3. **Every jump-back candidate (t1, t3..t6) referenced by the stolen instructions.** The hook must fail with `unsupported_instruction` and leave the target unpatched. Covered in Task 4.
-4. **A mid hook with no free memory within +/-1 MiB.** Without `scratch_register` it must fail with `ip_relative_out_of_range` and leave the target unpatched; with `scratch_register` it must succeed and clobber only that register. Covered in Task 6.
+4. **A mid hook with no free memory within +/-1 MiB.** Without `scratch_register` it must fail with `no_memory_in_range` and leave the target unpatched; with `scratch_register` it must succeed and clobber only that register. Covered in Task 6.
 5. **Thread freezing on RV64 under qemu-user**, including a thread stopped between the patch's AUIPC and JALR on disable. `signal_stop` must remap pc, and the threads tests must pass `--repeat until-fail:5`. Covered in Task 5.
 
 ---
@@ -136,7 +136,7 @@ Behaviour (spec "Reach, scratch register and patch forms"):
 
 Contract: the spec's "Mid hooks" section. `ctx.pc` starts as the resume address; unchanged, the stub resumes with `JAL x0, trampoline` and clobbers nothing; changed, it resumes through t1, documented as clobbered. `sp` is the entry value and changing it has no effect (documented). gp and tp are preserved.
 
-- [ ] Container tests: modify a0 before resume; read an argument register; write f0 as a double; redirect via `pc`; every GPR except t1 round-trips after a pc redirect and every GPR round-trips when pc is unchanged; capturing lambda; observer kind; no near memory without `scratch_register` gives `ip_relative_out_of_range` with the target unchanged, and with `scratch_register` the hook works and only that register changes.
+- [ ] Container tests: modify a0 before resume; read an argument register; write f0 as a double; redirect via `pc`; every GPR except t1 round-trips after a pc redirect and every GPR round-trips when pc is unchanged; capturing lambda; observer kind; no near memory without `scratch_register` gives `no_memory_in_range` with the target unchanged, and with `scratch_register` the hook works and only that register changes.
 - [ ] The CI stubs check (`gen_stubs.py` regenerate and diff) passes for all arches.
 - [ ] Commit `feat(rv64): add the RISC-V mid-hook stub`.
 

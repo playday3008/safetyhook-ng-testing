@@ -41,7 +41,7 @@ RV64 has no direct branch with practical reach (`JAL` reaches +/-1 MiB, conditio
 Mid hooks target arbitrary addresses, where t1 may be live.
 
 - **How the inline engine sees it.** A mid hook is an inner inline hook to its stub, as on the other arches. The inline engine's scratch register is t1 for inline hooks, `options::scratch_register` when set, and none for a mid hook without it. With no scratch register, RV64 `rel32` is `JAL x0` (4 bytes, +/-1 MiB) for the patch and the jump back alike, and every R-based relocation fails as stated below.
-- **Default patch** at the target: `JAL x0, stub`, 4 bytes, no clobber. The stub (and its trampoline, allocated with it) must lie within +/-1 MiB of the target. Near memory at that distance is often unavailable; then the hook fails with `errc::ip_relative_out_of_range`.
+- **Default patch** at the target: `JAL x0, stub`, 4 bytes, no clobber. The stub (and its trampoline, allocated with it) must lie within +/-1 MiB of the target. Near memory at that distance is often unavailable; then the hook fails with the allocator's error, normally `errc::no_memory_in_range`, as on x64 and ARM64.
 - **Opt-in long form.** A new field `options::scratch_register` (`std::uint8_t`, 0 = none, else the number of an x-register the user knows is dead at the target and after the stolen range; the library cannot check liveness, and rejects sp, gp and tp (2, 3, 4) and numbers above 31 with `errc::invalid_argument`) lets the patch use `AUIPC r, hi; JALR x0, lo(r)` (8 bytes, +/-2 GiB) and the jump back use the same register. `allow_scratch_clobber` keeps its ARM64 meaning and is ignored on RV64, where the inline rule above already covers entry hooks.
 - **The stub** saves x1..x31, f0..f31 (64-bit, D extension), fcsr and pc on a 16-aligned frame below sp (the psABI has no red zone), calls `callback(context *, void *)`, restores everything, and resumes:
   - with `JAL x0, trampoline` when ctx.pc is unchanged (the trampoline is in the same allocation, so within reach), clobbering nothing;
@@ -85,7 +85,7 @@ All rules re-encode from the instruction bits; the decoder classifies. Compresse
 
 Call-site hooks on RV64 rewrite two site shapes:
 
-- `JAL ra, off` (4 bytes): kept direct when the new destination is within +/-1 MiB, else the site is pointed at a near thunk (`AUIPC t1, 0; LD t1, 16(t1); JALR x0, 0(t1); pad; .quad dest`) within +/-1 MiB of the site. t1 is dead at the callee's entry, so the thunk may use it. If no thunk fits within reach, the hook fails with `errc::ip_relative_out_of_range`. As on ARM64, the thunk is never freed once published, and resetting the hook retargets its literal with one aligned 8-byte store.
+- `JAL ra, off` (4 bytes): kept direct when the new destination is within +/-1 MiB, else the site is pointed at a near thunk (`AUIPC t1, 0; LD t1, 16(t1); JALR x0, 0(t1); pad; .quad dest`) within +/-1 MiB of the site. t1 is dead at the callee's entry under the psABI's call-clobber rules, so the thunk may use it. If no thunk fits within reach, the hook fails with the allocator's error, normally `errc::no_memory_in_range`. As on ARM64, the thunk is never freed once published, and resetting the hook retargets its literal with one aligned 8-byte store.
 - `AUIPC ra, hi; JALR ra, lo(ra)` (the unrelaxed `call`, 8 bytes): re-encoded in place for a destination within +/-2 GiB, else pointed at a thunk as above (within 2 GiB). A thread frozen between the two words has run only the AUIPC into ra, which the JALR overwrites, so it is mapped back to the site.
 
 ### Build and test infrastructure
