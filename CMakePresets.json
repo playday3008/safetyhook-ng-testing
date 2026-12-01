@@ -427,6 +427,28 @@
             }
         },
         {
+            "name": "freebsd-arm32-clang",
+            "displayName": "FreeBSD ARM32 Clang (cross)",
+            "description": "Cross-builds FreeBSD ARM32 (armv7) on a Linux host. tools/freebsd-vm.sh armv7 runs the tests as a 32-bit process in the aarch64 VM, so there is no test preset.",
+            "generator": "Ninja Multi-Config",
+            "binaryDir": "${sourceDir}/build/freebsd-arm32-clang",
+            "toolchainFile": "${sourceDir}/cmake/toolchains/freebsd-arm32.cmake",
+            "cacheVariables": {
+                "CMAKE_CONFIGURATION_TYPES": "Release;Debug",
+                "SHNG_BUILD_TESTS": "ON",
+                "SHNG_WERROR": "ON",
+                "SHNG_REQUIRE_PROCESSOR": "^armv7$",
+                "SHNG_REQUIRE_SYSTEM": "^FreeBSD$",
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_COMPILER": "clang++"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            }
+        },
+        {
             "name": "wine-x64",
             "displayName": "Wine x64",
             "generator": "Ninja Multi-Config",
@@ -802,6 +824,16 @@
         {
             "name": "freebsd-rv64-clang-debug",
             "configurePreset": "freebsd-rv64-clang",
+            "configuration": "Debug"
+        },
+        {
+            "name": "freebsd-arm32-clang-release",
+            "configurePreset": "freebsd-arm32-clang",
+            "configuration": "Release"
+        },
+        {
+            "name": "freebsd-arm32-clang-debug",
+            "configurePreset": "freebsd-arm32-clang",
             "configuration": "Debug"
         },
         {

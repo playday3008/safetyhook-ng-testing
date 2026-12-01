@@ -29,9 +29,8 @@ namespace shng::os {
         ::munmap(reinterpret_cast<void *>(address), size);
     }
 
-#if !defined(SHNG_ARCH_RV64) && !(defined(SHNG_ARCH_ARM32) && defined(SHNG_OS_LINUX))
-    // RV64 has its own per OS, in src/os/linux/os.cpp and src/os/freebsd/os.cpp, and ARM32
-    // Linux in src/os/linux/os.cpp.
+#if !defined(SHNG_ARCH_RV64) && !defined(SHNG_ARCH_ARM32)
+    // RV64 and ARM32 have their own per OS, in src/os/linux/os.cpp and src/os/freebsd/os.cpp.
     void flush_icache(std::uintptr_t address, std::size_t size) {
         __builtin___clear_cache(reinterpret_cast<char *>(address),
                                 reinterpret_cast<char *>(address + size));

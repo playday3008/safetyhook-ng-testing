@@ -6,9 +6,15 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <safetyhook-ng/config.hpp>
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/os.hpp>
 
+#ifdef SHNG_ARCH_ARM32
+#    include <machine/sysarch.h>
+#endif
+
+#include "os/freebsd/vmmap.hpp"
 #include "os/posix/regions.hpp"
 
 namespace shng::os {
@@ -34,6 +40,11 @@ namespace shng::os {
             // The user limit of a native i386 kernel; a 32-bit process on amd64 has a higher
             // one, so this is safe for both.
             const std::uintptr_t top = 0xFFC00000 - page;
+#elifdef SHNG_ARCH_ARM32
+            // An arm kernel or the freebsd32 layer of an arm64 one; read off the highest mapping.
+            const auto end = detail::regions::highest_end();
+            const auto top = static_cast<std::uintptr_t>(
+                detail::freebsd_arm32_max_address(end ? *end : 0, page));
 #else
 #    error "safetyhook-ng: no address space limit for this architecture"
 #endif
@@ -81,6 +92,26 @@ namespace shng::os {
         }
         static_cast<void>(*static_cast<volatile const std::uint8_t *>(p));
         ::munmap(p, page);
+    }
+#endif
+
+#ifdef SHNG_ARCH_ARM32
+    // ARMv7 user mode has no instruction-cache maintenance (ICIMVAU is PL1 only), so the kernel
+    // does it. An arm kernel's sysarch runs sync_icache (sys/arm/arm/sys_machdep.c): DCCMVAC
+    // and ICIMVAU per line, then BPIALLIS. An SMP kernel maps normal memory shareable
+    // (pmap_set_tex in sys/arm/arm/pmap-v6.c), so the multiprocessing extensions broadcast these
+    // to every core. An arm64 kernel's freebsd32_sysarch (sys/arm64/arm64/freebsd32_machdep.c)
+    // runs arm64_icache_sync_range_checked (cpufunc_asm.S): DC CVAU per line, then IC IALLUIS,
+    // which reaches every core of the inner shareable domain. libc's sysarch() is a bare system
+    // call stub.
+    void flush_icache(std::uintptr_t address, std::size_t size) {
+        arm_sync_icache_args args {.addr = address, .len = size};
+        if (::sysarch(ARM_SYNC_ICACHE, &args) != 0) {
+            // The most this core can do on its own: complete the writes and refetch.
+            __asm__ __volatile__("dsb ish\n\t"
+                                 "isb" ::
+                                     : "memory");
+        }
     }
 #endif
 } // namespace shng::os

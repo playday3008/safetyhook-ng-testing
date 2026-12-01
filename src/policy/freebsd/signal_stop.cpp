@@ -274,8 +274,103 @@ namespace shng::detail::freeze {
     void set_ip(ucontext_t &uc, std::uintptr_t ip) {
         uc.uc_mcontext.mc_gpregs.gp_sepc = static_cast<__register_t>(ip);
     }
+#elifdef SHNG_ARCH_ARM32
+    // An arm kernel fills and restores it from tf_pc (get_mcontext and set_mcontext in
+    // sys/arm/arm/exec_machdep.c), the freebsd32 layer of an arm64 kernel from tf_elr as
+    // mc_gregset[15] (get_mcontext32 and set_mcontext32 in sys/arm64/arm64/freebsd32_machdep.c).
+    // The T bit in _REG_CPSR is left alone: the trampoline copy runs in the original's state.
+    auto ip(const ucontext_t &uc) -> std::uintptr_t {
+        return static_cast<std::uintptr_t>(uc.uc_mcontext.__gregs[_REG_PC]);
+    }
+
+    void set_ip(ucontext_t &uc, std::uintptr_t ip) {
+        uc.uc_mcontext.__gregs[_REG_PC] = static_cast<__greg_t>(ip);
+    }
 #else
 #    error "safetyhook-ng: no instruction pointer in ucontext_t for this architecture"
+#endif
+
+#ifdef SHNG_ARCH_ARM32
+    namespace {
+        constexpr std::uint32_t k_cpsr_t = 1U << 5;
+        /// ITSTATE: IT[1:0] in bits 26:25, IT[7:2] in bits 15:10.
+        constexpr std::uint32_t k_cpsr_it = (0x3U << 25) | (0x3FU << 10);
+
+        // The sigframe the kernel builds below the interrupted sp ends with the VFP context, so
+        // the word just below sp is either that struct's tail padding or alignment slack, and
+        // sigreturn reads nothing from it: sendsig (sys/arm/arm/exec_machdep.c) and
+        // freebsd32_sendsig (sys/arm64/arm64/freebsd32_machdep.c) place the frame at
+        // (sp - sizeof frame) & ~7, and the frame ends with sf_vfp.
+        static_assert(sizeof(mcontext_vfp_t) - offsetof(mcontext_vfp_t, mcv_fpscr) -
+                          sizeof(mcontext_vfp_t {}.mcv_fpscr) >=
+                      4);
+    } // namespace
+} // namespace shng::detail::freeze
+
+// Resumes a Thumb thread from A32 state: pops the resume address prepare_return() stored below
+// the thread's sp, which restores that sp, and branches to it, switching to Thumb by its bit 0.
+// Nothing else changes, flags included.
+extern "C" void shng_freebsd_thumb_resume();
+__asm__(".pushsection .text.shng_freebsd_thumb_resume,\"ax\",%progbits\n"
+        ".p2align 2\n"
+        ".arm\n"
+        ".globl shng_freebsd_thumb_resume\n"
+        ".hidden shng_freebsd_thumb_resume\n"
+        ".type shng_freebsd_thumb_resume, %function\n"
+        "shng_freebsd_thumb_resume:\n"
+        "ldr pc, [sp], #4\n"
+        ".size shng_freebsd_thumb_resume, . - shng_freebsd_thumb_resume\n"
+#    ifdef __thumb__
+        // Back to the state the compiler emits this file's code in.
+        ".thumb\n"
+#    endif
+        ".popsection");
+
+namespace shng::detail::freeze {
+    // An arm64 kernel cannot return a 32-bit process to Thumb code from a signal handler:
+    // set_mcontext32 (sys/arm64/arm64/freebsd32_machdep.c) refuses a saved CPSR whose bits
+    // outside PSR_SETTABLE_32, which is only NZCV (sys/arm64/include/armreg.h), differ from those
+    // at the sigreturn, made by aarch32_sigcode in A32 (sys/arm64/arm64/locore.S), and
+    // freebsd32_sigreturn turns that refusal into a return of 0, after which the trampoline calls
+    // exit(0). So a context in Thumb state resumes through shng_freebsd_thumb_resume in A32
+    // instead, with its resume address one word below its sp. A native arm kernel restores T
+    // itself (set_mcontext in sys/arm/arm/exec_machdep.c), and the detour is harmless there. A
+    // thread inside an IT block cannot be resumed this way, as only an exception return
+    // restores ITSTATE, so its context is left alone: under an arm64 kernel the process then
+    // exits.
+    void prepare_return(ucontext_t &uc) {
+        auto &gr = uc.uc_mcontext.__gregs;
+        if ((gr[_REG_CPSR] & k_cpsr_t) == 0 || (gr[_REG_CPSR] & k_cpsr_it) != 0) {
+            return;
+        }
+        const __greg_t slot = gr[_REG_SP] - 4;
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast,performance-no-int-to-ptr)
+        *reinterpret_cast<std::uint32_t *>(slot) = gr[_REG_PC] | 1U;
+        gr[_REG_SP]                              = slot;
+        gr[_REG_PC] = reinterpret_cast<__greg_t>(&shng_freebsd_thumb_resume);
+        gr[_REG_CPSR] &= ~k_cpsr_t;
+    }
+
+    // A thread released by one freeze may take the next freeze's stop signal before it has run
+    // the stub, the signal then being delivered as sigreturn completes: its context is A32 at
+    // the stub, with the Thumb resume address in the word at sp. That context is put back the
+    // way prepare_return() found it, so the remap sees the real pc.
+    void unwind_return(ucontext_t &uc) {
+        auto &gr = uc.uc_mcontext.__gregs;
+        if (gr[_REG_PC] != reinterpret_cast<__greg_t>(&shng_freebsd_thumb_resume) ||
+            (gr[_REG_CPSR] & k_cpsr_t) != 0) {
+            return;
+        }
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast,performance-no-int-to-ptr)
+        const std::uint32_t resume = *reinterpret_cast<const std::uint32_t *>(gr[_REG_SP]);
+        gr[_REG_PC]                = resume & ~1U;
+        gr[_REG_SP] += 4;
+        gr[_REG_CPSR] |= k_cpsr_t;
+    }
+#else
+    void unwind_return(ucontext_t & /*uc*/) {}
+
+    void prepare_return(ucontext_t & /*uc*/) {}
 #endif
 } // namespace shng::detail::freeze
 

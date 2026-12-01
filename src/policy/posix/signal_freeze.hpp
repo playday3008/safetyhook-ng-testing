@@ -71,6 +71,16 @@ namespace shng::detail::freeze {
     /// Sets the instruction pointer a signal context resumes at.
     void set_ip(ucontext_t &uc, std::uintptr_t ip);
 
+    /// First step of the stop signal's handler: undoes what prepare_return() did to the context
+    /// of a thread that has not yet left the handler's return path, so ip(), set_ip() and
+    /// prepare_return() see where the thread really is. Defined per OS; a no-op except on
+    /// FreeBSD ARM32.
+    void unwind_return(ucontext_t &uc);
+
+    /// Last step of the stop signal's handler, after any remap: adjusts `uc` so the kernel can
+    /// return to it. Defined per OS; a no-op except on FreeBSD ARM32.
+    void prepare_return(ucontext_t &uc);
+
     /// Parks every other thread of the process in a handler on a free real-time signal in
     /// [SIGRTMIN + offset, SIGRTMAX] while `fn` runs, and remaps their instruction pointers
     /// through `maps` once `fn` succeeded. The contract is the one threads::linux_signal_stop

@@ -104,9 +104,9 @@ namespace shng::detail::freeze {
             }
         }
 
-        /// Async-signal-safe: atomics and raw syscalls only.
-        void on_signal(int /*sig*/, siginfo_t *info, void *context) {
-            const int saved_errno = errno;
+        /// The stop signal's work: parks the thread for the freeze the signal belongs to, if it
+        /// is still open, and remaps it once released.
+        void park(const siginfo_t *info, void *context) {
             if (info->si_code != SI_QUEUE || info->si_pid != posix::self_pid()) {
                 return;
             }
@@ -134,8 +134,19 @@ namespace shng::detail::freeze {
             if (g_apply.load(std::memory_order_relaxed)) {
                 remap(context);
             }
-            errno = saved_errno;
             g_state.fetch_sub(1, std::memory_order_release);
+        }
+
+        /// Async-signal-safe: atomics and raw syscalls only.
+        void on_signal(int /*sig*/, siginfo_t *info, void *context) {
+            const int saved_errno = errno;
+            auto     &uc          = *static_cast<ucontext_t *>(context);
+            // A freeze can signal a thread that a previous one released before its handler
+            // returned; the signal then arrives as the handler's return completes.
+            unwind_return(uc);
+            park(info, context);
+            prepare_return(uc);
+            errno = saved_errno;
         }
 
         /// Holds the freeze lock if it could be taken within options::lock_timeout_ms.

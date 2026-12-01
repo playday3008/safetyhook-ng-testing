@@ -20,8 +20,11 @@
 #elifdef SHNG_ARCH_ARM32
 #    include <atomic>
 
-#    ifdef SHNG_OS_LINUX
+#    if defined(SHNG_OS_LINUX) || defined(SHNG_OS_FREEBSD)
 #        include <sys/auxv.h>
+#    endif
+#    ifdef SHNG_OS_FREEBSD
+#        include <machine/elf.h>
 #    endif
 
 #    include "arch/arm32/stubs/mid_stubs.inc"
@@ -45,6 +48,15 @@ namespace shng::detail::arm32 {
 #        else
             return (getauxval(AT_HWCAP) & HWCAP_ARM_VFPD32) != 0;
 #        endif
+#    elifdef SHNG_OS_FREEBSD
+            // An arm kernel sets it from MVFR0 (sys/arm/arm/vfp.c vfp_init); an arm64 kernel
+            // always sets it for a freebsd32 process (HWCAP32_DEFAULT in
+            // sys/arm64/include/elf.h, applied by identify_hwcaps_sysinit in identcpu.c).
+            unsigned long hwcap = 0; // NOLINT(google-runtime-int): elf_aux_info writes a u_long.
+            if (elf_aux_info(AT_HWCAP, &hwcap, sizeof(hwcap)) != 0) {
+                return false;
+            }
+            return (hwcap & HWCAP_VFPD32) != 0;
 #    else
 #        error "safetyhook-ng: no HWCAP_VFPD32 read for this OS"
 #    endif

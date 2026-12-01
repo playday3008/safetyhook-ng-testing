@@ -35,6 +35,7 @@
 #include <safetyhook-ng/policy/default_policies.hpp>
 #include <safetyhook-ng/policy/threads.hpp>
 
+#include "policy/posix/signal_freeze.hpp"
 #include "support/code_buffer.hpp"
 #include "support/signal_stop_support.hpp"
 
@@ -227,6 +228,161 @@ TEST_CASE("ip inside stolen bytes is moved to trampoline", "[threads]") {
     // yet inside the target, and a missed remap would have crashed in the patch bytes.
     CHECK(result.load() == 42);
 }
+
+#ifdef SHNG_ARCH_ARM32
+namespace {
+    /// T32 void fn(const volatile std::uint8_t *flag, std::uint32_t *out): loads a pattern into
+    /// r3-r12 and lr and sets N, C, Q and GE 0101, spins on `ldrb r2, [r0]; cbnz r2; b`, which
+    /// leaves the flags alone, until *flag is nonzero, then stores the APSR, r3-r12 and lr to
+    /// out[0..11]. Saves and restores r4-r11 and lr.
+    constexpr std::array<std::uint8_t, 112> k_thumb_regs {
+        0x2D, 0xE9, 0xF0, 0x4F, 0x0E, 0x4B, 0x0F, 0x4C, 0x0F, 0x4D, 0x10, 0x4E, 0x10, 0x4F,
+        0xDF, 0xF8, 0x44, 0x80, 0xDF, 0xF8, 0x44, 0x90, 0xDF, 0xF8, 0x44, 0xA0, 0xDF, 0xF8,
+        0x44, 0xB0, 0xDF, 0xF8, 0x44, 0xC0, 0xDF, 0xF8, 0x44, 0xE0, 0x11, 0x4A, 0x82, 0xF3,
+        0x00, 0x8C, 0x02, 0x78, 0x02, 0xB9, 0xFC, 0xE7, 0xEF, 0xF3, 0x00, 0x82, 0xA1, 0xE8,
+        0xFC, 0x5F, 0xBD, 0xE8, 0xF0, 0x8F, 0x00, 0xBF, 0x03, 0x03, 0xA5, 0xA5, 0x04, 0x04,
+        0xA5, 0xA5, 0x05, 0x05, 0xA5, 0xA5, 0x06, 0x06, 0xA5, 0xA5, 0x07, 0x07, 0xA5, 0xA5,
+        0x08, 0x08, 0xA5, 0xA5, 0x09, 0x09, 0xA5, 0xA5, 0x0A, 0x0A, 0xA5, 0xA5, 0x0B, 0x0B,
+        0xA5, 0xA5, 0x0C, 0x0C, 0xA5, 0xA5, 0x0E, 0x0E, 0xA5, 0xA5, 0x00, 0x00, 0x05, 0xA8};
+    using thumb_regs_fn = void(const volatile std::uint8_t *, std::uint32_t *);
+} // namespace
+
+TEST_CASE("signal_stop resumes a Thumb thread with its registers and flags", "[threads]") {
+    // Under an arm64 kernel, a 32-bit thread cannot be returned to Thumb state from a signal
+    // handler directly; the freeze handler goes through an A32 stub instead
+    // (src/policy/freebsd/signal_stop.cpp). Without it, the first freeze ends the process.
+    auto worker_code = test::make_code(k_thumb_regs);
+    auto target      = test::make_code(k_ret43);
+    REQUIRE(worker_code.address() != 0);
+    REQUIRE(target.address() != 0);
+    auto *const fn = reinterpret_cast<thumb_regs_fn *>(worker_code.address() | 1U);
+
+    volatile std::uint8_t         flag {0};
+    std::array<std::uint32_t, 12> out {};
+    std::atomic<bool>             entered {false};
+    std::thread                   worker([&] {
+        entered.store(true);
+        fn(&flag, out.data());
+    });
+    wait_for([&] { return entered.load(); });
+    // Long enough that the worker sits in the loop when it is first frozen.
+    std::this_thread::sleep_for(50ms);
+
+    int failures = 0;
+    for (int i = 0; i < 20; ++i) {
+        auto h = ret43_hook::create(target.as<int()>(), &seven);
+        if (!h || target.as<int()>()() != 7) {
+            ++failures;
+            continue;
+        }
+        h->reset();
+    }
+    flag = 1;
+    worker.join();
+
+    CHECK(failures == 0);
+    // N, Z, C, V, Q and GE as set; the rest of the APSR reads as zero or unknown.
+    CHECK((out[0] & 0xF80F'0000U) == 0xA805'0000U);
+    for (std::size_t i = 1; i < 11; ++i) {
+        CAPTURE(i + 2);
+        CHECK(out.at(i) == (0xA5A5'0000U | static_cast<std::uint32_t>(((i + 2) << 8) | (i + 2))));
+    }
+    CHECK(out[11] == 0xA5A5'0E0EU);
+}
+#endif
+
+#ifdef SHNG_ARCH_ARM32
+// The A32 return stub in src/policy/freebsd/signal_stop.cpp.
+extern "C" void shng_freebsd_thumb_resume();
+
+TEST_CASE("signal_stop handler sees a Thumb thread still on the return stub where it is",
+          "[threads]") {
+    namespace fz                    = shng::detail::freeze;
+    constexpr std::uint32_t k_t     = 1U << 5;
+    constexpr std::uint32_t k_flags = 0xA805'0010U; // N, C, Q, GE 0101, user mode
+    const auto              stub    = reinterpret_cast<__greg_t>(&shng_freebsd_thumb_resume);
+
+    // A context prepare_return() left for a thread at 0x1000, which took the next freeze's
+    // signal before running the stub.
+    std::array<std::uint32_t, 4> stack {0, 0, 0x1001, 0};
+    const auto                   slot = reinterpret_cast<__greg_t>(&stack[2]);
+    ucontext_t                   uc {};
+    auto                        &gr = uc.uc_mcontext.__gregs;
+    gr[_REG_PC]                     = stub;
+    gr[_REG_SP]                     = slot;
+    gr[_REG_CPSR]                   = k_flags;
+
+    fz::unwind_return(uc);
+    CHECK(gr[_REG_PC] == 0x1000);
+    CHECK(gr[_REG_SP] == slot + 4);
+    CHECK(gr[_REG_CPSR] == (k_flags | k_t));
+    CHECK(fz::ip(uc) == 0x1000);
+
+    // The remap moves it, and the return goes through the stub again, with the new address.
+    fz::set_ip(uc, 0x2000);
+    fz::prepare_return(uc);
+    CHECK(gr[_REG_PC] == stub);
+    CHECK(gr[_REG_SP] == slot);
+    CHECK(gr[_REG_CPSR] == k_flags);
+    CHECK(stack[2] == 0x2001);
+
+    // Contexts not on the stub are left alone: A32 code elsewhere, and Thumb code.
+    ucontext_t a32 {};
+    a32.uc_mcontext.__gregs[_REG_PC]   = 0x3000;
+    a32.uc_mcontext.__gregs[_REG_SP]   = slot;
+    a32.uc_mcontext.__gregs[_REG_CPSR] = k_flags;
+    fz::unwind_return(a32);
+    CHECK(a32.uc_mcontext.__gregs[_REG_PC] == 0x3000);
+    CHECK(a32.uc_mcontext.__gregs[_REG_SP] == slot);
+    ucontext_t thumb                     = a32;
+    thumb.uc_mcontext.__gregs[_REG_CPSR] = k_flags | k_t;
+    fz::unwind_return(thumb);
+    CHECK(thumb.uc_mcontext.__gregs[_REG_PC] == 0x3000);
+    CHECK(thumb.uc_mcontext.__gregs[_REG_CPSR] == (k_flags | k_t));
+
+    // A Thumb context inside an IT block is never rerouted.
+    ucontext_t in_it                     = thumb;
+    in_it.uc_mcontext.__gregs[_REG_CPSR] = k_flags | k_t | (1U << 10);
+    fz::prepare_return(in_it);
+    CHECK(in_it.uc_mcontext.__gregs[_REG_PC] == 0x3000);
+    CHECK(in_it.uc_mcontext.__gregs[_REG_SP] == slot);
+}
+
+TEST_CASE("signal_stop moves a Thumb thread through back-to-back freezes", "[threads]") {
+    // create() moves the worker into the trampoline and reset() moves it back right away, so a
+    // freeze can find it still on the return stub of the one before.
+    using hook_t = inline_hook<spin_fn, with_patch<stop_policies, spin_patch>>;
+    auto code    = test::make_code(k_spin);
+    REQUIRE(code.address() != 0);
+    auto *const target = short_code_entry<spin_fn>(code.address());
+
+    volatile std::uint8_t flag {0};
+    std::atomic<bool>     entered {false};
+    std::atomic<int>      result {0};
+    std::thread           worker([&] {
+        entered.store(true);
+        result.store(call_spin(target, &flag));
+    });
+    wait_for([&] { return entered.load(); });
+    std::this_thread::sleep_for(50ms);
+
+    int failures = 0;
+    for (int i = 0; i < 50; ++i) {
+        auto h = hook_t::create(target, &spin_seven);
+        if (!h) {
+            ++failures;
+            continue;
+        }
+        h->reset();
+    }
+    flag = 1;
+    worker.join();
+
+    CHECK(failures == 0);
+    // 42 only if every remap found the worker and it left the loop in the original code.
+    CHECK(result.load() == 42);
+}
+#endif
 
 TEST_CASE("signal_stop stops threads that are being created", "[threads]") {
     using marking_hook = inline_hook<int(), with_memory<stop_policies, marking_memory>>;

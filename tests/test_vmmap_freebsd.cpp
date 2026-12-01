@@ -186,6 +186,31 @@ TEST_CASE("vmmap highest_end is at or above the stack", "[os][vmmap]") {
     CHECK(*end > addr(&local));
 }
 
+TEST_CASE("arm32 max_address picks the arm or the freebsd32 limit", "[os][vmmap]") {
+    using shng::detail::freebsd_arm32_max_address;
+    constexpr std::uint64_t k4 = 0x1000;
+    // An arm kernel: the shared page ends at VM_MAXUSER_ADDRESS.
+    STATIC_REQUIRE(freebsd_arm32_max_address(0xBFC0'0000, k4) == 0xBFBF'F000);
+    STATIC_REQUIRE(freebsd_arm32_max_address(0x2000'0000, k4) == 0xBFBF'F000);
+    // freebsd32 on arm64: the shared page ends at FREEBSD32_MAXUSER, 4 GiB less a page.
+    STATIC_REQUIRE(freebsd_arm32_max_address(0xFFFF'F000, k4) == 0xFFFF'E000);
+    STATIC_REQUIRE(freebsd_arm32_max_address(0xBFC0'1000, k4) == 0xFFFF'E000);
+    // Nothing known: the lower one.
+    STATIC_REQUIRE(freebsd_arm32_max_address(0, k4) == 0xBFBF'F000);
+}
+
+#ifdef SHNG_ARCH_ARM32
+TEST_CASE("arm32 max_address follows the highest mapping", "[os][vmmap]") {
+    const auto end = shng::detail::regions::highest_end();
+    REQUIRE(end.has_value());
+    CAPTURE(*end);
+    const auto page = shng::os::info().page_size;
+    CHECK(shng::os::info().max_address == shng::detail::freebsd_arm32_max_address(*end, page));
+    // The shared page ends at the top of user space.
+    CHECK((*end == 0xBFC0'0000 || *end == (std::uint64_t {1} << 32) - page));
+}
+#endif
+
 #ifdef SHNG_ARCH_RV64
 TEST_CASE("rv64 max_address follows the highest mapping", "[os][vmmap]") {
     const auto end = shng::detail::regions::highest_end();

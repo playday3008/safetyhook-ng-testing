@@ -288,6 +288,10 @@ namespace shng::detail::freeze {
 #else
 #    error "safetyhook-ng: no instruction pointer in ucontext_t for this architecture"
 #endif
+
+    void unwind_return(ucontext_t & /*uc*/) {}
+
+    void prepare_return(ucontext_t & /*uc*/) {}
 } // namespace shng::detail::freeze
 
 namespace shng::detail {

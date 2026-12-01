@@ -105,6 +105,38 @@ namespace shng::memory {
             __asm__ __volatile__("ecall" : "+r"(t0), "+r"(a0), "+r"(a1) : "r"(a2) : "memory");
             failed = t0 != 0;
             ret    = a0;
+#elifdef SHNG_ARCH_ARM32
+            // The native arm kernel and the freebsd32 layer of an arm64 kernel agree. The number
+            // travels in r7 and the arguments in r0-r3 (cpu_fetch_syscall_args in
+            // sys/arm/arm/syscall.c; freebsd32_fetch_syscall_args in
+            // sys/arm64/arm64/elf32_machdep.c, where x0-x14 hold r0-r14). On success the kernel
+            // writes r0 and r1 and clears the carry flag in the saved PSR; on failure it writes
+            // the errno to r0 and sets the carry flag (cpu_set_syscall_retval in
+            // sys/arm/arm/vm_machdep.c; freebsd32_set_syscall_retval). Every other register comes
+            // back from the trap frame: PUSHFRAME and PULLFRAME around swi_entry
+            // (sys/arm/arm/exception.S), save_registers and restore_registers around
+            // handle_el0_sync (sys/arm64/arm64/exception.S). The arm64 svc_handler (trap.c)
+            // raises SIGILL for an svc whose immediate is not 0. So r0, r1 and the flags are the
+            // outputs. r7 is the frame pointer in Thumb code, so it is parked in r12 around the
+            // trap instead of being named as an operand. clang has no flag outputs on ARM32,
+            // so adc reads the carry flag into a register.
+            // NOLINTBEGIN(misc-const-correctness)
+            register std::uintptr_t r0 __asm__("r0") = address;
+            register std::size_t    r1 __asm__("r1") = size;
+            register std::intptr_t  r2 __asm__("r2") = prot;
+            std::uintptr_t          carry            = 0;
+            // NOLINTEND(misc-const-correctness)
+            __asm__ __volatile__("mov r12, r7\n\t"
+                                 "mov r7, %[nr]\n\t"
+                                 "svc #0\n\t"
+                                 "mov r7, r12\n\t"
+                                 "mov %[carry], #0\n\t"
+                                 "adc %[carry], %[carry], #0"
+                                 : "+r"(r0), "+r"(r1), [carry] "=&r"(carry)
+                                 : [nr] "r"(ret), "r"(r2)
+                                 : "r12", "cc", "memory");
+            failed = carry != 0;
+            ret    = r0;
 #else
 #    error "safetyhook-ng: no raw mprotect system call for this architecture"
 #endif

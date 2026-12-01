@@ -73,6 +73,14 @@ namespace shng::threads {
     /// pass is given up; the freeze fails by timeout if every pass finds that thread back in the
     /// wait.
     ///
+    /// On ARM32, an arm64 kernel cannot return a 32-bit thread to Thumb state from a signal
+    /// handler: freebsd32_sigreturn ends the process with exit status 0 instead. So the handler
+    /// resumes a thread stopped in Thumb code through an A32 stub that pops the resume address,
+    /// one word below the thread's stack pointer, and branches to it. A thread stopped inside an
+    /// IT block cannot be resumed that way, as ITSTATE cannot be restored outside an exception
+    /// return, so its context is left as it is: under an arm64 kernel that ends the process. A
+    /// native arm kernel returns to either state, and the stub costs one load there.
+    ///
     /// The kernel refuses a queued signal while kern.sigqueue.max_pending_per_proc of them (128 by
     /// default) are pending in the process, so a wave larger than that waits for parked threads to
     /// take theirs, up to `o.freeze_timeout_ms`. If that many stay pending, for example because

@@ -1885,6 +1885,14 @@ namespace {
             }
         }
 
+        // d16-d31 are call-clobbered, and with NEON (FreeBSD's armv7 default) an optimized
+        // build copies through q8-q15, so the forced-D16 test could not tell the stub's work from
+        // the callback's own. Compiled for 16 D registers, the callback leaves them alone.
+#    ifdef __clang__
+        [[gnu::target("no-neon,no-d32")]]
+#    else
+        [[gnu::target("fpu=vfpv3-d16")]]
+#    endif
         static void callback(context &ctx) {
             for (std::size_t n = 0; n < 16; ++n) {
                 if (loaded(n) && *reg_at(ctx, n) != in.r.at(n)) {

@@ -131,6 +131,11 @@ TEST_CASE("info reports the FreeBSD address limits", "[os]") {
     REQUIRE(i.max_address == (std::uintptr_t {1} << 48) - i.page_size);
 #    elifdef SHNG_ARCH_X86
     REQUIRE(i.max_address == 0xFFC00000 - i.page_size);
+#    elifdef SHNG_ARCH_ARM32
+    // An arm kernel's VM_MAXUSER_ADDRESS, or freebsd32's FREEBSD32_MAXUSER on arm64.
+    CAPTURE(i.max_address);
+    REQUIRE((i.max_address == 0xBFC00000 - i.page_size ||
+             i.max_address == std::uintptr_t {0} - (2 * i.page_size)));
 #    endif
 }
 
@@ -216,7 +221,9 @@ TEST_CASE("arm32 max_address follows the layout in /proc/self/maps", "[os]") {
     const int local = 0;
     CHECK(addr(&local) < i.max_address);
 }
+#endif
 
+#ifdef SHNG_ARCH_ARM32
 TEST_CASE("arm32 flush_icache makes rewritten code run", "[os]") {
     // mov r0, #1; bx lr, then mov r0, #2 over the mov.
     constexpr std::array<std::uint8_t, 8> k_ret1 {0x01, 0x00, 0xA0, 0xE3, 0x1E, 0xFF, 0x2F, 0xE1};
