@@ -140,9 +140,15 @@ namespace shng::memory {
 #elifdef SHNG_ARCH_ARM32
             static_assert(SYS_mprotect == 125);
             // The EABI number travels in r7, the arguments in r0-r2 and the result comes back
-            // in r0; the kernel preserves every other register. r7 is the frame pointer in
-            // Thumb code, so it is parked in r12 around the trap instead of being named as an
-            // operand.
+            // in r0; the kernel preserves every other register and the flags. On an ARM kernel,
+            // vector_swi (arch/arm/kernel/entry-common.S) stores r0-r12, sp, lr, pc and cpsr
+            // in pt_regs, and both returns go through restore_user_regs (entry-header.S): the
+            // fast one reloads r1-lr and cpsr from there with r0 holding the result, the slow
+            // one stores r0 into pt_regs first and reloads r0-lr. On an arm64 kernel, the
+            // compat svc saves and restores x0-x30, which hold r0-r14, in kernel_entry and
+            // kernel_exit (arch/arm64/kernel/entry.S), and invoke_syscall (syscall.c) writes
+            // only regs[0]. Checked against Linux 6.12. r7 is the frame pointer in Thumb code,
+            // so it is parked in r12 around the trap instead of being named as an operand.
             // NOLINTBEGIN(misc-const-correctness)
             register std::uintptr_t r0 __asm__("r0") = address;
             register std::size_t    r1 __asm__("r1") = size;

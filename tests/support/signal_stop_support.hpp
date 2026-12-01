@@ -144,10 +144,59 @@ namespace shng::test {
     /// The patch that steals exactly the loop of k_spin.
     using spin_patch                           = patch::rel32_only;
     inline constexpr std::size_t k_spin_stolen = 8;
+#elifdef SHNG_ARCH_ARM32
+    /// A32 mov r0, #42; mov r1, #1; add r0, r0, r1; nop; bx lr.
+    inline constexpr std::array<std::uint8_t, 20> k_ret43 {0x2A, 0x00, 0xA0, 0xE3, 0x01, 0x10, 0xA0,
+                                                           0xE3, 0x01, 0x00, 0x80, 0xE0, 0x00, 0xF0,
+                                                           0x20, 0xE3, 0x1E, 0xFF, 0x2F, 0xE1};
+
+    /// T32 movs r0, #43; bx lr, then udf #0 padding: B.W fits, the 8-byte absolute form does
+    /// not, because stealing stops at the bx (src/arch/arm32/inline_plan.cpp).
+    inline constexpr std::array<std::uint8_t, 16> k_short43 {0x2B,
+                                                             0x20,
+                                                             0x70,
+                                                             0x47,
+                                                             0x00,
+                                                             0xDE,
+                                                             0x00,
+                                                             0xDE,
+                                                             0x00,
+                                                             0xDE,
+                                                             0x00,
+                                                             0xDE,
+                                                             0x00,
+                                                             0xDE,
+                                                             0x00,
+                                                             0xDE};
+
+    /// T32 ldrb r3, [r2]; cmp r3, #0; beq.n -8; movs r0, #42; bx lr. The loop at offset 0
+    /// spins while the byte r2 points at is 0, and lies entirely inside the 8 bytes the
+    /// absolute patch steals at a 4-aligned address, so its relocated copy in the trampoline
+    /// reads the same flag. An A32 loop needs three instructions, more than any patch steals.
+    inline constexpr std::array<std::uint8_t, 10> k_spin {
+        0x13, 0x78, 0x00, 0x2B, 0xFC, 0xD0, 0x2A, 0x20, 0x70, 0x47};
+
+    /// The patch that steals exactly the loop of k_spin; B.W would steal only half of it.
+    using spin_patch                           = patch::abs_only;
+    inline constexpr std::size_t k_spin_stolen = 8;
 #endif
 
-#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
-    /// The third integer argument travels in rdx (x2 on ARM64, a2 on RV64).
+#ifdef SHNG_ARCH_ARM32
+    /// Bit 0 of the entry of k_short43 and k_spin, which are T32 code on ARM32.
+    inline constexpr std::uintptr_t k_short_code_thumb = 1;
+#else
+    inline constexpr std::uintptr_t k_short_code_thumb = 0;
+#endif
+
+    /// k_short43 or k_spin placed at `address`, as a function pointer in its instruction set.
+    template<class Fn>
+    auto short_code_entry(std::uintptr_t address) -> Fn * {
+        return reinterpret_cast<Fn *>(address | k_short_code_thumb);
+    }
+
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64) || \
+    defined(SHNG_ARCH_ARM32)
+    /// The third integer argument travels in rdx (x2 on ARM64, a2 on RV64, r2 on ARM32).
     using spin_fn = int(int, int, const volatile std::uint8_t *);
 
     inline auto spin_seven(int /*a*/, int /*b*/, const volatile std::uint8_t * /*flag*/) -> int {

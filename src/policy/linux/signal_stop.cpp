@@ -283,7 +283,7 @@ namespace shng::detail::freeze {
     }
 
     void set_ip(ucontext_t &uc, std::uintptr_t ip) {
-        uc.uc_mcontext.arm_pc = static_cast<unsigned long>(ip);
+        uc.uc_mcontext.arm_pc = static_cast<decltype(uc.uc_mcontext.arm_pc)>(ip);
     }
 #else
 #    error "safetyhook-ng: no instruction pointer in ucontext_t for this architecture"

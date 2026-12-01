@@ -18,6 +18,8 @@
 #    include "arch/arm64/jumps.hpp"
 #elifdef SHNG_ARCH_RV64
 #    include "arch/rv64/jumps.hpp"
+#elifdef SHNG_ARCH_ARM32
+#    include "arch/arm32/jumps.hpp"
 #endif
 #include "decode/decoder.hpp"
 #include "engine/readable.hpp"
@@ -322,14 +324,123 @@ namespace shng::detail {
         return p;
     }
 #elifdef SHNG_ARCH_ARM32
-    // The ARM32 call-site engine arrives in a later step; creation fails cleanly until then.
+    namespace {
+        using arm32::k_a32_size;
+
+        /// The A32 condition field of the unconditional space, where BLX imm lives.
+        constexpr std::uint32_t k_cond_none = 0xF;
+
+        /// A32 BL<c> or BLX imm, or T32 BL or BLX imm: the only call sites.
+        auto is_call_site(const decode::insn &i) -> bool {
+            if (i.length != k_a32_size) {
+                return false;
+            }
+            if (!i.thumb) {
+                const bool bl  = (i.raw & 0x0F00'0000U) == 0x0B00'0000U &&
+                                 i.raw >> 28 != k_cond_none;
+                const bool blx = (i.raw & 0xFE00'0000U) == 0xFA00'0000U;
+                return bl || blx;
+            }
+            const std::uint32_t hw1 = i.raw & 0xFFFFU;
+            const std::uint32_t hw2 = i.raw >> 16;
+            return (hw1 & 0xF800U) == 0xF000U &&
+                   ((hw2 & 0xD000U) == 0xD000U || (hw2 & 0xD001U) == 0xC000U);
+        }
+
+        /// The site `i` re-encoded to call `to`, whose bit 0 is the callee's state: BL when the
+        /// states match, else BLX imm, and an A32 BL keeps its condition.
+        /// errc::ip_relative_out_of_range when no such instruction reaches `to`, and for a
+        /// conditional A32 site calling Thumb code, since BLX imm has no condition.
+        auto retarget(const decode::insn &i, std::uintptr_t to)
+            -> std::expected<std::uint32_t, error> {
+            const bool to_thumb = (to & 1U) != 0;
+            auto       w = arm32::encode_bl(i.address, to & ~std::uintptr_t {1}, i.thumb, to_thumb);
+            if (!w || i.thumb) {
+                return w;
+            }
+            const std::uint32_t cond = i.raw >> 28;
+            if (cond == k_cond_none || cond == arm32::k_cond_al) {
+                return w;
+            }
+            if (to_thumb) {
+                return make_error(errc::ip_relative_out_of_range, i.address);
+            }
+            return (*w & 0x0FFF'FFFFU) | (cond << 28);
+        }
+
+        void set_word(call_site_plan &p, std::uint32_t word) {
+            std::memcpy(p.new_disp.data(), &word, sizeof(word));
+        }
+    } // namespace
+
     auto analyze_call_site(std::uintptr_t site) -> std::expected<decode::insn, error> {
-        return make_error(errc::unsupported_instruction, site);
+        // Bit 0 selects T32; the instruction starts at the address without it.
+        const std::uintptr_t at = site & ~std::uintptr_t {1};
+        if (at == 0 || ((site & 1U) == 0 && at % k_a32_size != 0)) {
+            return make_error(errc::invalid_argument, site);
+        }
+        std::array<std::uint8_t, k_a32_size> window {};
+        if (readable(at, window.size()) != window.size()) {
+            return make_error(errc::invalid_argument, site);
+        }
+        std::memcpy(window.data(), reinterpret_cast<const void *>(at), window.size());
+
+        auto dec = decode::decoder::open(decode::isa_for(site));
+        if (!dec) {
+            return std::unexpected {dec.error()};
+        }
+        auto i = dec->decode(at, window);
+        if (!i) {
+            return std::unexpected {i.error()};
+        }
+        if (!is_call_site(*i)) {
+            return make_error(errc::invalid_argument, site);
+        }
+        return i;
     }
 
-    auto plan_call_site(const decode::insn &i, std::uintptr_t, const alloc::allocation *)
-        -> std::expected<call_site_plan, error> {
-        return make_error(errc::unsupported_instruction, i.address);
+    auto plan_call_site(const decode::insn      &i,
+                        std::uintptr_t           destination,
+                        const alloc::allocation *thunk) -> std::expected<call_site_plan, error> {
+        // Bit 0 clear selects A32, which is word-aligned code.
+        if (destination == 0 || (destination & 3U) == 2U || !is_call_site(i)) {
+            return make_error(errc::invalid_argument, i.address);
+        }
+        call_site_plan p {.site         = i.address,
+                          .disp_address = i.address,
+                          .disp_size    = k_a32_size,
+                          .old_target   = i.target};
+        std::memcpy(p.old_disp.data(), i.bytes.data(), k_a32_size);
+
+        if (const auto w = retarget(i, destination)) {
+            set_word(p, *w);
+            return p;
+        }
+        if (thunk == nullptr || thunk->exec == 0) {
+            return make_error(errc::ip_relative_out_of_range, i.address);
+        }
+        // The literal at +4 is retargeted with one aligned 4-byte store, and a T32 LDR.W pc at a
+        // 4-aligned thunk needs no leading NOP.
+        if (thunk->exec % sizeof(std::uint32_t) != 0 || thunk->write % sizeof(std::uint32_t) != 0) {
+            return make_error(errc::invalid_argument, thunk->exec);
+        }
+        if (thunk->size < call_site_thunk_size) {
+            return make_error(errc::not_enough_space, thunk->exec);
+        }
+        // The thunk runs in the site's state, so the site keeps its form: BL, with an A32
+        // condition.
+        const auto w = retarget(i, thunk->exec | (i.thumb ? 1U : 0U));
+        if (!w) {
+            return make_error(errc::ip_relative_out_of_range, i.address);
+        }
+        static_assert(arm32::abs_jump_size(0, false) == call_site_thunk_size &&
+                      arm32::abs_jump_size(0, true) == call_site_thunk_size);
+        const arm32::abs_jump jump = arm32::encode_abs_jump(thunk->exec, destination, i.thumb);
+        std::ranges::copy(std::span {jump.bytes}.first(jump.size), p.thunk.begin());
+        p.thunk_size  = jump.size;
+        p.needs_thunk = true;
+        set_word(p, *w);
+        return p;
     }
 #else
 #    error "safetyhook-ng: no call-site engine for this architecture"

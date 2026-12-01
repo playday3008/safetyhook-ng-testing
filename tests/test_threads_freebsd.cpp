@@ -208,7 +208,7 @@ TEST_CASE("ip inside stolen bytes is moved to trampoline", "[threads]") {
     std::atomic<int>      result {0};
     std::thread           worker([&] {
         entered.store(true);
-        result.store(call_spin(code.as<spin_fn>(), &flag));
+        result.store(call_spin(short_code_entry<spin_fn>(code.address()), &flag));
     });
     wait_for([&] { return entered.load(); });
     // Long enough that the worker sits in the loop when it is frozen.
@@ -217,8 +217,8 @@ TEST_CASE("ip inside stolen bytes is moved to trampoline", "[threads]") {
     options o;
     // The absolute form on ARM64 clobbers x16, which k_spin leaves dead.
     o.allow_scratch_clobber = true;
-    auto h                  = hook_t::create(code.as<spin_fn>(), &spin_seven, o);
-    flag                    = 1;
+    auto h = hook_t::create(short_code_entry<spin_fn>(code.address()), &spin_seven, o);
+    flag   = 1;
     worker.join();
 
     REQUIRE(h.has_value());
@@ -486,7 +486,8 @@ TEST_CASE("signal_stop freeze failure is not retried with the next form", "[thre
     options       o;
     o.freeze_timeout_ms     = timeout_ms;
     o.allow_scratch_clobber = true;
-    const auto short_hook   = retry_hook::create(short_code.as<int()>(), &seven, o);
+    const auto short_hook =
+        retry_hook::create(short_code_entry<int()>(short_code.address()), &seven, o);
     // Every form analyses on the long target, so a retry would freeze once per form.
     const auto start     = std::chrono::steady_clock::now();
     const auto long_hook = retry_hook::create(long_code.as<int()>(), &seven, o);
@@ -501,7 +502,7 @@ TEST_CASE("signal_stop freeze failure is not retried with the next form", "[thre
     CHECK(long_hook.error().attempt_count == 0);
     // One freeze takes just under the timeout; two take just under twice it.
     CHECK(elapsed < std::chrono::milliseconds {timeout_ms * 3 / 2});
-    CHECK(short_code.as<int()>()() == 43);
+    CHECK(short_code_entry<int()>(short_code.address())() == 43);
     CHECK(long_code.as<int()>()() == 43);
 }
 

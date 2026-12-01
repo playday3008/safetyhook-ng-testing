@@ -32,9 +32,6 @@
 #include "support/code_buffer.hpp"
 #include "support/sample_code.hpp"
 
-// ARM32 cannot create these hooks until the call-site engine lands.
-#ifndef SHNG_ARCH_ARM32
-
 namespace {
     using namespace shng;
 
@@ -138,17 +135,17 @@ namespace {
 
     /// `mov eax, 1; ret`, `mov eax, 2; ret` and `mov eax, 3; ret` (ARM64: `mov w0, #n; ret`,
     /// RV64: `li a0, n; ret`), placed after the caller in every buffer.
-#    ifdef SHNG_ARCH_RV64
+#ifdef SHNG_ARCH_RV64
     constexpr std::size_t k_f_off = 32;
     constexpr std::size_t k_g_off = 40;
     constexpr std::size_t k_h_off = 48;
-#    else
+#else
     constexpr std::size_t k_f_off = 16;
     constexpr std::size_t k_g_off = 24;
     constexpr std::size_t k_h_off = 32;
-#    endif
+#endif
     constexpr std::size_t k_code_size = k_h_off + 8;
-#    ifdef SHNG_ARCH_ARM64
+#ifdef SHNG_ARCH_ARM64
     constexpr auto k_ret1 = test::a64<2>({0x5280'0020, 0xD65F'03C0});
     constexpr auto k_ret2 = test::a64<2>({0x5280'0040, 0xD65F'03C0});
     constexpr auto k_ret3 = test::a64<2>({0x5280'0060, 0xD65F'03C0});
@@ -164,7 +161,7 @@ namespace {
     constexpr std::size_t k_disp_off    = 0;
     /// brk #0
     constexpr auto k_fill = test::a64<1>({0xD420'0000});
-#    elifdef SHNG_ARCH_RV64
+#elifdef SHNG_ARCH_RV64
     constexpr auto k_ret1 = test::words<2>({0x0010'0513, 0x0000'8067});
     constexpr auto k_ret2 = test::words<2>({0x0020'0513, 0x0000'8067});
     constexpr auto k_ret3 = test::words<2>({0x0030'0513, 0x0000'8067});
@@ -200,25 +197,80 @@ namespace {
         std::memcpy(&w, reinterpret_cast<const void *>(a), sizeof(w));
         return w;
     }
-#    else
+#elifdef SHNG_ARCH_ARM32
+    // A32 mov r0, #n; bx lr. The generic tests call A32 code; the ARM32 tests at the end cover
+    // T32 sites and callees.
+    constexpr auto k_ret1 = test::words<2>({0xE3A0'0001, 0xE12F'FF1E});
+    constexpr auto k_ret2 = test::words<2>({0xE3A0'0002, 0xE12F'FF1E});
+    constexpr auto k_ret3 = test::words<2>({0xE3A0'0003, 0xE12F'FF1E});
+
+    // The caller saves its link register across the BL: push {r4, lr}, then pop {r4, pc}.
+    constexpr auto          k_prologue = test::words<1>({0xE92D'4010});
+    constexpr auto          k_tail     = test::words<1>({0xE8BD'8010});
+    constexpr std::uint32_t k_call_op  = 0xEB00'0000; // BL
+    /// The whole instruction word is the displacement.
+    constexpr std::size_t k_branch_size = 4;
+    constexpr std::size_t k_disp_off    = 0;
+    /// udf #0
+    constexpr auto k_fill = test::words<1>({0xE7F0'00F0});
+
+    auto word_at(std::uintptr_t a) -> std::uint32_t {
+        std::uint32_t w {};
+        std::memcpy(&w, reinterpret_cast<const void *>(a), sizeof(w));
+        return w;
+    }
+
+    auto sext(std::uint32_t v, unsigned bits) -> std::int64_t {
+        const std::uint32_t sign = std::uint32_t {1} << (bits - 1);
+        return static_cast<std::int64_t>(v ^ sign) - static_cast<std::int64_t>(sign);
+    }
+
+    /// Where the call at `site` goes, with bit 0 set for a Thumb callee: an A32 BL<c> or
+    /// BLX imm, or with `thumb` a T32 BL or BLX imm. Decoded here independently of the library.
+    auto call_target(std::uintptr_t site, bool thumb) -> std::uintptr_t {
+        const std::uint32_t w = word_at(site);
+        if (!thumb) {
+            const std::int64_t imm = sext(w & 0xFF'FFFFU, 24) * 4;
+            if ((w >> 28) == 0xFU) {
+                REQUIRE((w & 0xFE00'0000U) == 0xFA00'0000U);
+                return (site + 8 + static_cast<std::uintptr_t>(imm + (((w >> 24) & 1U) * 2))) | 1U;
+            }
+            REQUIRE((w & 0x0F00'0000U) == 0x0B00'0000U);
+            return site + 8 + static_cast<std::uintptr_t>(imm);
+        }
+        const std::uint32_t h1 = w & 0xFFFFU;
+        const std::uint32_t h2 = w >> 16;
+        REQUIRE((h1 & 0xF800U) == 0xF000U);
+        const std::uint32_t s   = (h1 >> 10) & 1U;
+        const std::uint32_t i1  = ~(((h2 >> 13) & 1U) ^ s) & 1U;
+        const std::uint32_t i2  = ~(((h2 >> 11) & 1U) ^ s) & 1U;
+        const std::uint32_t imm = (s << 24) | (i1 << 23) | (i2 << 22) | ((h1 & 0x3FFU) << 12) |
+                                  ((h2 & 0x7FFU) << 1);
+        if ((h2 & 0xD000U) == 0xD000U) {
+            return (site + 4 + static_cast<std::uintptr_t>(sext(imm, 25))) | 1U;
+        }
+        REQUIRE((h2 & 0xD001U) == 0xC000U);
+        return ((site + 4) & ~std::uintptr_t {3}) + static_cast<std::uintptr_t>(sext(imm, 25));
+    }
+#else
     constexpr std::array<std::uint8_t, 6> k_ret1 {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
     constexpr std::array<std::uint8_t, 6> k_ret2 {0xB8, 0x02, 0x00, 0x00, 0x00, 0xC3};
     constexpr std::array<std::uint8_t, 6> k_ret3 {0xB8, 0x03, 0x00, 0x00, 0x00, 0xC3};
 
     // The caller keeps the stack aligned across its call, as the ABI expects at f's entry.
-#        ifdef SHNG_ARCH_X64
+#    ifdef SHNG_ARCH_X64
     constexpr std::array<std::uint8_t, 4> k_prologue {0x48, 0x83, 0xEC, 0x08};   // sub rsp, 8
     constexpr std::array<std::uint8_t, 5> k_tail {0x48, 0x83, 0xC4, 0x08, 0xC3}; // add rsp, 8; ret
-#        else
+#    else
     constexpr std::array<std::uint8_t, 3> k_prologue {0x83, 0xEC, 0x0C};   // sub esp, 12
     constexpr std::array<std::uint8_t, 4> k_tail {0x83, 0xC4, 0x0C, 0xC3}; // add esp, 12; ret
-#        endif
+#    endif
     constexpr std::uint32_t               k_call_op     = 0xE8;
     constexpr std::uint32_t               k_jmp_op      = 0xE9;
     constexpr std::size_t                 k_branch_size = 5;
     constexpr std::size_t                 k_disp_off    = 1;
     constexpr std::array<std::uint8_t, 1> k_fill {0xCC};
-#    endif
+#endif
 
     /// Code buffer whose entry runs `head`, then `opcode rel32` (ARM64: B or BL imm26; RV64:
     /// JAL ra, or AUIPC ra; JALR ra for k_pair_op) to f, then `tail`.
@@ -231,10 +283,14 @@ namespace {
         }
         std::ranges::copy(head, code.begin());
         const std::size_t site = head.size();
-#    ifdef SHNG_ARCH_ARM64
+#ifdef SHNG_ARCH_ARM64
         const std::uint32_t word = opcode | static_cast<std::uint32_t>((k_f_off - site) / 4);
         std::ranges::copy(test::a64<1>({word}), code.begin() + static_cast<std::ptrdiff_t>(site));
-#    elifdef SHNG_ARCH_RV64
+#elifdef SHNG_ARCH_ARM32
+        const auto delta = static_cast<std::uint32_t>(k_f_off - site - 8);
+        std::ranges::copy(test::words<1>({opcode | ((delta >> 2) & 0xFF'FFFFU)}),
+                          code.begin() + static_cast<std::ptrdiff_t>(site));
+#elifdef SHNG_ARCH_RV64
         const auto delta = static_cast<std::int64_t>(k_f_off - site);
         if (opcode == k_pair_op) {
             // jalr ra, delta(ra)
@@ -246,20 +302,20 @@ namespace {
             std::ranges::copy(test::words<1>({jal_word((opcode >> 7) & 0x1FU, delta)}),
                               code.begin() + static_cast<std::ptrdiff_t>(site));
         }
-#    else
+#else
         code[site]     = static_cast<std::uint8_t>(opcode);
         const auto rel = static_cast<std::int32_t>(static_cast<std::ptrdiff_t>(k_f_off) -
                                                    static_cast<std::ptrdiff_t>(site + 5));
         std::memcpy(&code[site + 1], &rel, sizeof(rel));
-#    endif
-#    ifdef SHNG_ARCH_RV64
+#endif
+#ifdef SHNG_ARCH_RV64
         if (opcode != k_pair_op) {
             std::ranges::copy(tail,
                               code.begin() + static_cast<std::ptrdiff_t>(site + k_branch_size));
         }
-#    else
+#else
         std::ranges::copy(tail, code.begin() + static_cast<std::ptrdiff_t>(site + k_branch_size));
-#    endif
+#endif
         std::ranges::copy(k_ret1, code.begin() + k_f_off);
         std::ranges::copy(k_ret2, code.begin() + k_g_off);
         std::ranges::copy(k_ret3, code.begin() + k_h_off);
@@ -272,22 +328,22 @@ namespace {
         return make_branch(k_call_op, k_prologue, k_tail);
     }
 
-#    ifdef SHNG_ARCH_RV64
+#ifdef SHNG_ARCH_RV64
     /// `addi sp; sd ra; auipc ra; jalr ra; ld ra; addi sp; ret`, with the pair at prologue
     /// size.
     auto make_pair() -> test::code_buffer {
         return make_branch(k_pair_op, k_prologue, k_tail);
     }
-#    else
+#elif !defined(SHNG_ARCH_ARM32)
     /// `jmp f` (ARM64: `b f`) at offset 0.
     auto make_jmp() -> test::code_buffer {
         return make_branch(k_jmp_op, {}, {});
     }
-#    endif
+#endif
 
     /// Where the branch at `site` goes now.
     auto branch_target(std::uintptr_t site) -> std::uintptr_t {
-#    ifdef SHNG_ARCH_ARM64
+#ifdef SHNG_ARCH_ARM64
         std::uint32_t w {};
         std::memcpy(&w, reinterpret_cast<const void *>(site), sizeof(w));
         auto imm = static_cast<std::int64_t>(w & 0x03FF'FFFFU);
@@ -295,7 +351,7 @@ namespace {
             imm -= 0x0400'0000;
         }
         return site + static_cast<std::uintptr_t>(imm * 4);
-#    elifdef SHNG_ARCH_RV64
+#elifdef SHNG_ARCH_RV64
         const std::uint32_t w = word_at(site);
         if ((w & 0x7FU) == 0x6FU) {
             const std::uint32_t imm = (((w >> 31) & 1U) << 20) | (((w >> 21) & 0x3FFU) << 1) |
@@ -308,11 +364,13 @@ namespace {
         const std::int64_t hi = sext(w & 0xFFFF'F000U, 32);
         const std::int64_t lo = sext(j >> 20, 12);
         return site + static_cast<std::uintptr_t>(hi + lo);
-#    else
+#elifdef SHNG_ARCH_ARM32
+        return call_target(site, false);
+#else
         std::int32_t disp {};
         std::memcpy(&disp, reinterpret_cast<const void *>(site + 1), sizeof(disp));
         return site + 5 + static_cast<std::uintptr_t>(std::intptr_t {disp});
-#    endif
+#endif
     }
 
     /// True if `maps` holds exactly the given entries, in any order.
@@ -340,7 +398,7 @@ namespace {
         return 8;
     }
 
-#    if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
     auto frees() -> std::ptrdiff_t {
         return std::ranges::count(record::events, event::free);
     }
@@ -372,7 +430,7 @@ namespace {
         }
         return far;
     }
-#    endif
+#endif
 } // namespace
 
 TEST_CASE("call rel32 redirect") {
@@ -419,7 +477,7 @@ TEST_CASE("call rel32 redirect") {
     CHECK(maps_are(record::maps[1], {{.from = site, .to = site}}));
 }
 
-#    ifndef SHNG_ARCH_RV64
+#if !defined(SHNG_ARCH_RV64) && !defined(SHNG_ARCH_ARM32)
 TEST_CASE("jmp rel32 redirect") {
     auto buf = make_jmp();
     REQUIRE(buf.address() != 0);
@@ -453,7 +511,7 @@ TEST_CASE("jmp rel32 redirect") {
     CHECK(entry() == 1);
     CHECK(bytes_at(buf.address(), k_branch_size) == before);
 }
-#    else
+#elifdef SHNG_ARCH_RV64
 // Catch2's assertion macros count as branches.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_CASE("RV64 call site AUIPC ra; JALR ra pair redirect") {
@@ -505,9 +563,9 @@ TEST_CASE("RV64 call site AUIPC ra; JALR ra pair redirect") {
     CHECK(entry() == 1);
     CHECK(bytes_at(site, k_pair_size) == before);
 }
-#    endif
+#endif
 
-#    if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
 TEST_CASE("far destination uses a thunk") {
     auto buf = make_call();
     REQUIRE(buf.address() != 0);
@@ -539,16 +597,16 @@ TEST_CASE("far destination uses a thunk") {
         }
         return out;
     };
-#        ifdef SHNG_ARCH_ARM64
+#    ifdef SHNG_ARCH_ARM64
     // ldr x16, #8; br x16
     std::vector<std::uint8_t> head {0x50, 0x00, 0x00, 0x58, 0x00, 0x02, 0x1F, 0xD6};
-#        elifdef SHNG_ARCH_RV64
+#    elifdef SHNG_ARCH_RV64
     // auipc t1, 0; ld t1, 16(t1); jr t1; nop
     const auto thunk_words = test::words<4>({0x0000'0317, 0x0103'3303, 0x0003'0067, 0x0000'0013});
     std::vector<std::uint8_t> head {thunk_words.begin(), thunk_words.end()};
-#        else
+#    else
     std::vector<std::uint8_t> head {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};
-#        endif
+#    endif
     std::vector<std::uint8_t> expect = head;
     std::ranges::copy(quad(far), std::back_inserter(expect));
     CHECK(bytes_at(thunk, expect.size()) == expect);
@@ -564,13 +622,13 @@ TEST_CASE("far destination uses a thunk") {
     CHECK(record::events == std::vector {event::freeze, event::thaw});
     REQUIRE(record::maps.size() == 1);
     const auto old = reinterpret_cast<std::uintptr_t>(f);
-#        ifdef SHNG_ARCH_ARM64
+#    ifdef SHNG_ARCH_ARM64
     CHECK(maps_are(
         record::maps[0],
         {{.from = site, .to = site}, {.from = thunk, .to = old}, {.from = thunk + 4, .to = old}}));
     expect = head;
     std::ranges::copy(quad(old), std::back_inserter(expect));
-#        elifdef SHNG_ARCH_RV64
+#    elifdef SHNG_ARCH_RV64
     CHECK(maps_are(record::maps[0],
                    {{.from = site, .to = site},
                     {.from = thunk, .to = old},
@@ -578,9 +636,9 @@ TEST_CASE("far destination uses a thunk") {
                     {.from = thunk + 8, .to = old}}));
     expect = head;
     std::ranges::copy(quad(old), std::back_inserter(expect));
-#        else
+#    else
     CHECK(maps_are(record::maps[0], {{.from = site, .to = site}, {.from = thunk, .to = old}}));
-#        endif
+#    endif
     CHECK(bytes_at(thunk, expect.size()) == expect);
 
     os::free(far, os::info().page_size);
@@ -647,11 +705,11 @@ TEST_CASE("stacked call-site hooks keep the earlier hook's thunk") {
 
         // A finds B's displacement at the site and leaves it; B still calls through A's thunk,
         // which on ARM64 and RV64 now forwards to the original.
-#        if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
+#    if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
         constexpr int k_through_thunk = 1;
-#        else
+#    else
         constexpr int k_through_thunk = 2;
-#        endif
+#    endif
         record::unpatches = 0;
         a->reset();
         CHECK(entry() == 3);
@@ -666,7 +724,7 @@ TEST_CASE("stacked call-site hooks keep the earlier hook's thunk") {
 
     os::free(far, os::info().page_size);
 }
-#    endif
+#endif
 
 // Catch2's assertion macros count as branches.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -742,15 +800,18 @@ TEST_CASE("call site hook takes noexcept and variadic signatures") {
 }
 
 TEST_CASE("non-branch site rejected") {
-#    ifdef SHNG_ARCH_ARM64
+#ifdef SHNG_ARCH_ARM64
     // mov w0, #42; ret
     constexpr auto code = test::a64<2>({0x5280'0540, 0xD65F'03C0});
-#    elifdef SHNG_ARCH_RV64
+#elifdef SHNG_ARCH_RV64
     // li a0, 42; ret
     constexpr auto code = test::words<2>({0x02A0'0513, 0x0000'8067});
-#    else
+#elifdef SHNG_ARCH_ARM32
+    // mov r0, #42; bx lr
+    constexpr auto code = test::words<2>({0xE3A0'002A, 0xE12F'FF1E});
+#else
     constexpr std::array<std::uint8_t, 6> code {0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3};
-#    endif
+#endif
     auto buf = test::make_code(code);
     REQUIRE(buf.address() != 0);
     record::clear();
@@ -761,7 +822,7 @@ TEST_CASE("non-branch site rejected") {
     CHECK(record::events.empty());
 }
 
-#    ifdef SHNG_ARCH_ARM64
+#ifdef SHNG_ARCH_ARM64
 TEST_CASE("conditional branch and unaligned sites rejected") {
     // b.eq #8; ret; ret
     constexpr auto code = test::a64<3>({0x5400'0040, 0xD65F'03C0, 0xD65F'03C0});
@@ -796,7 +857,7 @@ TEST_CASE("misaligned destination rejected without allocating") {
     CHECK(bytes_at(site, k_branch_size) == before);
     CHECK(buf.as<int()>()() == 1);
 }
-#    elifdef SHNG_ARCH_RV64
+#elifdef SHNG_ARCH_RV64
 TEST_CASE("RV64 call site far AUIPC ra; JALR ra pair uses a thunk") {
     auto buf = make_pair();
     REQUIRE(buf.address() != 0);
@@ -966,7 +1027,372 @@ TEST_CASE("RV64 call site JAL ra beyond 1 MiB goes through a thunk in JAL reach"
     hook->reset();
     CHECK(entry() == 1);
 }
-#    else
+#elifdef SHNG_ARCH_ARM32
+namespace {
+    constexpr std::uint32_t k_cond_eq = 0x0;
+    constexpr std::uint32_t k_cond_al = 0xE;
+    /// The A32 unconditional space, where BLX imm lives.
+    constexpr std::uint32_t k_cond_none = 0xF;
+
+    // Callees of the ARM32 call-site buffer: mov r0, #n; bx lr in A32 and movs r0, #n; bx lr in
+    // T32.
+    constexpr std::size_t k_f1a       = 0x80;
+    constexpr std::size_t k_g2a       = 0x88;
+    constexpr std::size_t k_f1t       = 0x90;
+    constexpr std::size_t k_g2t       = 0x94;
+    constexpr std::size_t k_calls_end = 0xA0;
+
+    /// One caller in the ARM32 call-site buffer: `push {r4, lr}`, the call at `site` (A32 after
+    /// `cmp r0, r0` when `cond` is EQ; T32 after a `nop` when the site is 4-aligned), then
+    /// `pop {r4, pc}`.
+    struct arm32_site {
+        std::size_t   entry;
+        std::size_t   site;
+        bool          thumb;
+        bool          to_thumb;
+        std::uint32_t cond;
+    };
+
+    constexpr std::array<arm32_site, 7> k_arm32_sites {{
+        {.entry = 0x00, .site = 0x04, .thumb = false, .to_thumb = false, .cond = k_cond_al},
+        {.entry = 0x10, .site = 0x14, .thumb = false, .to_thumb = true, .cond = k_cond_none},
+        {.entry = 0x20, .site = 0x28, .thumb = false, .to_thumb = false, .cond = k_cond_eq},
+        {.entry = 0x30, .site = 0x34, .thumb = true, .to_thumb = true, .cond = k_cond_al},
+        {.entry = 0x40, .site = 0x42, .thumb = true, .to_thumb = true, .cond = k_cond_al},
+        {.entry = 0x50, .site = 0x54, .thumb = true, .to_thumb = false, .cond = k_cond_al},
+        {.entry = 0x60, .site = 0x62, .thumb = true, .to_thumb = false, .cond = k_cond_al},
+    }};
+
+    // Encoded here independently of the library; `from` and `to` are code addresses.
+    auto a32_bl_word(std::uintptr_t from, std::uintptr_t to, std::uint32_t cond) -> std::uint32_t {
+        const auto d = static_cast<std::uint32_t>(to - from - 8);
+        return (cond << 28) | 0x0B00'0000U | ((d >> 2) & 0xFF'FFFFU);
+    }
+
+    auto a32_blx_word(std::uintptr_t from, std::uintptr_t to) -> std::uint32_t {
+        const auto d = static_cast<std::uint32_t>(to - from - 8);
+        return 0xFA00'0000U | (((d >> 1) & 1U) << 24) | ((d >> 2) & 0xFF'FFFFU);
+    }
+
+    /// T32 BL, or BLX imm with `blx`, as the first halfword in bits 15:0.
+    auto t32_call_word(std::uintptr_t from, std::uintptr_t to, bool blx) -> std::uint32_t {
+        const std::uintptr_t base = blx ? ((from + 4) & ~std::uintptr_t {3}) : from + 4;
+        const auto           d    = static_cast<std::uint32_t>(to - base);
+        const std::uint32_t  s    = (d >> 24) & 1U;
+        const std::uint32_t  j1   = (~((d >> 23) & 1U) ^ s) & 1U;
+        const std::uint32_t  j2   = (~((d >> 22) & 1U) ^ s) & 1U;
+        const std::uint32_t  h1   = 0xF000U | (s << 10) | ((d >> 12) & 0x3FFU);
+        const std::uint32_t  h2   = (blx ? 0xC000U : 0xD000U) | (j1 << 13) | (j2 << 11) |
+                                    ((d >> 1) & 0x7FFU);
+        return h1 | (h2 << 16);
+    }
+
+    void put16(std::vector<std::uint8_t> &code, std::size_t at, std::uint32_t v) {
+        code.at(at)     = static_cast<std::uint8_t>(v);
+        code.at(at + 1) = static_cast<std::uint8_t>(v >> 8);
+    }
+
+    void put32(std::vector<std::uint8_t> &code, std::size_t at, std::uint32_t v) {
+        put16(code, at, v);
+        put16(code, at + 2, v >> 16);
+    }
+
+    /// The callers of k_arm32_sites and their callees, in both states.
+    auto make_arm32_calls() -> test::code_buffer {
+        std::vector<std::uint8_t> code(k_calls_end);
+        for (std::size_t i = 0; i < code.size(); i += 4) {
+            put32(code, i, 0xE7F0'00F0U); // udf #0
+        }
+        for (const auto &c : k_arm32_sites) {
+            const std::size_t callee = c.to_thumb ? k_f1t : k_f1a;
+            if (!c.thumb) {
+                put32(code, c.entry, 0xE92D'4010U); // push {r4, lr}
+                if (c.cond == k_cond_eq) {
+                    put32(code, c.entry + 4, 0xE150'0000U); // cmp r0, r0
+                }
+                put32(code,
+                      c.site,
+                      c.to_thumb ? a32_blx_word(c.site, callee)
+                                 : a32_bl_word(c.site, callee, c.cond));
+                put32(code, c.site + 4, 0xE8BD'8010U); // pop {r4, pc}
+            } else {
+                put16(code, c.entry, 0xB510U); // push {r4, lr}
+                if (c.site != c.entry + 2) {
+                    put16(code, c.entry + 2, 0xBF00U); // nop
+                }
+                put32(code, c.site, t32_call_word(c.site, callee, !c.to_thumb));
+                put16(code, c.site + 4, 0xBD10U); // pop {r4, pc}
+            }
+        }
+        put32(code, k_f1a, 0xE3A0'0001U);
+        put32(code, k_f1a + 4, 0xE12F'FF1EU);
+        put32(code, k_g2a, 0xE3A0'0002U);
+        put32(code, k_g2a + 4, 0xE12F'FF1EU);
+        put32(code, k_f1t, 0x4770'2001U);
+        put32(code, k_g2t, 0x4770'2002U);
+        return test::make_code(code);
+    }
+
+    auto thumb_bit(bool thumb) -> std::uintptr_t {
+        return thumb ? 1U : 0U;
+    }
+
+    /// The caller of `c` in `buf`, called in its own state.
+    auto arm32_entry(const test::code_buffer &buf, const arm32_site &c) -> fn_t {
+        return reinterpret_cast<fn_t>((buf.address() + c.entry) | thumb_bit(c.thumb));
+    }
+
+    /// Where the call of `c` in `buf` went before any hook.
+    auto arm32_old_target(const test::code_buffer &buf, const arm32_site &c) -> std::uintptr_t {
+        return c.to_thumb ? (buf.address() + k_f1t) | 1U : buf.address() + k_f1a;
+    }
+
+    auto hook_arm32(const test::code_buffer &buf, const arm32_site &c, std::uintptr_t destination)
+        -> std::expected<hook_t, error> {
+        return hook_t::create(reinterpret_cast<void *>((buf.address() + c.site) |
+                                                       thumb_bit(c.thumb)),
+                              reinterpret_cast<fn_t>(destination));
+    }
+
+    /// `LDR pc, [pc, #-4]` (A32) or `LDR.W pc, [pc, #0]` (T32), the thunk's first word.
+    auto thunk_load(bool thumb) -> std::uint32_t {
+        return thumb ? 0xF000'F8DFU : 0xE51F'F004U;
+    }
+
+    /// Beyond A32 (+/-32 MiB) and T32 (+/-16 MiB) BL reach.
+    constexpr std::uintptr_t k_beyond_bl = std::uintptr_t {64} << 20;
+} // namespace
+
+// Catch2's assertion macros count as branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("ARM32 BL and BLX imm sites redirect in place in both states") {
+    for (const auto &c : k_arm32_sites) {
+        for (const bool to_thumb : {false, true}) {
+            // A32 BLX imm has no condition: that pair goes through a thunk, tested below.
+            if (c.cond == k_cond_eq && to_thumb) {
+                continue;
+            }
+            CAPTURE(c.site, to_thumb);
+            auto buf = make_arm32_calls();
+            REQUIRE(buf.address() != 0);
+            const auto           entry  = arm32_entry(buf, c);
+            const std::uintptr_t site   = buf.address() + c.site;
+            const std::uintptr_t g      = to_thumb ? (buf.address() + k_g2t) | 1U
+                                                   : buf.address() + k_g2a;
+            const auto           before = bytes_at(site, 4);
+            REQUIRE(entry() == 1);
+
+            record::clear();
+            auto hook = hook_arm32(buf, c, g);
+            REQUIRE(hook.has_value());
+            CHECK(entry() == 2);
+            CHECK(reinterpret_cast<std::uintptr_t>(hook->original()) == arm32_old_target(buf, c));
+            CHECK(hook->original()() == 1);
+            CHECK(hook->site() == (site | thumb_bit(c.thumb)));
+            // BL to the destination's state, else BLX imm; nothing allocated.
+            CHECK(call_target(site, c.thumb) == g);
+            CHECK(record::events == std::vector {event::freeze, event::thaw});
+            REQUIRE(record::maps.size() == 1);
+            CHECK(maps_are(record::maps[0], {{.from = site, .to = site}}));
+            CHECK(record::address == site);
+            if (!c.thumb && !to_thumb) {
+                // An A32 BL keeps its condition; a BLX imm site becomes BL AL.
+                CHECK(word_at(site) >> 28 == (c.cond == k_cond_none ? k_cond_al : c.cond));
+            }
+
+            hook->reset();
+            CHECK(entry() == 1);
+            CHECK(bytes_at(site, 4) == before);
+        }
+    }
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("ARM32 conditional A32 BL to Thumb code goes through a thunk") {
+    const auto &c   = k_arm32_sites[2];
+    auto        buf = make_arm32_calls();
+    REQUIRE(buf.address() != 0);
+    REQUIRE(c.cond == k_cond_eq);
+    const auto           entry  = arm32_entry(buf, c);
+    const std::uintptr_t site   = buf.address() + c.site;
+    const std::uintptr_t g      = (buf.address() + k_g2t) | 1U;
+    const auto           before = bytes_at(site, 4);
+
+    record::clear();
+    auto hook = hook_arm32(buf, c, g);
+    REQUIRE(hook.has_value());
+    CHECK(entry() == 2);
+    CHECK(record::events == std::vector {event::allocate, event::freeze, event::thaw});
+    // BLEQ to an A32 thunk that loads the destination into pc, which interworks.
+    const std::uintptr_t thunk = call_target(site, false);
+    CHECK(thunk == record::last_alloc.exec);
+    CHECK(word_at(site) >> 28 == k_cond_eq);
+    CHECK(word_at(thunk) == thunk_load(false));
+    CHECK(word_at(thunk + 4) == g);
+
+    record::maps.clear();
+    hook->reset();
+    CHECK(entry() == 1);
+    CHECK(bytes_at(site, 4) == before);
+    // The old target is A32, as the thunk is, so a thread on the thunk continues there.
+    REQUIRE(record::maps.size() == 1);
+    CHECK(maps_are(record::maps[0],
+                   {{.from = site, .to = site}, {.from = thunk, .to = buf.address() + k_f1a}}));
+    CHECK(word_at(thunk + 4) == buf.address() + k_f1a);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("ARM32 far destination goes through a thunk in the site's state") {
+    auto buf = make_arm32_calls();
+    REQUIRE(buf.address() != 0);
+    // A32 mov r0, #2; bx lr at +0, T32 movs r0, #2; bx lr at +8.
+    constexpr auto far_code = test::words<3>({0xE3A0'0002, 0xE12F'FF1E, 0x4770'2002});
+    const auto     far      = test::make_code_away(buf.address(), k_beyond_bl, far_code);
+    if (far.address() == 0) {
+        SKIP("no page could be mapped 64 to 128 MiB from the call sites");
+    }
+
+    for (const auto &c : k_arm32_sites) {
+        for (const bool to_thumb : {false, true}) {
+            CAPTURE(c.site, to_thumb);
+            const auto           entry  = arm32_entry(buf, c);
+            const std::uintptr_t site   = buf.address() + c.site;
+            const std::uintptr_t g      = to_thumb ? (far.address() + 8) | 1U : far.address();
+            const auto           before = bytes_at(site, 4);
+
+            record::clear();
+            auto hook = hook_arm32(buf, c, g);
+            REQUIRE(hook.has_value());
+            CHECK(entry() == 2);
+            CHECK(hook->original()() == 1);
+            CHECK(record::events == std::vector {event::allocate, event::freeze, event::thaw});
+            // BL (keeping an A32 condition) to a thunk in the site's state, its literal word
+            // 4-aligned.
+            const std::uintptr_t thunk = record::last_alloc.exec;
+            CHECK(thunk % 4 == 0);
+            CHECK(call_target(site, c.thumb) == (thunk | thumb_bit(c.thumb)));
+            if (!c.thumb) {
+                CHECK(word_at(site) >> 28 == (c.cond == k_cond_none ? k_cond_al : c.cond));
+            }
+            CHECK(word_at(thunk) == thunk_load(c.thumb));
+            CHECK(word_at(thunk + 4) == g);
+
+            // Reset retargets the published thunk to the old target, with its state bit. A
+            // thread on the thunk goes to an old target in the thunk's state and is otherwise
+            // left to run the thunk's interworking load.
+            record::maps.clear();
+            hook->reset();
+            CHECK(entry() == 1);
+            CHECK(bytes_at(site, 4) == before);
+            REQUIRE(record::maps.size() == 1);
+            const std::uintptr_t old = arm32_old_target(buf, c);
+            if (c.thumb == c.to_thumb) {
+                CHECK(maps_are(record::maps[0],
+                               {{.from = site, .to = site},
+                                {.from = thunk, .to = old & ~std::uintptr_t {1}}}));
+            } else {
+                CHECK(maps_are(record::maps[0], {{.from = site, .to = site}}));
+            }
+            CHECK(word_at(thunk + 4) == old);
+        }
+    }
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("ARM32 disable over foreign bytes at the site sends no thread there") {
+    auto buf = make_arm32_calls();
+    REQUIRE(buf.address() != 0);
+    // A32 mov r0, #2; bx lr.
+    constexpr auto far_code = test::words<2>({0xE3A0'0002, 0xE12F'FF1E});
+    const auto     far      = test::make_code_away(buf.address(), k_beyond_bl, far_code);
+    if (far.address() == 0) {
+        SKIP("no page could be mapped 64 to 128 MiB from the call sites");
+    }
+
+    for (const auto &c : k_arm32_sites) {
+        CAPTURE(c.site);
+        const std::uintptr_t site   = buf.address() + c.site;
+        const auto           before = bytes_at(site, 4);
+        auto                 hook   = hook_arm32(buf, c, far.address());
+        REQUIRE(hook.has_value());
+        const std::uintptr_t thunk = record::last_alloc.exec;
+
+        // Another hook's patch now sits at the site; nothing runs these bytes here.
+        const std::vector<std::uint8_t> foreign {0xF0, 0x00, 0xF0, 0xE7};
+        std::memcpy(reinterpret_cast<void *>(site), foreign.data(), foreign.size());
+        os::flush_icache(site, foreign.size());
+
+        record::clear();
+        REQUIRE(hook->disable().has_value());
+        CHECK(record::unpatches == 0);
+        CHECK(bytes_at(site, 4) == foreign);
+        REQUIRE(record::maps.size() == 1);
+        // Only the site's own identity entry may lead to the site.
+        for (const auto &m : record::maps[0]) {
+            CHECK((m.to != site || m.from == site));
+        }
+        const std::uintptr_t old = arm32_old_target(buf, c);
+        if (c.thumb == c.to_thumb) {
+            CHECK(maps_are(record::maps[0],
+                           {{.from = site, .to = site},
+                            {.from = thunk, .to = old & ~std::uintptr_t {1}}}));
+        } else {
+            CHECK(maps_are(record::maps[0], {{.from = site, .to = site}}));
+        }
+
+        hook->reset();
+        std::memcpy(reinterpret_cast<void *>(site), before.data(), before.size());
+        os::flush_icache(site, before.size());
+        CHECK(arm32_entry(buf, c)() == 1);
+    }
+}
+
+TEST_CASE("ARM32 misaligned A32 destination rejected without allocating") {
+    auto buf = make_arm32_calls();
+    REQUIRE(buf.address() != 0);
+    // Bit 0 clear selects A32, which is word-aligned code: no BLX imm or LDR pc can reach a
+    // 2-mod-4 address in A32 state, near or far.
+    const std::uintptr_t near_odd = buf.address() + k_g2a + 2;
+    const std::uintptr_t far_odd  = buf.address() + k_beyond_bl + 2;
+    for (const auto &c : {k_arm32_sites[0], k_arm32_sites[5]}) {
+        const std::uintptr_t site   = buf.address() + c.site;
+        const auto           before = bytes_at(site, 4);
+        for (const std::uintptr_t dest : {near_odd, far_odd}) {
+            CAPTURE(c.site, dest);
+            record::clear();
+            auto hook = hook_arm32(buf, c, dest);
+            REQUIRE_FALSE(hook.has_value());
+            CHECK(hook.error().code == errc::invalid_argument);
+            CHECK(record::events.empty());
+        }
+        CHECK(bytes_at(site, 4) == before);
+        CHECK(arm32_entry(buf, c)() == 1);
+    }
+}
+
+TEST_CASE("ARM32 sites other than BL and BLX imm rejected") {
+    std::vector<std::uint8_t> code(32);
+    put32(code, 0x00, 0xEAFF'FFFEU); // b .
+    put32(code, 0x04, 0xE12F'FF33U); // blx r3
+    put32(code, 0x08, 0xEB00'0000U); // bl, entered at 0x0A below
+    put16(code, 0x10, 0x202AU);      // movs r0, #42
+    put32(code, 0x12, 0xB800'F000U); // b.w
+    put16(code, 0x16, 0x4770U);      // bx lr
+    auto buf = test::make_code(code);
+    REQUIRE(buf.address() != 0);
+    record::clear();
+    // A32 B, BLX register and a 2-mod-4 A32 address; T32 16-bit, B.W and BX.
+    for (const std::uintptr_t off : {0x00U, 0x04U, 0x0AU, 0x11U, 0x13U, 0x17U}) {
+        CAPTURE(off);
+        auto hook = hook_t::create(reinterpret_cast<void *>(buf.address() + off),
+                                   reinterpret_cast<fn_t>(buf.address()));
+        REQUIRE_FALSE(hook.has_value());
+        CHECK(hook.error().code == errc::invalid_argument);
+    }
+    CHECK(bytes_at(buf.address(), code.size()) == code);
+    CHECK(record::events.empty());
+}
+#else
 TEST_CASE("short jmp rejected") {
     constexpr std::array<std::uint8_t, 3> code {0xEB, 0x00, 0xC3};
     auto                                  buf = test::make_code(code);
@@ -978,7 +1404,7 @@ TEST_CASE("short jmp rejected") {
     CHECK(bytes_at(buf.address(), code.size()) == to_vector(code));
     CHECK(record::events.empty());
 }
-#    endif
+#endif
 
 TEST_CASE("unreadable or null call site rejected") {
     const auto page = os::info().page_size;
@@ -995,5 +1421,3 @@ TEST_CASE("unreadable or null call site rejected") {
     REQUIRE_FALSE(null_site.has_value());
     CHECK(null_site.error().code == errc::invalid_argument);
 }
-
-#endif // SHNG_ARCH_ARM32

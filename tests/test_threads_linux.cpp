@@ -5,11 +5,13 @@
 #include <cstdlib>
 #include <cstring>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <expected>
 #include <fcntl.h>
+#include <ios>
 #include <pthread.h>
 #include <signal.h>
 #include <span>
@@ -18,6 +20,7 @@
 #include <sys/wait.h>
 #include <thread>
 #include <type_traits>
+#include <ucontext.h>
 #include <unistd.h>
 #include <vector>
 
@@ -37,8 +40,6 @@
 #include "support/code_buffer.hpp"
 #include "support/signal_stop_support.hpp"
 
-// The helpers serve the hook tests below, which ARM32 compiles out.
-#ifndef SHNG_ARCH_ARM32
 namespace {
     using namespace shng;
     using namespace std::chrono_literals;
@@ -178,7 +179,6 @@ namespace {
         std::thread        thread_;
     };
 } // namespace
-#endif // SHNG_ARCH_ARM32
 
 TEST_CASE("signal_stop is the linux default", "[threads]") {
     STATIC_REQUIRE(
@@ -187,9 +187,6 @@ TEST_CASE("signal_stop is the linux default", "[threads]") {
         std::is_same_v<shng::threads::platform_default, shng::threads::linux_signal_stop<>>);
     STATIC_REQUIRE(shng::threads::thread_policy<shng::threads::linux_signal_stop<3>>);
 }
-
-// The remaining tests run hooks, which ARM32 cannot create until the inline hook engine lands.
-#ifndef SHNG_ARCH_ARM32
 
 TEST_CASE("hooking a function other threads are spinning in", "[threads]") {
     auto code = test::make_code(k_ret43);
@@ -241,7 +238,7 @@ TEST_CASE("ip inside stolen bytes is moved to trampoline", "[threads]") {
     std::atomic<int>      result {0};
     std::thread           worker([&] {
         entered.store(true);
-        result.store(call_spin(code.as<spin_fn>(), &flag));
+        result.store(call_spin(short_code_entry<spin_fn>(code.address()), &flag));
     });
     wait_for([&] { return entered.load(); });
     // Long enough that the worker sits in the loop when it is frozen.
@@ -250,8 +247,8 @@ TEST_CASE("ip inside stolen bytes is moved to trampoline", "[threads]") {
     options o;
     // The absolute form on ARM64 clobbers x16, which k_spin leaves dead. RV64 ignores it.
     o.allow_scratch_clobber = true;
-    auto h                  = hook_t::create(code.as<spin_fn>(), &spin_seven, o);
-    flag                    = 1;
+    auto h = hook_t::create(short_code_entry<spin_fn>(code.address()), &spin_seven, o);
+    flag   = 1;
     worker.join();
 
     REQUIRE(h.has_value());
@@ -471,7 +468,8 @@ TEST_CASE("signal_stop freeze failure is not retried with the next form", "[thre
     options   o;
     o.freeze_timeout_ms     = timeout_ms;
     o.allow_scratch_clobber = true;
-    const auto short_hook   = retry_hook::create(short_code.as<int()>(), &seven, o);
+    const auto short_hook =
+        retry_hook::create(short_code_entry<int()>(short_code.address()), &seven, o);
     // Every form analyses on the long target, so a retry would freeze once per form.
     const auto start     = std::chrono::steady_clock::now();
     const auto long_hook = retry_hook::create(long_code.as<int()>(), &seven, o);
@@ -486,7 +484,7 @@ TEST_CASE("signal_stop freeze failure is not retried with the next form", "[thre
     CHECK(long_hook.error().attempt_count == 0);
     // One freeze takes just under the timeout; two take just under twice it.
     CHECK(elapsed < std::chrono::milliseconds {timeout_ms * 3 / 2});
-    CHECK(short_code.as<int()>()() == 43);
+    CHECK(short_code_entry<int()>(short_code.address())() == 43);
     CHECK(long_code.as<int()>()() == 43);
 }
 
@@ -772,7 +770,7 @@ TEST_CASE("install times out on a freeze lock held by another thread - threads",
     CHECK(target() == 43);
 }
 
-#    ifdef SHNG_ARCH_RV64
+#ifdef SHNG_ARCH_RV64
 TEST_CASE("RV64 thread between the patch's AUIPC and JALR goes back to the target on disable",
           "[threads]") {
     using hook_t = inline_hook<int(int), with_patch<stop_policies, patch::rel32_only>>;
@@ -811,6 +809,181 @@ TEST_CASE("RV64 thread between the patch's AUIPC and JALR goes back to the targe
     CHECK(result.load() == 43);
     CHECK(fn(0) == 43);
 }
-#    endif
+#endif
 
-#endif // SHNG_ARCH_ARM32
+#ifdef SHNG_ARCH_ARM32
+namespace {
+    constinit std::atomic<std::uintptr_t> g_sampled_pc {0};
+    constinit std::atomic<std::uint32_t>  g_sampled_cpsr {0};
+    constinit std::atomic<int>            g_samples {0};
+
+    void record_pc(int /*sig*/, siginfo_t * /*info*/, void *ctx) {
+        const auto *uc = static_cast<const ucontext_t *>(ctx);
+        g_sampled_pc.store(uc->uc_mcontext.arm_pc);
+        g_sampled_cpsr.store(uc->uc_mcontext.arm_cpsr);
+        g_samples.fetch_add(1);
+    }
+
+    constexpr std::uint32_t k_cpsr_thumb = 1U << 5;
+
+    /// ITSTATE from `cpsr`: IT[1:0] in bits 26:25, IT[7:2] in bits 15:10.
+    auto itstate(std::uint32_t cpsr) -> std::uint32_t {
+        return ((cpsr >> 25) & 3U) | (((cpsr >> 10) & 0x3FU) << 2);
+    }
+
+    struct pc_sample {
+        std::uintptr_t pc;
+        std::uint32_t  cpsr;
+    };
+
+    /// Records where a thread is, from the context SIGUSR2 interrupts it with. The handler is
+    /// installed while the sampler lives.
+    class pc_sampler {
+      public:
+        pc_sampler() {
+            struct sigaction sa {};
+            sa.sa_sigaction = &record_pc;
+            sa.sa_flags     = SA_SIGINFO | SA_RESTART;
+            sigemptyset(&sa.sa_mask);
+            REQUIRE(sigaction(SIGUSR2, &sa, &saved_) == 0);
+        }
+        pc_sampler(const pc_sampler &)                     = delete;
+        auto operator=(const pc_sampler &) -> pc_sampler & = delete;
+        pc_sampler(pc_sampler &&)                          = delete;
+        auto operator=(pc_sampler &&) -> pc_sampler &      = delete;
+        ~pc_sampler() { sigaction(SIGUSR2, &saved_, nullptr); }
+
+        static auto sample(std::thread &t) -> pc_sample {
+            const int before = g_samples.load();
+            pthread_kill(t.native_handle(), SIGUSR2);
+            wait_for([&] { return g_samples.load() != before; });
+            return {.pc = g_sampled_pc.load(), .cpsr = g_sampled_cpsr.load()};
+        }
+
+      private:
+        struct sigaction saved_ {};
+    };
+
+    /// Raises `flag` and joins `worker` on destruction.
+    class thread_releaser {
+      public:
+        thread_releaser(volatile std::uint8_t *flag, std::thread *worker)
+            : flag_(flag),
+              worker_(worker) {}
+        thread_releaser(const thread_releaser &)                     = delete;
+        auto operator=(const thread_releaser &) -> thread_releaser & = delete;
+        thread_releaser(thread_releaser &&)                          = delete;
+        auto operator=(thread_releaser &&) -> thread_releaser &      = delete;
+        ~thread_releaser() {
+            *flag_ = 1;
+            if (worker_->joinable()) {
+                worker_->join();
+            }
+        }
+
+      private:
+        volatile std::uint8_t *flag_;
+        std::thread           *worker_;
+    };
+
+    /// A T32 loop the absolute patch steals whole, spinning while the byte r2 points at is 0.
+    struct thumb_loop {
+        std::span<const std::uint8_t> code;
+        /// Offset of the instruction placed at the start of a page. qemu-user ends a translation
+        /// block at a page boundary and takes signals only between blocks, so this is where the
+        /// freeze can find the thread besides the loop's head.
+        std::size_t split;
+        std::size_t stolen;
+        /// Bytes from the trampoline's start to the end of the relocated loop.
+        std::size_t tramp_loop;
+        /// Offset of the instruction inside an IT block, in the original and in the trampoline
+        /// alike, or 0 for none.
+        std::size_t in_it;
+    };
+
+    /// The thread is inside [base, base + size), still in Thumb state, and inside the IT block
+    /// exactly when it is on the instruction there.
+    void
+        check_sample(const pc_sample &s, std::uintptr_t base, std::size_t size, std::size_t in_it) {
+        INFO("pc " << std::hex << s.pc << " base " << base << " cpsr " << s.cpsr);
+        CHECK(s.pc >= base);
+        CHECK(s.pc < base + size);
+        CHECK((s.cpsr & k_cpsr_thumb) != 0);
+        CHECK((itstate(s.cpsr) != 0) == (in_it != 0 && s.pc == base + in_it));
+    }
+
+    /// Hooks `l` while a thread spins in it: enable moves the thread into the trampoline, and
+    /// disable moves it back, each time in Thumb state.
+    void check_thumb_loop_remap(const thumb_loop &l) {
+        using hook_t = inline_hook<spin_fn, with_patch<stop_policies, patch::abs_only>>;
+
+        const std::size_t         page = os::info().page_size;
+        std::vector<std::uint8_t> bytes(2 * page);
+        for (std::size_t i = 0; i < bytes.size(); i += 2) {
+            // udf #0
+            bytes[i]     = 0x00;
+            bytes[i + 1] = 0xDE;
+        }
+        std::ranges::copy(l.code, bytes.begin() + static_cast<std::ptrdiff_t>(page - l.split));
+        const auto buf = test::make_code(bytes);
+        REQUIRE(buf.address() != 0);
+        const std::uintptr_t at = buf.address() + page - l.split;
+        auto *const          fn = reinterpret_cast<spin_fn *>(at | 1U);
+
+        const pc_sampler      sampler;
+        volatile std::uint8_t flag {0};
+        std::atomic<bool>     entered {false};
+        std::atomic<int>      result {0};
+        std::thread           worker([&] {
+            entered.store(true);
+            result.store(call_spin(fn, &flag));
+        });
+        // Lets the worker leave the loop however the checks below end.
+        const thread_releaser release {&flag, &worker};
+        wait_for([&] { return entered.load(); });
+        // Long enough that the worker sits in the loop when it is first frozen.
+        std::this_thread::sleep_for(50ms);
+
+        for (int round = 0; round < 8; ++round) {
+            CAPTURE(round);
+            auto h = hook_t::create(fn, &spin_seven);
+            REQUIRE(h.has_value());
+            CHECK(h->original_bytes().size() == l.stolen);
+            const auto tramp = reinterpret_cast<std::uintptr_t>(h->original());
+            REQUIRE((tramp & 1U) == 1U);
+            check_sample(pc_sampler::sample(worker),
+                         tramp & ~std::uintptr_t {1},
+                         l.tramp_loop,
+                         l.in_it);
+
+            REQUIRE(h->disable().has_value());
+            check_sample(pc_sampler::sample(worker), at, l.stolen, l.in_it);
+            h->reset();
+        }
+
+        flag = 1;
+        worker.join();
+        // 42 only if the worker left the loop in the original code it was moved back to.
+        CHECK(result.load() == 42);
+    }
+} // namespace
+
+TEST_CASE("ARM32 Thumb thread across the patch's halfwords moves on enable and back on disable",
+          "[threads]") {
+    // k_spin, with its beq.n at the start of a page: ldrb and cmp, then beq.n, each a halfword
+    // of the 8-byte patch, all of them stolen; beq.n is widened to B.W in the trampoline.
+    check_thumb_loop_remap(
+        {.code = k_spin, .split = 4, .stolen = k_spin_stolen, .tramp_loop = 8, .in_it = 0});
+}
+
+TEST_CASE("ARM32 Thumb thread inside a stolen IT block moves on enable and back on disable",
+          "[threads]") {
+    // ldrb r3, [r2]; cmp r3, #0; it eq; addeq r1, #1; beq.n -12; movs r0, #42; bx lr. At a
+    // 2-mod-4 address the patch is 10 bytes: nop; ldr.w pc, [pc]; .word, and it steals the loop
+    // with its IT block, copied verbatim, so the ITSTATE of a thread on the addeq stays valid in
+    // the copy. The addeq starts a page.
+    constexpr std::array<std::uint8_t, 14>
+        code {0x13, 0x78, 0x00, 0x2B, 0x08, 0xBF, 0x01, 0x31, 0xFA, 0xD0, 0x2A, 0x20, 0x70, 0x47};
+    check_thumb_loop_remap({.code = code, .split = 6, .stolen = 10, .tramp_loop = 12, .in_it = 6});
+}
+#endif
