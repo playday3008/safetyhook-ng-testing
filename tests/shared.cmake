@@ -6,7 +6,7 @@
 # copy.
 get_target_property(shng_shared_test_sources safetyhook-ng.tests SOURCES)
 list(FILTER shng_shared_test_sources EXCLUDE REGEX
-    "(^|/)(test_arm64_inline|test_arm64_relocate|test_arm64_stubs|test_decode|test_heap|test_memory_policy_freebsd|test_memory_policy_linux|test_rv64_inline_plan|test_rv64_relocate|test_vmmap_freebsd|test_x86_relocate|test_x86_stubs)\\.cpp$")
+    "(^|/)(test_arm32_stubs|test_arm64_inline|test_arm64_relocate|test_arm64_stubs|test_decode|test_heap|test_memory_policy_freebsd|test_memory_policy_linux|test_rv64_inline_plan|test_rv64_relocate|test_vmmap_freebsd|test_x86_relocate|test_x86_stubs)\\.cpp$")
 
 add_executable(safetyhook-ng.tests-shared ${shng_shared_test_sources})
 target_link_libraries(safetyhook-ng.tests-shared PRIVATE
@@ -31,7 +31,7 @@ catch_discover_tests(safetyhook-ng.tests-shared DISCOVERY_MODE PRE_TEST TEST_PRE
 
 add_test(NAME shared.isolated.alloc_free_no_heap COMMAND safetyhook-ng.tests-shared "[isolated_alloc]")
 add_test(NAME shared.isolated.vtable_block COMMAND safetyhook-ng.tests-shared "[isolated_vmt]")
-if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(riscv64|arm|armv[0-9]+[a-z]*)$")
+if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64$")
     add_test(NAME shared.isolated.mid_hook_box COMMAND safetyhook-ng.tests-shared "[isolated_mid]")
 endif()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")

@@ -2,7 +2,8 @@
 """Assemble the mid-hook stubs and write src/arch/<arch>/stubs/mid_stubs.inc.
 
 There is one output per architecture family: x86 (four stubs, one per ABI), arm64 (one AAPCS64
-stub for Linux and Windows) and rv64 (one LP64D stub for Linux and FreeBSD). Each stub is
+stub for Linux and Windows), rv64 (one LP64D stub for Linux and FreeBSD) and arm32 (one EABI
+hard-float stub for Linux and FreeBSD). Each stub is
 assembled with clang's integrated assembler, checked for relocations (a stub is copied to
 arbitrary memory, so it must have none), and its .text is extracted as raw bytes. The patch
 slots are found by scanning for marker bytes, each of which must occur exactly once. The CTX_*
@@ -58,6 +59,16 @@ RV64_MARKERS: list[tuple[str, bytes]] = [
 ]
 
 
+# The 32-bit literals, then the Thumb entry: `BX pc; NOP` (T16), code rather than a placeholder.
+ARM32_MARKERS: list[tuple[str, bytes]] = [
+    ("callback", repeated(0x11, 4)),
+    ("user", repeated(0x22, 4)),
+    ("resume", repeated(0x33, 4)),
+    ("d32", repeated(0x44, 4)),
+    ("thumb_entry", struct.pack("<HH", 0x4778, 0xBF00)),
+]
+
+
 @dataclass(frozen=True)
 class StubSpec:
     name: str
@@ -103,6 +114,13 @@ STUB_SETS: list[StubSet] = [
         "A mid-hook stub blob, its 64-bit literal slots and the word that becomes `JAL x0, resume`.",
         # Linux and FreeBSD share the stub. RV64GC, so the stub may use compressed instructions.
         [StubSpec("lp64d", "riscv64-linux-gnu", RV64_MARKERS, ("-march=rv64gc",))],
+    ),
+    StubSet(
+        "arm32",
+        "A mid-hook stub blob, its 32-bit literal slots and the offset of its Thumb entry.",
+        # Linux and FreeBSD share the stub. VFPv3 with 32 D registers, so the d16..d31 saves
+        # assemble; the stub runs them only when the D32 word says the CPU has those registers.
+        [StubSpec("eabihf", "armv7a-linux-gnueabihf", ARM32_MARKERS, ("-mfpu=vfpv3",))],
     ),
 ]
 

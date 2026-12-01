@@ -25,12 +25,12 @@
 #    include "arch/rv64/jumps.hpp"
 #    include "arch/rv64/stubs/mid_stubs.inc"
 #endif
+#ifdef SHNG_ARCH_ARM32
+#    include "engine/mid_engine.hpp"
+#endif
 #include "support/code_buffer.hpp"
 #include "support/counting_heap.hpp"
 #include "support/sample_code.hpp"
-
-// ARM32 cannot create these hooks until the mid hook stub lands.
-#ifndef SHNG_ARCH_ARM32
 
 namespace {
     using namespace shng;
@@ -39,146 +39,164 @@ namespace {
 
     /// `x + 1` for an int argument, with the 5-byte `add eax, imm32` (ARM64: `add w0, w0, #1`)
     /// at k_add_at so a hook there steals exactly that instruction.
-#    if defined(SHNG_ARCH_ARM64)
+#if defined(SHNG_ARCH_ARM64)
     // nop; add w0, w0, #1; ret
     constexpr auto        k_plus1  = test::a64<3>({0xD503'201F, 0x1100'0400, 0xD65F'03C0});
     constexpr std::size_t k_add_at = 4;
-#    elif defined(SHNG_ARCH_RV64)
+#elif defined(SHNG_ARCH_RV64)
     // nop; addiw a0, a0, 1; ret
     constexpr auto        k_plus1  = test::words<3>({0x0000'0013, 0x0015'051B, 0x0000'8067});
     constexpr std::size_t k_add_at = 4;
-#    elif defined(SHNG_ARCH_X64) && defined(SHNG_OS_WINDOWS)
+#elif defined(SHNG_ARCH_ARM32)
+    // A32 nop; add r0, r0, #1; bx lr. The buffer address, bit 0 clear, runs it as A32.
+    constexpr auto        k_plus1  = test::words<3>({0xE320'F000, 0xE280'0001, 0xE12F'FF1E});
+    constexpr std::size_t k_add_at = 4;
+#elif defined(SHNG_ARCH_X64) && defined(SHNG_OS_WINDOWS)
     // mov eax, ecx; add eax, 1; ret
     constexpr std::array<std::uint8_t, 8> k_plus1 {0x89, 0xC8, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3};
     constexpr std::size_t                 k_add_at = 2;
-#    elif defined(SHNG_ARCH_X64)
+#elif defined(SHNG_ARCH_X64)
     // mov eax, edi; add eax, 1; ret
     constexpr std::array<std::uint8_t, 8> k_plus1 {0x89, 0xF8, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3};
     constexpr std::size_t                 k_add_at = 2;
-#    else
+#else
     // mov eax, [esp + 4]; add eax, 1; ret
     constexpr std::array<std::uint8_t, 10> k_plus1 {
         0x8B, 0x44, 0x24, 0x04, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3};
     constexpr std::size_t k_add_at = 4;
-#    endif
+#endif
 
     /// Returns its float argument (the second one on x64 and ARM64) through the native float
     /// return path, with a nop at k_float_hook_at while xmm0 (ARM64: q0) holds the value. RV64
     /// passes a double through f0 (ft0), which is not the return register, so the hook sees it
     /// there.
-#    if defined(SHNG_ARCH_RV64)
+#if defined(SHNG_ARCH_RV64)
     // fmv.d ft0, fa1; nop; fmv.d fa0, ft0; ret
     constexpr auto k_float = test::words<4>({0x22B5'8053, 0x0000'0013, 0x2200'0553, 0x0000'8067});
     constexpr std::size_t k_float_hook_at = 4;
     using float_fn                        = double(double, double);
-#    elif defined(SHNG_ARCH_ARM64)
+#elif defined(SHNG_ARCH_ARM64)
     // fmov s0, s1; nop; ret
     constexpr auto        k_float         = test::a64<3>({0x1E20'4020, 0xD503'201F, 0xD65F'03C0});
     constexpr std::size_t k_float_hook_at = 4;
     using float_fn                        = float(float, float);
-#    elif defined(SHNG_ARCH_X64)
+#elif defined(SHNG_ARCH_ARM32)
+    // A32 vmov.f32 s0, s1; nop; bx lr
+    constexpr auto        k_float         = test::words<3>({0xEEB0'0A60, 0xE320'F000, 0xE12F'FF1E});
+    constexpr std::size_t k_float_hook_at = 4;
+    using float_fn                        = float(float, float);
+#elif defined(SHNG_ARCH_X64)
     // movss xmm0, xmm1; nop5; ret
     constexpr std::array<std::uint8_t, 10> k_float {
         0xF3, 0x0F, 0x10, 0xC1, 0x0F, 0x1F, 0x44, 0x00, 0x00, 0xC3};
     constexpr std::size_t k_float_hook_at = 4;
     using float_fn                        = float(float, float);
-#    else
+#else
     // movss xmm0, [esp + 4]; nop5; movss [esp + 4], xmm0; fld dword [esp + 4]; ret
     constexpr std::array<std::uint8_t, 22> k_float {0xF3, 0x0F, 0x10, 0x44, 0x24, 0x04, 0x0F, 0x1F,
                                                     0x44, 0x00, 0x00, 0xF3, 0x0F, 0x11, 0x44, 0x24,
                                                     0x04, 0xD9, 0x44, 0x24, 0x04, 0xC3};
     constexpr std::size_t                  k_float_hook_at = 6;
     using float_fn                                         = float(float);
-#    endif
+#endif
 
-#    if defined(SHNG_ARCH_ARM64)
+#if defined(SHNG_ARCH_ARM64)
     /// mov w0, #7; ret. Redirect target.
     constexpr auto k_ret7 = test::a64<2>({0x5280'00E0, 0xD65F'03C0});
     /// Bytes the patch at k_add_at replaces.
     constexpr std::size_t k_patch_size = 4;
-#    elif defined(SHNG_ARCH_RV64)
+#elif defined(SHNG_ARCH_RV64)
     /// li a0, 7; ret. Redirect target.
     constexpr auto k_ret7 = test::words<2>({0x0070'0513, 0x0000'8067});
     /// Bytes the patch at k_add_at replaces: `JAL x0` without a scratch register.
     constexpr std::size_t k_patch_size = 4;
-#    else
+#elif defined(SHNG_ARCH_ARM32)
+    /// A32 mov r0, #7; bx lr. Redirect target.
+    constexpr auto k_ret7 = test::words<2>({0xE3A0'0007, 0xE12F'FF1E});
+    /// Bytes the patch at k_add_at replaces: `B`.
+    constexpr std::size_t k_patch_size = 4;
+#else
     /// mov eax, 1; ret. Hooked at its first instruction.
     constexpr std::array<std::uint8_t, 6> k_ret1 {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
     /// mov eax, 7; ret. Redirect target.
     constexpr std::array<std::uint8_t, 6> k_ret7 {0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3};
     /// Bytes the patch at k_add_at replaces.
     constexpr std::size_t k_patch_size = 5;
-#    endif
+#endif
 
     auto at(const test::code_buffer &code, std::size_t offset) -> void * {
         return reinterpret_cast<void *>(code.address() + offset);
     }
 
     auto call_float(const test::code_buffer &code, float value) -> float {
-#    if defined(SHNG_ARCH_RV64)
+#if defined(SHNG_ARCH_RV64)
         return static_cast<float>(code.as<float_fn>()(-1.0, value));
-#    elif defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64)
+#elif defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_ARM32)
         return code.as<float_fn>()(-1.0F, value);
-#    else
+#else
         return code.as<float_fn>()(value);
-#    endif
+#endif
     }
 
     void set_ax(context &ctx, std::uintptr_t v) {
-#    if defined(SHNG_ARCH_ARM64)
+#if defined(SHNG_ARCH_ARM64)
         ctx.x0 = v;
-#    elif defined(SHNG_ARCH_RV64)
+#elif defined(SHNG_ARCH_RV64)
         ctx.a0 = v;
-#    elif defined(SHNG_ARCH_X64)
+#elif defined(SHNG_ARCH_ARM32)
+        ctx.r0 = static_cast<std::uint32_t>(v);
+#elif defined(SHNG_ARCH_X64)
         ctx.rax = v;
-#    else
+#else
         ctx.eax = v;
-#    endif
+#endif
     }
 
     /// The first integer argument as seen at the hook point, which has not moved the stack.
     auto first_arg(const context &ctx) -> std::uintptr_t {
-#    if defined(SHNG_ARCH_ARM64)
+#if defined(SHNG_ARCH_ARM64)
         return ctx.x0;
-#    elif defined(SHNG_ARCH_RV64)
+#elif defined(SHNG_ARCH_RV64)
         return ctx.a0;
-#    elif defined(SHNG_ARCH_X64) && defined(SHNG_OS_WINDOWS)
+#elif defined(SHNG_ARCH_ARM32)
+        return ctx.r0;
+#elif defined(SHNG_ARCH_X64) && defined(SHNG_OS_WINDOWS)
         return ctx.rcx;
-#    elif defined(SHNG_ARCH_X64)
+#elif defined(SHNG_ARCH_X64)
         return ctx.rdi;
-#    else
+#else
         std::uint32_t arg {};
         std::memcpy(&arg, reinterpret_cast<const void *>(ctx.esp + 4), sizeof(arg));
         return arg;
-#    endif
+#endif
     }
 
-#    if !defined(SHNG_ARCH_ARM64) && !defined(SHNG_ARCH_RV64)
+#if !defined(SHNG_ARCH_ARM64) && !defined(SHNG_ARCH_RV64) && !defined(SHNG_ARCH_ARM32)
     auto stack_of(const context &ctx) -> std::uintptr_t {
-#        if defined(SHNG_ARCH_X64)
+#    if defined(SHNG_ARCH_X64)
         return ctx.rsp;
-#        else
+#    else
         return ctx.esp;
-#        endif
+#    endif
     }
 
     auto trampoline_stack(context &ctx) -> std::uintptr_t & {
-#        if defined(SHNG_ARCH_X64)
+#    if defined(SHNG_ARCH_X64)
         return ctx.trampoline_rsp;
-#        else
+#    else
         return ctx.trampoline_esp;
-#        endif
-    }
 #    endif
+    }
+#endif
 
     auto ip_of(context &ctx) -> auto & {
-#    if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
+#if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64) || defined(SHNG_ARCH_ARM32)
         return ctx.pc;
-#    elif defined(SHNG_ARCH_X64)
+#elif defined(SHNG_ARCH_X64)
         return ctx.rip;
-#    else
+#else
         return ctx.eip;
-#    endif
+#endif
     }
 
     struct calls {
@@ -199,23 +217,26 @@ namespace {
     }
 
     void write_xmm0(context &ctx) {
-#    if defined(SHNG_ARCH_ARM64)
+#if defined(SHNG_ARCH_ARM64)
         calls::xmm0   = ctx.q0.f32[0];
         ctx.q0.f32[0] = 2.5F;
-#    elif defined(SHNG_ARCH_RV64)
+#elif defined(SHNG_ARCH_RV64)
         calls::xmm0 = static_cast<float>(ctx.f0.f64);
         ctx.f0.f64  = 2.5;
-#    else
+#elif defined(SHNG_ARCH_ARM32)
+        calls::xmm0   = ctx.d0.f32[0];
+        ctx.d0.f32[0] = 2.5F;
+#else
         calls::xmm0     = ctx.xmm0.f32[0];
         ctx.xmm0.f32[0] = 2.5F;
-#    endif
+#endif
     }
 
     void redirect_rip(context &ctx) {
         ip_of(ctx) = calls::redirect;
     }
 
-#    if !defined(SHNG_ARCH_ARM64) && !defined(SHNG_ARCH_RV64)
+#if !defined(SHNG_ARCH_ARM64) && !defined(SHNG_ARCH_RV64) && !defined(SHNG_ARCH_ARM32)
     void redirect_through_slot(context &ctx) {
         *reinterpret_cast<std::uintptr_t *>(trampoline_stack(ctx)) = calls::redirect;
     }
@@ -224,7 +245,7 @@ namespace {
         set_ax(ctx, 99);
         trampoline_stack(ctx) = stack_of(ctx);
     }
-#    endif
+#endif
 
     void count_user(context & /*ctx*/, void *user) {
         ++*static_cast<int *>(user);
@@ -324,7 +345,7 @@ TEST_CASE("f32[0] of the first vector register (xmm0, q0) is writable", "[mid]")
     CHECK(calls::xmm0 == 1.25F);
 }
 
-#    if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
+#if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64) || defined(SHNG_ARCH_ARM32)
 TEST_CASE("pc redirect", "[mid]") {
     auto code = test::make_code(k_plus1);
     auto alt  = test::make_code(k_ret7);
@@ -335,7 +356,7 @@ TEST_CASE("pc redirect", "[mid]") {
     REQUIRE(h.has_value());
     CHECK(code.as<int(int)>()(5) == 7);
 }
-#    else
+#else
 TEST_CASE("rip redirect via trampoline_rsp", "[mid]") {
     auto code = test::make_code(k_plus1);
     auto alt  = test::make_code(k_ret7);
@@ -362,9 +383,9 @@ TEST_CASE("trampoline_rsp at entry rsp returns to the caller", "[mid]") {
     REQUIRE(h.has_value());
     CHECK(code.as<int()>()() == 99);
 }
-#    endif
+#endif
 
-#    if defined(SHNG_ARCH_X64) && !defined(SHNG_OS_WINDOWS)
+#if defined(SHNG_ARCH_X64) && !defined(SHNG_OS_WINDOWS)
 TEST_CASE("sysv red zone survives", "[mid]") {
     // Copies 128 bytes from rdi into [rsp - 128, rsp), runs a 5-byte nop (hooked), then copies
     // [rsp - 128, rsp) out to rsi.
@@ -390,7 +411,7 @@ TEST_CASE("sysv red zone survives", "[mid]") {
     CHECK(calls::count == 1);
     CHECK(before == after);
 }
-#    endif
+#endif
 
 TEST_CASE("user pointer and capturing lambda", "[mid]") {
     auto code = test::make_code(k_plus1);
@@ -522,7 +543,7 @@ TEST_CASE("mid hook rejects bad arguments and records attempts", "[mid]") {
                                                                        &count_only);
     REQUIRE_FALSE(failed.has_value());
     const error &e = failed.error();
-#    if defined(SHNG_ARCH_X64)
+#if defined(SHNG_ARCH_X64)
     // The 14-byte absolute form runs into the ret, so it fails before allocating.
     CHECK(e.code == errc::not_enough_space);
     REQUIRE(e.attempt_count == 2);
@@ -530,15 +551,23 @@ TEST_CASE("mid hook rejects bad arguments and records attempts", "[mid]") {
     CHECK(e.attempts[0].code == errc::no_memory_in_range);
     CHECK(e.attempts[1].form == jump_form::abs_indirect);
     CHECK(e.attempts[1].code == errc::not_enough_space);
-#    else
+#elif defined(SHNG_ARCH_ARM32)
+    // Both forms fit; each fails to allocate its stub.
+    CHECK(e.code == errc::no_memory_in_range);
+    REQUIRE(e.attempt_count == 2);
+    CHECK(e.attempts[0].form == jump_form::rel32);
+    CHECK(e.attempts[0].code == errc::no_memory_in_range);
+    CHECK(e.attempts[1].form == jump_form::abs_indirect);
+    CHECK(e.attempts[1].code == errc::no_memory_in_range);
+#else
     CHECK(e.code == errc::no_memory_in_range);
     REQUIRE(e.attempt_count == 1);
     CHECK(e.attempts[0].form == jump_form::rel32);
     CHECK(e.attempts[0].code == errc::no_memory_in_range);
-#    endif
+#endif
 }
 
-#    if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
+#if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
 namespace {
     auto word_at(std::uintptr_t address) -> std::uint32_t {
         std::uint32_t w {};
@@ -633,9 +662,9 @@ namespace {
         static void free(const alloc::allocation &a) { alloc::user::free(a); }
     };
 } // namespace
-#    endif
+#endif
 
-#    if defined(SHNG_ARCH_ARM64)
+#if defined(SHNG_ARCH_ARM64)
 namespace {
     constexpr std::uint32_t k_bti_j  = 0xD503'249FU;
     constexpr std::uint32_t k_bti_jc = 0xD503'24DFU;
@@ -871,11 +900,11 @@ namespace {
     }
 
     /// x18 holds the TEB pointer on Windows, so only other systems give it a new value.
-#        ifdef SHNG_OS_WINDOWS
+#    ifdef SHNG_OS_WINDOWS
     constexpr bool k_write_x18 = false;
-#        else
+#    else
     constexpr bool k_write_x18 = true;
-#        endif
+#    endif
 
     /// Checks the context against `in`, then overwrites every register with `want` (x18 only
     /// where k_write_x18) and ctx.sp with garbage, which the stub must ignore.
@@ -1103,9 +1132,9 @@ TEST_CASE("ARM64 every register round-trips through the context", "[mid]") {
         CHECK(out.q.at(n).u64[1] == round_trip::want.q.at(n).u64[1]);
     }
 }
-#    endif
+#endif
 
-#    if defined(SHNG_ARCH_RV64)
+#if defined(SHNG_ARCH_RV64)
 namespace {
     namespace rv = shng::detail::rv64;
 
@@ -1540,6 +1569,636 @@ TEST_CASE("RV64 mid hook trampoline stays in JAL reach of the stub", "[mid]") {
     h->reset();
     CHECK(code.as<int(int)>()(5) == 6);
 }
+#endif
+
+#if defined(SHNG_ARCH_ARM32)
+namespace {
+#    if defined(__clang__)
+#        define SHNG_TEST_NOINLINE [[gnu::noinline]]
+#    else
+#        define SHNG_TEST_NOINLINE [[gnu::noipa]]
 #    endif
 
-#endif // SHNG_ARCH_ARM32
+    // Redirect destinations compiled in each state, whatever the compiler defaults to.
+    [[gnu::target("arm")]] SHNG_TEST_NOINLINE auto a32_ret7() -> int {
+        return 7;
+    }
+
+    [[gnu::target("thumb")]] SHNG_TEST_NOINLINE auto t32_ret7() -> int {
+        return 7;
+    }
+
+    /// The T bit of cpsr.
+    constexpr std::uint32_t k_t_bit = 0x20;
+    /// N, Z, C, V, Q and GE: the cpsr bits other than T that the context carries.
+    constexpr std::uint32_t k_apsr_flags = 0xF80F'0000U;
+    /// A32 `push {r0-r3}`, the first instruction of the stub's A32 entry.
+    constexpr std::uint32_t k_stub_push = 0xE92D'000FU;
+    /// T16 `bx pc`, the first instruction of the stub's Thumb entry.
+    constexpr std::uint16_t k_stub_bx_pc = 0x4778U;
+    constexpr std::uint32_t k_nop_a32    = 0xE320'F000U;
+    /// T32 `nop.w`, in the layout u32_at reads it.
+    constexpr std::uint32_t k_nop_w = 0x8000'F3AFU;
+
+    auto u16_at(std::uintptr_t address) -> std::uint16_t {
+        std::uint16_t h {};
+        std::memcpy(&h, reinterpret_cast<const void *>(address), sizeof(h));
+        return h;
+    }
+
+    auto u32_at(std::uintptr_t address) -> std::uint32_t {
+        std::uint32_t w {};
+        std::memcpy(&w, reinterpret_cast<const void *>(address), sizeof(w));
+        return w;
+    }
+
+    auto bytes_at(std::uintptr_t address, std::size_t size) -> std::vector<std::uint8_t> {
+        const auto *p = reinterpret_cast<const std::uint8_t *>(address);
+        return {p, p + size};
+    }
+
+    /// Little-endian bytes of A32 words, or with `thumb` of T32 halfwords (a 32-bit T32
+    /// instruction is given as its two halfwords, first one first).
+    auto le(std::initializer_list<std::uint32_t> units, bool thumb) -> std::vector<std::uint8_t> {
+        std::vector<std::uint8_t> out;
+        for (const std::uint32_t u : units) {
+            const std::size_t n = thumb ? 2 : 4;
+            for (std::size_t b = 0; b < n; ++b) {
+                out.push_back(static_cast<std::uint8_t>(u >> (8 * b)));
+            }
+        }
+        return out;
+    }
+
+    /// Machine code in one state, with the offset a mid hook goes at.
+    struct state_code {
+        test::code_buffer         buf;
+        std::vector<std::uint8_t> bytes;
+        bool                      thumb {};
+        std::size_t               hook_at {};
+
+        /// The code address of the hooked instruction, bit 0 clear.
+        [[nodiscard]] auto hook() const -> std::uintptr_t { return buf.address() + hook_at; }
+
+        /// The hooked instruction as a mid-hook target, with bit 0 set for Thumb.
+        [[nodiscard]] auto target() const -> void * {
+            return reinterpret_cast<void *>(hook() | (thumb ? 1U : 0U));
+        }
+
+        template<class Fn>
+        [[nodiscard]] auto as() const -> Fn * {
+            return reinterpret_cast<Fn *>(buf.address() | (thumb ? 1U : 0U));
+        }
+    };
+
+    auto make_state_code(std::vector<std::uint8_t> bytes, bool thumb, std::size_t hook_at)
+        -> state_code {
+        state_code c {.buf     = test::make_code(bytes),
+                      .bytes   = std::move(bytes),
+                      .thumb   = thumb,
+                      .hook_at = hook_at};
+        REQUIRE(c.buf.address() != 0);
+        return c;
+    }
+
+    /// `x + 1`, hooked at the add, with room after it for every patch form (T32: at a 2-mod-4
+    /// address, so abs_indirect is the 10-byte form).
+    auto plus1_code(bool thumb) -> state_code {
+        if (thumb) {
+            // nop; add.w r0, r0, #1; nop.w; nop.w; bx lr
+            return make_state_code(
+                le({0xBF00, 0xF100, 0x0001, 0xF3AF, 0x8000, 0xF3AF, 0x8000, 0x4770}, true),
+                true,
+                2);
+        }
+        // nop; add r0, r0, #1; nop; bx lr
+        return make_state_code(le({0xE320'F000, 0xE280'0001, 0xE320'F000, 0xE12F'FF1E}, false),
+                               false,
+                               4);
+    }
+
+    /// `double(double, double)` returning its second argument, hooked at a nop while d0 holds
+    /// it.
+    auto double_code(bool thumb) -> state_code {
+        if (thumb) {
+            // vmov.f64 d0, d1; nop.w; nop.w; bx lr
+            return make_state_code(le({0xEEB0, 0x0B41, 0xF3AF, 0x8000, 0xF3AF, 0x8000, 0x4770},
+                                      true),
+                                   true,
+                                   4);
+        }
+        // vmov.f64 d0, d1; nop; bx lr
+        return make_state_code(le({0xEEB0'0B41, 0xE320'F000, 0xE12F'FF1E}, false), false, 4);
+    }
+
+    /// `mov r0, #7; bx lr`, a redirect destination in the given state.
+    auto ret7_code(bool thumb) -> state_code {
+        if (thumb) {
+            // movs r0, #7; bx lr
+            return make_state_code(le({0x2007, 0x4770}, true), true, 0);
+        }
+        return make_state_code(le({0xE3A0'0007, 0xE12F'FF1E}, false), false, 0);
+    }
+
+    /// Where the `B` (A32) or `B.W` (T32) at `at` goes.
+    auto branch_target(std::uintptr_t at, bool thumb) -> std::uintptr_t {
+        if (!thumb) {
+            const std::uint32_t w   = u32_at(at);
+            auto                imm = static_cast<std::int64_t>(w & 0x00FF'FFFFU);
+            if ((imm & 0x0080'0000) != 0) {
+                imm -= 0x0100'0000;
+            }
+            return at + 8 + static_cast<std::uintptr_t>(imm * 4);
+        }
+        const std::uint32_t h1  = u16_at(at);
+        const std::uint32_t h2  = u16_at(at + 2);
+        const std::uint32_t s   = (h1 >> 10) & 1U;
+        const std::uint32_t i1  = ~(((h2 >> 13) & 1U) ^ s) & 1U;
+        const std::uint32_t i2  = ~(((h2 >> 11) & 1U) ^ s) & 1U;
+        const std::uint32_t raw = (s << 24) | (i1 << 23) | (i2 << 22) | ((h1 & 0x3FFU) << 12) |
+                                  ((h2 & 0x7FFU) << 1);
+        auto                imm = static_cast<std::int64_t>(raw);
+        if (s != 0) {
+            imm -= std::int64_t {1} << 25;
+        }
+        return at + 4 + static_cast<std::uintptr_t>(imm);
+    }
+
+    /// Restores the CPU's D register count for stubs built after the scope ends.
+    struct forced_d16 {
+        forced_d16() { detail::arm32::force_vfp_d16(true); }
+        forced_d16(const forced_d16 &)                     = delete;
+        auto operator=(const forced_d16 &) -> forced_d16 & = delete;
+        forced_d16(forced_d16 &&)                          = delete;
+        auto operator=(forced_d16 &&) -> forced_d16 &      = delete;
+        ~forced_d16() { detail::arm32::force_vfp_d16(false); }
+    };
+
+    /// Register state the round-trip harness loads before the hooked instruction (`in`) or
+    /// stores after it (`out`). `r[13]` is only stored: sp at the hooked instruction. `r[15]`
+    /// is unused. `d32` tells the harness to load and store d16-d31 too.
+    struct reg_image {
+        std::array<std::uint32_t, 16> r;
+        std::uint32_t                 apsr;
+        std::uint32_t                 fpscr;
+        std::uint32_t                 d32;
+        std::uint32_t                 pad;
+        std::array<std::uint64_t, 32> d;
+    };
+    static_assert(offsetof(reg_image, apsr) == 64);
+    static_assert(offsetof(reg_image, fpscr) == 68);
+    static_assert(offsetof(reg_image, d32) == 72);
+    static_assert(offsetof(reg_image, d) == 80);
+
+    /// `void harness(const reg_image *in, reg_image *out)`: saves the callee-saved state, loads
+    /// d0-d31 (d16-d31 only with `in->d32`), fpscr, the APSR flags, lr and r0-r12 from `in`,
+    /// runs a nop (T32: `nop.w`) at hook_at, stores every register and sp to `out` (d16-d31
+    /// only with `out->d32`) and returns. Assembled with llvm-mc --triple=armv7a-linux-gnueabihf
+    /// (thumbv7a for T32) -mattr=+vfp3. Nothing between the loads and the stores changes the flags
+    /// or fpscr.
+    auto harness_code(bool thumb) -> state_code {
+        if (thumb) {
+            return make_state_code(le({0xE92D, 0x4FF2, // push.w {r1, r4-r11, lr}
+                                       0xED2D, 0x8B10, // vpush {d8-d15}
+                                       0xEEF1, 0x2A10, // vmrs r2, fpscr
+                                       0xB40C,         // push {r2, r3}
+                                       0xF100, 0x0250, // add.w r2, r0, #80
+                                       0xECB2, 0x0B20, // vldmia r2!, {d0-d15}
+                                       0x6C83,         // ldr r3, [r0, #72]
+                                       0x2B00,         // cmp r3, #0
+                                       0xBF18,         // it ne
+                                       0xECD2, 0x0B20, // vldmiane r2, {d16-d31}
+                                       0x6C42,         // ldr r2, [r0, #68]
+                                       0xEEE1, 0x2A10, // vmsr fpscr, r2
+                                       0x6C02,         // ldr r2, [r0, #64]
+                                       0xF382, 0x8C00, // msr APSR_nzcvqg, r2
+                                       0xF8D0, 0xE038, // ldr.w lr, [r0, #56]
+                                       0xE890, 0x1FFF, // ldm.w r0, {r0-r12}
+                                       0xF3AF, 0x8000, // nop.w (hooked, at 0x34)
+                                       0xF84D, 0x0D08, // str r0, [sp, #-8]!
+                                       0x9814,         // ldr r0, [sp, #80] (out)
+                                       0xF8C0, 0xE038, // str.w lr, [r0, #56]
+                                       0xF100, 0x0004, // add.w r0, r0, #4
+                                       0xE880, 0x1FFE, // stm.w r0, {r1-r12}
+                                       0xF1A0, 0x0004, // sub.w r0, r0, #4
+                                       0xF85D, 0x1B08, // ldr r1, [sp], #8
+                                       0x6001,         // str r1, [r0]
+                                       0xF8C0, 0xD034, // str.w sp, [r0, #52]
+                                       0xF3EF, 0x8100, // mrs r1, apsr
+                                       0x6401,         // str r1, [r0, #64]
+                                       0xEEF1, 0x1A10, // vmrs r1, fpscr
+                                       0x6441,         // str r1, [r0, #68]
+                                       0xF100, 0x0250, // add.w r2, r0, #80
+                                       0xECA2, 0x0B20, // vstmia r2!, {d0-d15}
+                                       0x6C83,         // ldr r3, [r0, #72]
+                                       0x2B00,         // cmp r3, #0
+                                       0xBF18,         // it ne
+                                       0xECC2, 0x0B20, // vstmiane r2, {d16-d31}
+                                       0xBC0C,         // pop {r2, r3}
+                                       0xEEE1, 0x2A10, // vmsr fpscr, r2
+                                       0xECBD, 0x8B10, // vpop {d8-d15}
+                                       0xE8BD, 0x8FF2},
+                                      true), // pop.w {r1, r4-r11, pc}
+                                   true,
+                                   0x34);
+        }
+        return make_state_code(le({0xE92D'4FF2,  // push {r1, r4-r11, lr}
+                                   0xED2D'8B10,  // vpush {d8-d15}
+                                   0xEEF1'2A10,  // vmrs r2, fpscr
+                                   0xE92D'000C,  // push {r2, r3}
+                                   0xE280'2050,  // add r2, r0, #80
+                                   0xECB2'0B20,  // vldmia r2!, {d0-d15}
+                                   0xE590'3048,  // ldr r3, [r0, #72]
+                                   0xE353'0000,  // cmp r3, #0
+                                   0x1CD2'0B20,  // vldmiane r2, {d16-d31}
+                                   0xE590'2044,  // ldr r2, [r0, #68]
+                                   0xEEE1'2A10,  // vmsr fpscr, r2
+                                   0xE590'2040,  // ldr r2, [r0, #64]
+                                   0xE12C'F002,  // msr APSR_nzcvqg, r2
+                                   0xE590'E038,  // ldr lr, [r0, #56]
+                                   0xE890'1FFF,  // ldm r0, {r0-r12}
+                                   0xE320'F000,  // nop (hooked, at 0x3c)
+                                   0xE52D'0008,  // str r0, [sp, #-8]!
+                                   0xE59D'0050,  // ldr r0, [sp, #80] (out)
+                                   0xE580'E038,  // str lr, [r0, #56]
+                                   0xE280'0004,  // add r0, r0, #4
+                                   0xE880'1FFE,  // stm r0, {r1-r12}
+                                   0xE240'0004,  // sub r0, r0, #4
+                                   0xE49D'1008,  // ldr r1, [sp], #8
+                                   0xE580'1000,  // str r1, [r0]
+                                   0xE580'D034,  // str sp, [r0, #52]
+                                   0xE10F'1000,  // mrs r1, apsr
+                                   0xE580'1040,  // str r1, [r0, #64]
+                                   0xEEF1'1A10,  // vmrs r1, fpscr
+                                   0xE580'1044,  // str r1, [r0, #68]
+                                   0xE280'2050,  // add r2, r0, #80
+                                   0xECA2'0B20,  // vstmia r2!, {d0-d15}
+                                   0xE590'3048,  // ldr r3, [r0, #72]
+                                   0xE353'0000,  // cmp r3, #0
+                                   0x1CC2'0B20,  // vstmiane r2, {d16-d31}
+                                   0xE8BD'000C,  // pop {r2, r3}
+                                   0xEEE1'2A10,  // vmsr fpscr, r2
+                                   0xECBD'8B10,  // vpop {d8-d15}
+                                   0xE8BD'8FF2}, // pop {r1, r4-r11, pc}
+                                  false),
+                               false,
+                               0x3C);
+    }
+
+    auto reg_at(context &ctx, std::size_t n) -> std::uint32_t * {
+        // r0..r15 are consecutive 4-byte fields; test_arm32_stubs.cpp checks the layout.
+        return reinterpret_cast<std::uint32_t *>(reinterpret_cast<std::uint8_t *>(&ctx) +
+                                                 offsetof(context, r0) + (n * 4));
+    }
+
+    auto dreg_at(context &ctx, std::size_t n) -> arm32::dreg * {
+        return reinterpret_cast<arm32::dreg *>(reinterpret_cast<std::uint8_t *>(&ctx) +
+                                               offsetof(context, d0) + (n * 8));
+    }
+
+    /// r0-r12 and lr: the core registers the harness loads.
+    constexpr auto loaded(std::size_t n) -> bool {
+        return n <= 12 || n == 14;
+    }
+
+    /// Checks the context against `in`, then overwrites every loaded register, d0-d31, the
+    /// flags and fpscr with `want`, and sp with garbage, which the stub must ignore.
+    struct round_trip {
+        static inline reg_image in {};
+        static inline reg_image want {};
+        static inline int       mismatches {};
+        /// Field of the first mismatch: r0-r15 as 0-15, d0-d31 as 16-47, then the flags, the
+        /// other cpsr bits, the T bit, fpscr and the aliases as 48-52; -1 if none.
+        static inline int first_mismatch {-1};
+        /// The state the target is in.
+        static inline bool thumb {};
+        /// Whether the stub saves d16-d31; when it does not they must read as zero.
+        static inline bool          stub_d32 {};
+        static inline std::uint32_t seen_sp {};
+        static inline std::uint32_t seen_pc {};
+        /// Assigned to ctx.pc when nonzero.
+        static inline std::uint32_t redirect {};
+
+        static void mismatch(int field) {
+            if (mismatches++ == 0) {
+                first_mismatch = field;
+            }
+        }
+
+        static void callback(context &ctx) {
+            for (std::size_t n = 0; n < 16; ++n) {
+                if (loaded(n) && *reg_at(ctx, n) != in.r.at(n)) {
+                    mismatch(static_cast<int>(n));
+                }
+            }
+            for (std::size_t n = 0; n < 32; ++n) {
+                const std::uint64_t expected = n < 16 || stub_d32 ? in.d.at(n) : 0;
+                if (dreg_at(ctx, n)->u64 != expected) {
+                    mismatch(16 + static_cast<int>(n));
+                }
+            }
+            if ((ctx.cpsr & k_apsr_flags) != (in.apsr & k_apsr_flags)) {
+                mismatch(48);
+            }
+            if ((ctx.cpsr & ~(k_apsr_flags | k_t_bit)) != 0) {
+                mismatch(49);
+            }
+            if (((ctx.cpsr & k_t_bit) != 0) != thumb) {
+                mismatch(50);
+            }
+            if (ctx.fpscr != in.fpscr) {
+                mismatch(51);
+            }
+            if (ctx.ip != ctx.r12 || ctx.sp != ctx.r13 || ctx.lr != ctx.r14 || ctx.pc != ctx.r15) {
+                mismatch(52);
+            }
+            seen_sp = ctx.sp;
+            seen_pc = ctx.pc;
+
+            for (std::size_t n = 0; n < 16; ++n) {
+                if (loaded(n)) {
+                    *reg_at(ctx, n) = want.r.at(n);
+                }
+            }
+            ctx.sp = 0xDEAD'BEEFU;
+            for (std::size_t n = 0; n < 32; ++n) {
+                dreg_at(ctx, n)->u64 = want.d.at(n);
+            }
+            ctx.cpsr  = (want.apsr & k_apsr_flags) | (ctx.cpsr & k_t_bit);
+            ctx.fpscr = want.fpscr;
+            if (redirect != 0) {
+                ctx.pc = redirect;
+            }
+        }
+
+        static void reset(std::uint32_t to, bool target_thumb, bool d32) {
+            for (std::size_t n = 0; n < 16; ++n) {
+                in.r.at(n)   = 0xA5A5'0000U | static_cast<std::uint32_t>((n << 8) | n);
+                want.r.at(n) = ~in.r.at(n);
+            }
+            for (std::size_t n = 0; n < 32; ++n) {
+                in.d.at(n)   = 0x0101'0101'0101'0101ULL * (n + 1);
+                want.d.at(n) = ~in.d.at(n);
+            }
+            // N, C, Q and GE 0101 in; Z, V and GE 1010 out.
+            in.apsr   = 0xA805'0000U;
+            want.apsr = 0x500A'0000U;
+            // N and C, DN and IXC in; Z and V, FZ, round towards plus infinity, DZC and IOC
+            // out.
+            in.fpscr       = 0xA200'0010U;
+            want.fpscr     = 0x5140'0003U;
+            in.d32         = detail::arm32::vfp_d32() ? 1U : 0U;
+            mismatches     = 0;
+            first_mismatch = -1;
+            thumb          = target_thumb;
+            stub_d32       = d32;
+            seen_sp        = 0;
+            seen_pc        = 0;
+            redirect       = to;
+        }
+    };
+
+    /// Runs the harness on round_trip::in, storing d16-d31 too when it loads them.
+    auto run_harness(const state_code &c) -> reg_image {
+        using fn = void(const reg_image *, reg_image *);
+        reg_image out {};
+        out.d32 = round_trip::in.d32;
+        c.as<fn>()(&round_trip::in, &out);
+        return out;
+    }
+} // namespace
+
+// Catch2's assertion macros count as branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("ARM32 mid hook patch lands on the stub entry of the target's state", "[mid]") {
+    for (const bool thumb : {false, true}) {
+        CAPTURE(thumb);
+        const auto c = plus1_code(thumb);
+        calls::count = 0;
+        {
+            auto h = mid_hook<test_policies>::create(c.target(), &set_ax_41);
+            REQUIRE(h.has_value());
+            CHECK(h->form() == jump_form::rel32);
+            CHECK(h->original_bytes().size() == 4);
+            const std::uintptr_t entry = branch_target(c.hook(), thumb);
+            if (thumb) {
+                // B.W, opcode bits only.
+                CHECK((u16_at(c.hook()) & 0xF800U) == 0xF000U);
+                CHECK((u16_at(c.hook() + 2) & 0xD000U) == 0x9000U);
+                CHECK(entry % 4 == 0);
+                CHECK(u16_at(entry) == k_stub_bx_pc);
+            } else {
+                CHECK((u32_at(c.hook()) & 0xFF00'0000U) == 0xEA00'0000U);
+                CHECK(u32_at(entry) == k_stub_push);
+            }
+            CHECK(c.as<int(int)>()(5) == 42);
+        }
+        {
+            using P = with_patch<test_policies, patch::abs_only>;
+            auto h  = mid_hook<P>::create(c.target(), &set_ax_41);
+            REQUIRE(h.has_value());
+            CHECK(h->form() == jump_form::abs_indirect);
+            std::uintptr_t literal = 0;
+            if (thumb) {
+                // nop; ldr.w pc, [pc]; .word entry | 1, at a 2-mod-4 target. Its 10 bytes take
+                // three 4-byte instructions; the last 2 are a nop.
+                REQUIRE(h->original_bytes().size() == 12);
+                CHECK(u16_at(c.hook()) == 0xBF00U);
+                CHECK(u32_at(c.hook() + 2) == 0xF000'F8DFU);
+                literal = u32_at(c.hook() + 6);
+                CHECK((literal & 1U) == 1U);
+                CHECK(u16_at(literal & ~std::uintptr_t {1}) == k_stub_bx_pc);
+            } else {
+                // ldr pc, [pc, #-4]; .word entry
+                REQUIRE(h->original_bytes().size() == 8);
+                CHECK(u32_at(c.hook()) == 0xE51F'F004U);
+                literal = u32_at(c.hook() + 4);
+                CHECK(u32_at(literal) == k_stub_push);
+            }
+            CHECK(c.as<int(int)>()(5) == 42);
+        }
+        CHECK(calls::count == 2);
+        CHECK(bytes_at(c.buf.address(), c.bytes.size()) == c.bytes);
+        CHECK(c.as<int(int)>()(5) == 6);
+    }
+}
+
+TEST_CASE("ARM32 mid hook modifies r0 and reads an argument register", "[mid]") {
+    for (const bool thumb : {false, true}) {
+        CAPTURE(thumb);
+        const auto    c    = plus1_code(thumb);
+        std::uint32_t arg  = 0;
+        std::uint32_t pc   = 0;
+        std::uint32_t cpsr = 0;
+        auto          h    = mid_hook<test_policies>::create(c.target(), [&](context &ctx) {
+            arg    = ctx.r0;
+            pc     = ctx.pc;
+            cpsr   = ctx.cpsr;
+            ctx.r0 = 41;
+        });
+        REQUIRE(h.has_value());
+        CHECK(c.as<int(int)>()(1234) == 42);
+        CHECK(arg == 1234);
+        // The relocated add, in the target's state, with bit 0 clear.
+        CHECK((pc & 1U) == 0);
+        CHECK(pc != c.hook());
+        CHECK(((cpsr & k_t_bit) != 0) == thumb);
+        h->reset();
+        CHECK(c.as<int(int)>()(1234) == 1235);
+    }
+}
+
+TEST_CASE("ARM32 mid hook writes d0 as a double", "[mid]") {
+    for (const bool thumb : {false, true}) {
+        CAPTURE(thumb);
+        const auto c    = double_code(thumb);
+        double     seen = 0.0;
+        auto       h    = mid_hook<test_policies>::create(c.target(), [&seen](context &ctx) {
+            seen       = ctx.d0.f64;
+            ctx.d0.f64 = 2.5;
+        });
+        REQUIRE(h.has_value());
+        CHECK(c.as<double(double, double)>()(-1.0, 1.25) == 2.5);
+        CHECK(seen == 1.25);
+    }
+}
+
+TEST_CASE("ARM32 mid hook redirects through pc, into either state", "[mid]") {
+    for (const bool thumb : {false, true}) {
+        CAPTURE(thumb);
+        const auto c = plus1_code(thumb);
+        {
+            // Same state.
+            const auto alt  = ret7_code(thumb);
+            calls::redirect = alt.buf.address();
+            auto h          = mid_hook<test_policies>::create(c.target(), &redirect_rip);
+            REQUIRE(h.has_value());
+            CHECK(c.as<int(int)>()(5) == 7);
+        }
+        {
+            // The other state, by flipping the T bit.
+            // Not through a template: GCC gives each target attribute its own function type,
+            // which mangles like the plain one.
+            const std::uintptr_t to = thumb ? reinterpret_cast<std::uintptr_t>(&a32_ret7)
+                                            : reinterpret_cast<std::uintptr_t>(&t32_ret7);
+            REQUIRE((to & 1U) == (thumb ? 0U : 1U));
+            auto h = mid_hook<test_policies>::create(c.target(), [to](context &ctx) {
+                ctx.pc = static_cast<std::uint32_t>(to & ~std::uintptr_t {1});
+                ctx.cpsr ^= k_t_bit;
+            });
+            REQUIRE(h.has_value());
+            CHECK(c.as<int(int)>()(5) == 7);
+        }
+        CHECK(c.as<int(int)>()(5) == 6);
+    }
+}
+
+// Catch2's assertion macros count as branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("ARM32 every register round-trips through the context", "[mid]") {
+    const bool d32 = detail::arm32::vfp_d32();
+    // Which D register count the CPU (or qemu's model of it) has.
+    INFO("HWCAP_VFPD32: " << d32);
+    for (const auto &[thumb, redirected] :
+         {std::pair {false, false}, {false, true}, {true, false}, {true, true}}) {
+        CAPTURE(thumb, redirected);
+        const auto c    = harness_code(thumb);
+        const auto hook = static_cast<std::uint32_t>(c.hook());
+        // Redirected: skipping the hooked nop resumes the harness right after it, in the same
+        // state.
+        round_trip::reset(redirected ? hook + 4 : 0, thumb, d32);
+        // Alive until the end, so the trampoline seen_pc points into stays mapped.
+        auto h = mid_hook<test_policies>::create(c.target(), &round_trip::callback);
+        REQUIRE(h.has_value());
+        const reg_image out = run_harness(c);
+        CAPTURE(round_trip::first_mismatch);
+        CHECK(round_trip::mismatches == 0);
+        // ctx.pc starts at the relocated nop, bit 0 clear.
+        REQUIRE(round_trip::seen_pc != 0);
+        CHECK((round_trip::seen_pc & 1U) == 0);
+        CHECK(round_trip::seen_pc != hook);
+        CHECK(u32_at(round_trip::seen_pc) == (thumb ? k_nop_w : k_nop_a32));
+        for (std::size_t n = 0; n < 16; ++n) {
+            CAPTURE(n);
+            if (loaded(n)) {
+                CHECK(out.r.at(n) == round_trip::want.r.at(n));
+            }
+        }
+        CHECK(round_trip::seen_sp == out.r.at(13));
+        CHECK((out.apsr & k_apsr_flags) == (round_trip::want.apsr & k_apsr_flags));
+        CHECK(out.fpscr == round_trip::want.fpscr);
+        for (std::size_t n = 0; n < (d32 ? 32U : 16U); ++n) {
+            CAPTURE(n);
+            CHECK(out.d.at(n) == round_trip::want.d.at(n));
+        }
+    }
+}
+
+// Catch2's assertion macros count as branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("ARM32 mid hook with the D32 flag forced clear leaves d16-d31 alone", "[mid]") {
+    const bool d32 = detail::arm32::vfp_d32();
+    for (const bool thumb : {false, true}) {
+        CAPTURE(thumb);
+        const auto c = harness_code(thumb);
+        round_trip::reset(0, thumb, false);
+        reg_image out {};
+        {
+            const forced_d16 force;
+            auto             h = mid_hook<test_policies>::create(c.target(), &round_trip::callback);
+            REQUIRE(h.has_value());
+            out = run_harness(c);
+        }
+        // The callback saw d16-d31 as zero, and its writes to them had no effect.
+        CAPTURE(round_trip::first_mismatch);
+        CHECK(round_trip::mismatches == 0);
+        for (std::size_t n = 0; n < 16; ++n) {
+            CAPTURE(n);
+            CHECK(out.d.at(n) == round_trip::want.d.at(n));
+        }
+        if (d32) {
+            for (std::size_t n = 16; n < 32; ++n) {
+                CAPTURE(n);
+                CHECK(out.d.at(n) == round_trip::in.d.at(n));
+            }
+        }
+        for (std::size_t n = 0; n < 16; ++n) {
+            CAPTURE(n);
+            if (loaded(n)) {
+                CHECK(out.r.at(n) == round_trip::want.r.at(n));
+            }
+        }
+    }
+}
+
+TEST_CASE("ARM32 mid hook runs a capturing lambda in either state", "[mid]") {
+    for (const bool thumb : {false, true}) {
+        CAPTURE(thumb);
+        const auto c     = plus1_code(thumb);
+        int        count = 0;
+        auto h = mid_hook<test_policies>::create(c.target(), [&count](context &) { ++count; });
+        REQUIRE(h.has_value());
+        for (int i = 0; i < 3; ++i) {
+            CHECK(c.as<int(int)>()(i) == i + 1);
+        }
+        CHECK(count == 3);
+    }
+}
+
+TEST_CASE("ARM32 mid hook observer kind in either state", "[mid]") {
+    using P = with_observer<test_policies, recording_observer>;
+    for (const bool thumb : {false, true}) {
+        CAPTURE(thumb);
+        const auto c                  = plus1_code(thumb);
+        recording_observer::patches   = 0;
+        recording_observer::unpatches = 0;
+        auto h                        = mid_hook<P>::create(c.target(), &count_only);
+        REQUIRE(h.has_value());
+        CHECK(recording_observer::patches == 1);
+        CHECK(recording_observer::patch == patch_kind::mid_hook);
+        h->reset();
+        CHECK(recording_observer::unpatches == 1);
+        CHECK(recording_observer::unpatch == patch_kind::mid_hook);
+    }
+}
+#endif

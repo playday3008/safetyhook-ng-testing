@@ -70,6 +70,13 @@ export namespace shng::rv64 {
 } // namespace shng::rv64
 #endif
 
+#ifdef SHNG_ARCH_ARM32
+export namespace shng::arm32 {
+    using shng::arm32::context;
+    using shng::arm32::dreg;
+} // namespace shng::arm32
+#endif
+
 #if defined(SHNG_OS_LINUX) || defined(SHNG_OS_FREEBSD)
 export namespace shng {
     using shng::got_hook;

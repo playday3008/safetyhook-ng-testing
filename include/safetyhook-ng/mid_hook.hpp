@@ -30,18 +30,19 @@ namespace shng {
     namespace detail {
         /// Copies the native mid-hook stub to `stub.write`, patches its callback, user and resume
         /// slots there (on ARM64 also the `B resume`, on RV64 the `JAL x0, resume`, it continues
-        /// with when ctx.pc is unchanged) and flushes the instruction cache at `stub.exec`. Fails
-        /// with errc::not_enough_space if `stub` is smaller than the stub, with
+        /// with when ctx.pc is unchanged; on ARM32 `resume` is stored with bit 0 clear, and the D32
+        /// word says whether the CPU has 32 D registers) and flushes the instruction cache at
+        /// `stub.exec`. Fails with errc::not_enough_space if `stub` is smaller than the stub, with
         /// errc::invalid_argument for a null allocation, callback or resume address, and on ARM64
-        /// and RV64 with errc::ip_relative_out_of_range if `resume` is out of B (JAL) reach of
-        /// the stub.
+        /// and RV64 with errc::ip_relative_out_of_range if `resume` is out of B (JAL) reach of the
+        /// stub.
         SHNG_API auto build_mid_stub(const alloc::allocation &stub,
                                      mid_user_fn              fn,
                                      void                    *user,
                                      std::uintptr_t           resume) -> std::expected<void, error>;
 
         /// Bytes allocated for a stub; at least the largest native stub (SysV x64, 574 bytes;
-        /// AAPCS64 is 400, RV64 LP64D 368).
+        /// AAPCS64 is 400, RV64 LP64D 368, ARM32 EABI hard-float 268).
         inline constexpr std::size_t k_mid_stub_alloc = 576;
 
 #ifdef SHNG_ARCH_ARM64
@@ -50,6 +51,10 @@ namespace shng {
 #elifdef SHNG_ARCH_RV64
         /// `JAL` reaches [-1 MiB, +1 MiB).
         inline constexpr std::uintptr_t k_mid_jal_reach = std::uintptr_t {1} << 20;
+#elifdef SHNG_ARCH_ARM32
+        /// Offset of the ARM32 stub's Thumb entry, where a Thumb target's patch lands; its A32
+        /// entry is at offset 0.
+        inline constexpr std::size_t k_mid_thumb_entry = 12;
 #endif
     } // namespace detail
 
@@ -59,8 +64,9 @@ namespace shng {
     ///
     /// The target is overwritten with an inline-hook jump (5 bytes for rel32, 14 for the x64
     /// absolute form, 4 on ARM64: placed after a BTI pad, or 8 for `BTI c; B` over a PACIASP or
-    /// PACIBSP; on RV64 4, or 8 with options::scratch_register) that must be covered by whole
-    /// instructions before the function ends, as for inline_hook.
+    /// PACIBSP; on RV64 4, or 8 with options::scratch_register; on ARM32 4, or 8 or 10 for
+    /// abs_indirect) that must be covered by whole instructions before the function ends, as for
+    /// inline_hook.
     ///
     /// On x86/x64 the stub saves and restores the general-purpose registers, flags and
     /// xmm0-xmm15 (xmm0-xmm7 on x86). It does not save the upper halves of YMM/ZMM registers,
@@ -102,6 +108,25 @@ namespace shng {
     /// clobbered; if the callback changed ctx.pc, t1 is clobbered (it holds the new pc, reached
     /// through `JALR x0, 0(t1)`). ctx.sp is the entry sp and writing it has no effect. See
     /// rv64::context.
+    ///
+    /// On ARM32 (Linux and FreeBSD) bit 0 of `target` selects its instruction set, as for
+    /// inline_hook: set for Thumb (T32), clear for A32. The patch is `B`/`B.W` to the stub
+    /// (jump_form::rel32), or `LDR pc` to it (jump_form::abs_indirect, 8 bytes, 10 at a 2-mod-4
+    /// Thumb target), which the default patch::prefer_rel32 falls back to when no memory is in
+    /// `B`/`B.W` reach. Neither clobbers a register, so an ARM32 mid hook never fails for reach,
+    /// and allow_scratch_clobber and scratch_register have no effect. A Thumb target's patch
+    /// lands in Thumb state on the stub's Thumb entry, a `BX pc` that switches to the stub's A32
+    /// code without touching a register; an A32 target's lands on its A32 entry. The stub builds
+    /// its frame 8-byte aligned below the entry sp (AAPCS has no red zone, and sp is only
+    /// 4-aligned inside a function), so the callback is entered with an aligned sp. It saves and
+    /// restores r0-r12, lr, the N, Z, C, V, Q and GE flags, fpscr, d0-d15 and, when the CPU has
+    /// 32 D registers (`HWCAP_VFPD32`, read once), d16-d31; on a D16 CPU ctx.d16-ctx.d31 read as
+    /// zero. ctx.pc starts as the relocated original instructions with bit 0 clear, and the T bit
+    /// (bit 5) of ctx.cpsr as the target's state. The stub restores every register and resumes
+    /// by loading pc from memory, which interworks into the state ctx.cpsr's T bit gives, so
+    /// nothing is clobbered whether or not the callback changed ctx.pc; redirecting into the
+    /// other state means flipping that bit along with ctx.pc. ctx.sp is the entry sp and writing
+    /// it has no effect. See arm32::context.
     ///
     /// The Win64 and Windows ARM64 stubs have no unwind information: stack walks through the
     /// callback stop at the stub, and an exception (SEH or C++) must not propagate out of the
@@ -292,6 +317,18 @@ namespace shng {
 #endif
         }
 
+        /// Where the patch at `target` enters the stub at `stub`: on ARM32 the entry for the
+        /// target's state, with bit 0 set for Thumb; elsewhere the stub's start.
+        static auto stub_entry([[maybe_unused]] std::uintptr_t target, std::uintptr_t stub)
+            -> std::uintptr_t {
+#ifdef SHNG_ARCH_ARM32
+            if ((target & 1U) != 0) {
+                return (stub + detail::k_mid_thumb_entry) | 1U;
+            }
+#endif
+            return stub;
+        }
+
         /// Allocates the stub where `form` reaches it, creates the disabled inner hook to it and
         /// builds the stub to resume through the inner hook's trampoline. Leaves nothing behind
         /// on failure.
@@ -317,7 +354,7 @@ namespace shng {
             }
             auto inner = inner_hook::create_form(form,
                                                  target,
-                                                 mem->exec,
+                                                 stub_entry(target, mem->exec),
                                                  o,
                                                  trampoline_range_for(*mem, a->trampoline_size));
             if (!inner) {
