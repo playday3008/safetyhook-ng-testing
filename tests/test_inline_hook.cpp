@@ -1458,6 +1458,23 @@ namespace {
             false);
     }
 
+    /// The PIC address computation `ldr r3, [pc, #n]; add r3, pc` (A32: `add r3, pc, r3`), then
+    /// `ldr r0, [r3]; bx lr`: the literal is the offset from the ADD's pc to a word of 4321.
+    auto pic_code(bool thumb) -> state_code {
+        if (thumb) {
+            // ldr r3, [pc, #8]; add r3, pc; ldr r0, [r3]; bx lr; nop x2; .word 10 (16 - (2 + 4));
+            // .word 4321, as halfwords
+            return make_state_code(
+                le({0x4B02, 0x447B, 0x6818, 0x4770, 0xBF00, 0xBF00, 10, 0, 4321, 0}, true),
+                true);
+        }
+        // ldr r3, [pc, #8]; add r3, pc, r3; ldr r0, [r3]; bx lr; .word 8 (20 - (4 + 8));
+        // .word 4321
+        return make_state_code(le({0xE59F'3008, 0xE08F'3003, 0xE593'0000, 0xE12F'FF1E, 8, 4321},
+                                  false),
+                               false);
+    }
+
     /// cmp r0, #0; bne <7>; mov r0, #9; bx lr; mov r0, #7; bx lr: 9 for 0, else 7.
     auto cond_code(bool thumb) -> state_code {
         if (thumb) {
@@ -1473,8 +1490,8 @@ namespace {
     }
 
     // Compiled targets and destinations in each state. They touch no global: position-
-    // independent code would reach one with `add rN, pc`, which reads pc as a register operand
-    // and so cannot be relocated.
+    // independent code would reach one with `add rN, pc`, which relocates only right after its
+    // literal load, and the compiler may schedule other instructions between the two.
 #    define SHNG_TEST_A32 [[gnu::target("arm")]]
 #    define SHNG_TEST_T32 [[gnu::target("thumb")]]
 
@@ -1604,6 +1621,42 @@ TEST_CASE("ARM32 literal load and ADR in the stolen bytes", "[inline]") {
             CHECK(addr(h->original()) >= far.mem.address());
             slot<hook_t>::hook = std::move(*h);
             check(slot<hook_t>::hook, 8);
+        }
+    }
+}
+
+TEST_CASE("ARM32 PIC literal-plus-pc pair in the stolen bytes", "[inline]") {
+    for (const bool thumb : {false, true}) {
+        CAPTURE(thumb);
+        const auto c  = pic_code(thumb);
+        const auto fn = c.as<int()>();
+        REQUIRE(fn() == 4321);
+
+        const auto check = [&](auto &hook) -> void {
+            CHECK(fn() == 4421);
+            CHECK(hook.original()() == 4321);
+            hook.reset();
+            CHECK(bytes_at(c.buf.address(), c.bytes.size()) == c.bytes);
+            CHECK(fn() == 4321);
+        };
+
+        {
+            // Both states steal the pair, which becomes one pool load.
+            using hook_t = inline_hook<int(), patched<patch::abs_only>>;
+            auto h = hook_t::create(reinterpret_cast<void *>(c.entry()), &slot<hook_t>::plus_100);
+            REQUIRE(h.has_value());
+            CHECK(h->original_bytes().size() == 8);
+            slot<hook_t>::hook = std::move(*h);
+            check(slot<hook_t>::hook);
+        }
+        {
+            // T32 steals the pair; A32 only the LDR, and its ADD runs in place.
+            using hook_t = inline_hook<int(), patched<patch::rel32_only>>;
+            auto h = hook_t::create(reinterpret_cast<void *>(c.entry()), &slot<hook_t>::plus_100);
+            REQUIRE(h.has_value());
+            CHECK(h->original_bytes().size() == 4);
+            slot<hook_t>::hook = std::move(*h);
+            check(slot<hook_t>::hook);
         }
     }
 }

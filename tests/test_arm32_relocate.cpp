@@ -808,6 +808,111 @@ TEST_CASE("ADR value inside the stolen range refused", "[arm32]") {
     }
 }
 
+namespace {
+    /// The 4-byte literal `i` reads, from the modelled memory.
+    auto literal_word(const run &r, const insn &i) -> std::uint32_t {
+        std::uint32_t w = 0;
+        for (std::size_t n = 0; n < 4; ++n) {
+            w |= static_cast<std::uint32_t>(mem_byte(i.target + n, r.at, r.in_code)) << (8 * n);
+        }
+        return w;
+    }
+
+    /// A fused PIC pair relocated to one `LDR rX` at offset 0: the pool holds the literal plus
+    /// the ADD's pc, and both originals map to the load.
+    auto check_pic_pair(const run &r, std::uint8_t rx, std::uintptr_t add_pc) -> void {
+        REQUIRE(r.out.size == 4);
+        const insn l = out_insn(r, 0);
+        CHECK(l.kind == kind::pc_rel_load);
+        CHECK(l.reg == rx);
+        CHECK(l.literal_size == 4);
+        CHECK(pool_u32(r, l.target) ==
+              static_cast<std::uint32_t>(literal_word(r, r.in.front()) + add_pc));
+        CHECK(r.out.maps.at(0).to == r.dest);
+        CHECK(r.out.maps.at(1).from == r.in.at(1).address);
+        CHECK(r.out.maps.at(1).to == r.dest);
+        check_back(r, {{0, r.at}});
+    }
+
+    constexpr std::uint16_t k_t_ldr_r3     = 0x4B02U;      // ldr r3, [pc, #8]
+    constexpr std::uint16_t k_t_add_r3_pc  = 0x447BU;      // add r3, pc
+    constexpr std::uint16_t k_t_add_r2_pc  = 0x447AU;      // add r2, pc
+    constexpr std::uint32_t k_t_ldr_w_r9   = 0x9008'F8DFU; // ldr.w r9, [pc, #8]
+    constexpr std::uint16_t k_t_add_r9_pc  = 0x44F9U;      // add r9, pc
+    constexpr std::uint16_t k_t_itt_eq     = 0xBF04U;      // itt eq
+    constexpr std::uint16_t k_t_beq_n_0    = 0xD000U;      // beq.n #0
+    constexpr std::uint32_t k_a_ldr_r3     = 0xE59F'3008U; // ldr r3, [pc, #8]
+    constexpr std::uint32_t k_a_ldrne_r3   = 0x159F'3008U; // ldrne r3, [pc, #8]
+    constexpr std::uint32_t k_a_add_r3_pc  = 0xE08F'3003U; // add r3, pc, r3
+    constexpr std::uint32_t k_a_add_r3_r3  = 0xE083'300FU; // add r3, r3, pc
+    constexpr std::uint32_t k_a_adds_r3_pc = 0xE09F'3003U; // adds r3, pc, r3
+    constexpr std::uint32_t k_a_add_r2_pc  = 0xE08F'2003U; // add r2, pc, r3
+} // namespace
+
+TEST_CASE("PIC literal-plus-pc pair becomes one pool load", "[arm32]") {
+    SECTION("T16 LDR and ADD") {
+        for (const std::uintptr_t at : k_t32_src) {
+            for (const std::uintptr_t dest : k_t32_far) {
+                CAPTURE(at, dest);
+                const run r =
+                    relocate(isa::thumb, at, code {}.t16(k_t_ldr_r3).t16(k_t_add_r3_pc), dest);
+                // T32 reads the ADD's pc as its address + 4, not word-aligned.
+                check_pic_pair(r, 3, at + 2 + 4);
+            }
+        }
+    }
+    SECTION("T32.W LDR and T16 ADD of a high register") {
+        for (const std::uintptr_t at : k_t32_src) {
+            for (const std::uintptr_t dest : k_t32_far) {
+                CAPTURE(at, dest);
+                const run r =
+                    relocate(isa::thumb, at, code {}.w32(k_t_ldr_w_r9).t16(k_t_add_r9_pc), dest);
+                check_pic_pair(r, 9, at + 4 + 4);
+            }
+        }
+    }
+    SECTION("A32, both operand orders") {
+        for (const std::uint32_t add : {k_a_add_r3_pc, k_a_add_r3_r3}) {
+            CAPTURE(add);
+            const run r = relocate(isa::arm, k_src, code {}.w32(k_a_ldr_r3).w32(add), k_far);
+            check_pic_pair(r, 3, k_src + 4 + 8);
+        }
+    }
+    SECTION("the pair followed by more code") {
+        const run r = relocate(isa::thumb,
+                               k_src,
+                               code {}.t16(k_t_ldr_r3).t16(k_t_add_r3_pc).t16(k_t_movs_r0),
+                               k_far);
+        REQUIRE(r.out.size == 6);
+        CHECK(u16_at(r, 4) == k_t_movs_r0);
+        CHECK(r.out.maps.at(2).to == k_far + 4);
+        check_back(r, {{0, k_src}, {4, k_src + 4}});
+    }
+}
+
+TEST_CASE("PIC ADD without its partner refused", "[arm32]") {
+    const auto refused = [](isa mode, const code &c, std::uintptr_t at_fault) -> void {
+        auto [r, out] = try_relocate(mode, k_src, c, k_far);
+        REQUIRE_FALSE(out.has_value());
+        CHECK(out.error().code == errc::unsupported_instruction);
+        CHECK(out.error().address == at_fault);
+    };
+    // Alone.
+    refused(isa::thumb, code {}.t16(k_t_add_r3_pc), k_src);
+    refused(isa::arm, code {}.w32(k_a_add_r3_pc), k_src);
+    // A different register than the load's Rt.
+    refused(isa::thumb, code {}.t16(k_t_ldr_r3).t16(k_t_add_r2_pc), k_src + 2);
+    refused(isa::arm, code {}.w32(k_a_ldr_r3).w32(k_a_add_r2_pc), k_src + 4);
+    // A conditional load.
+    refused(isa::arm, code {}.w32(k_a_ldrne_r3).w32(k_a_add_r3_pc), k_src + 4);
+    // ADDS writes flags.
+    refused(isa::arm, code {}.w32(k_a_ldr_r3).w32(k_a_adds_r3_pc), k_src + 4);
+    // Inside an IT block.
+    refused(isa::thumb, code {}.t16(k_t_itt_eq).t16(k_t_ldr_r3).t16(k_t_add_r3_pc), k_src + 2);
+    // A branch to the fused ADD would skip the load that now does its work.
+    refused(isa::thumb, code {}.t16(k_t_beq_n_0).t16(k_t_ldr_r3).t16(k_t_add_r3_pc), k_src);
+}
+
 TEST_CASE("ADD pc, pc, #imm becomes a far jump", "[arm32]") {
     const run r = relocate(isa::arm, k_src, code {}.w32(k_a_add_pc), k_far);
     CHECK(check_far(r, 0, k_src + 16) == r.out.size);

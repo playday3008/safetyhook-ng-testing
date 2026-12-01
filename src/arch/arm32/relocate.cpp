@@ -1,6 +1,7 @@
 #include "arch/arm32/relocate.hpp"
 
 #include <algorithm>
+#include <ranges>
 
 namespace shng::detail::arm32 {
     namespace {
@@ -23,6 +24,8 @@ namespace shng::detail::arm32 {
             load,
             /// ADR as `LDR rd` from a pool slot holding the value.
             adr_load,
+            /// The ADD of a PIC pair, folded into the load before it: emits nothing.
+            fused,
             far_jump,
             /// T32: 16-bit inverted B<c> or CBZ/CBNZ over a B.W.
             cond_near,
@@ -42,6 +45,10 @@ namespace shng::detail::arm32 {
             /// An internal CBZ whose target the 16-bit form no longer reaches.
             bool          cbz_long {};
             std::uint16_t pool {};
+            /// The ADD of a PIC pair, folded into the load before it.
+            bool fused {};
+            /// On the load of a PIC pair: the pc its ADD read, added to the pool copy; 0 for none.
+            std::uintptr_t pic_add {};
         };
 
         // ADD lr, pc, #4
@@ -70,6 +77,8 @@ namespace shng::detail::arm32 {
                 case form::copy:
                 case form::nop:
                     return length;
+                case form::fused:
+                    return 0;
                 case form::cbz:
                     return k_t16_size;
                 case form::branch:
@@ -204,7 +213,32 @@ namespace shng::detail::arm32 {
                                                                                 : form::cond_far;
         }
 
+        /// True if `add` computes `rX = rX + pc` for the rX that `ldr`, a word literal load
+        /// right before it, loads: T16 `ADD rX, pc`, or A32 `ADD rX, pc, rX` or `ADD rX, rX, pc`
+        /// (register, no shift, no S, AL). Position-independent code builds addresses this way.
+        /// The ADD reads pc as a register operand, so the decoder leaves it unsupported; it is
+        /// recognised here from its bits, where its partner is known.
+        auto pic_pair(const insn &ldr, const insn &add) -> bool {
+            if (ldr.kind != kind::pc_rel_load || ldr.literal_size != 4 || ldr.simd_literal ||
+                ldr.cond != k_cond_al || ldr.reg == k_pc || add.kind != kind::unsupported) {
+                return false;
+            }
+            const std::uint32_t x = ldr.reg;
+            const std::uint32_t w = add.raw;
+            if (add.thumb) {
+                return add.length == k_t16_size && (w & 0xFF78U) == 0x4478U &&
+                       ((w & 7U) | ((w >> 4) & 8U)) == x;
+            }
+            const std::uint32_t rn = (w >> 16) & 0xFU;
+            const std::uint32_t rm = w & 0xFU;
+            return (w & 0xFFF0'0FF0U) == 0xE080'0000U && ((w >> 12) & 0xFU) == x &&
+                   ((rn == k_pc && rm == x) || (rn == x && rm == k_pc));
+        }
+
         auto choose(const insn &i, const slot &s, std::uintptr_t here) -> form {
+            if (s.fused) {
+                return form::fused;
+            }
             const bool internal    = s.internal != k_none;
             const bool conditional = !i.thumb && i.cond != k_cond_al;
             switch (i.kind) {
@@ -292,6 +326,15 @@ namespace shng::detail::arm32 {
             } else {
                 it_left = i.it_mask;
             }
+            // Index bounded by the loop.
+            // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+            if (n != 0 && pic_pair(insns[n - 1], i)) {
+                // The pair becomes one load of literal + the ADD's pc.
+                s.fused              = true;
+                slots[n - 1].pic_add = thumb ? t32_pc(i.address) : a32_pc(i.address);
+                continue;
+            }
+            // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             if (!copyable && !is_branch(i) && i.kind != kind::pc_rel_load &&
                 i.kind != kind::pc_rel_addr) {
                 return make_error(errc::unsupported_instruction, i.address);
@@ -320,6 +363,15 @@ namespace shng::detail::arm32 {
         // The span ends inside an IT block.
         if (it_left != 0) {
             return make_error(errc::unsupported_instruction, insns.back().address);
+        }
+        // A branch to a fused ADD would skip the load that now does its work.
+        for (std::size_t n = 0; n < insns.size(); ++n) {
+            // Index bounded by the capacity guard.
+            // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+            if (slots[n].internal != k_none && slots[slots[n].internal].fused) {
+                return make_error(errc::unsupported_instruction, insns[n].address);
+            }
+            // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
         }
 
         // Pass 2: lay out. Each form depends only on its own address, except an internal CBZ,
@@ -371,7 +423,9 @@ namespace shng::detail::arm32 {
                                                              : code_of(i.target);
             code_writer          w {out.code.data() + s.offset};
 
-            out.maps[n]     = threads::ip_map {.from = i.address, .to = here};
+            // A thread at a fused ADD holds only the literal; the fused load redoes both.
+            out.maps[n]     = threads::ip_map {.from = i.address,
+                                               .to   = s.fused ? dest + slots[n - 1].offset : here};
             const auto back = [&](std::uintptr_t at, std::uintptr_t original) -> void {
                 out.back_maps[out.back_count++] = threads::ip_map {.from = at, .to = original};
             };
@@ -400,13 +454,15 @@ namespace shng::detail::arm32 {
             const std::uintptr_t taken = i.kind == kind::pc_rel_addr ? i.address : i.target;
             const std::uint32_t  cond  = i.cond;
 
-            // The far form maps its own instructions.
-            if (s.shape != form::far_jump) {
+            // The far form maps its own instructions; a fused ADD has none.
+            if (s.shape != form::far_jump && s.shape != form::fused) {
                 back(here, i.address);
             }
             switch (s.shape) {
                 case form::copy:
                     w.bytes(i.bytes.data(), i.length);
+                    break;
+                case form::fused:
                     break;
                 case form::nop:
                     w.u32(thumb ? k_nop_t32 : k_nop_a32);
@@ -438,9 +494,18 @@ namespace shng::detail::arm32 {
                 case form::load: {
                     const std::uintptr_t at = take_slot(pool_bytes(i));
                     w.u32(literal_load(i, here, at));
-                    std::copy_n(literal_source.subspan(i.target - window.address).begin(),
-                                i.literal_size,
-                                out.pool.begin() + static_cast<std::ptrdiff_t>(at - pool));
+                    const auto literal =
+                        literal_source.subspan(i.target - window.address, i.literal_size);
+                    std::ranges::copy(literal,
+                                      out.pool.begin() + static_cast<std::ptrdiff_t>(at - pool));
+                    if (s.pic_add != 0) {
+                        std::uint32_t v = 0;
+                        for (const std::uint8_t byte : literal | std::views::reverse) {
+                            v = (v << 8) | byte;
+                        }
+                        code_writer {out.pool.data() + (at - pool)}.u32(
+                            v + static_cast<std::uint32_t>(s.pic_add));
+                    }
                     break;
                 }
                 case form::adr_load: {

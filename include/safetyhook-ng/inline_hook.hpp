@@ -290,11 +290,12 @@ namespace shng {
             /// 16-bit `NOP`s, and a stolen `IT` takes its whole block (up to four instructions)
             /// with it, so the stolen range ends at the block's end. A target inside an IT block
             /// cannot be recognised as one and is not supported, as a target in the middle of an
-            /// instruction is not. Stolen instructions that read pc as a register operand (for
-            /// example `add rN, pc` in position-independent code, or `TBB`/`TBH`), a pc-relative
-            /// one inside an IT block, and an `ADR` whose value lies in the stolen bytes fail
-            /// with errc::unsupported_instruction. Literal loads are copied into the trampoline
-            /// with the value the literal held at creation.
+            /// instruction is not. A position-independent `LDR rX, [pc, #imm]; ADD rX, pc` pair is
+            /// relocated as one load. Other stolen instructions that read pc as a register operand
+            /// (for example an `ADD` of pc that does not complete such a pair, or `TBB`/`TBH`), a
+            /// pc-relative one inside an IT block, and an `ADR` whose value lies in the stolen
+            /// bytes fail with errc::unsupported_instruction. Literal loads are copied into the
+            /// trampoline with the value the literal held at creation.
             [[nodiscard]] static auto
                 create(fn_type target, fn_type destination, const options &o = {})
                     -> std::expected<Derived, error> {

@@ -85,6 +85,12 @@ namespace shng::detail::arm32 {
     ///     the value. With rd = pc, the far form to the value (A32, interworking as the original
     ///     does, behind `B<!c>` when conditional) or to the value with bit 0 set (T32). A value
     ///     inside the stolen range is refused: those bytes hold the patch once it is enabled.
+    ///   - PIC pair: a word literal `LDR rX, [pc, #imm]` (unconditional, outside IT) immediately
+    ///     followed by T16 `ADD rX, pc`, or A32 `ADD rX, pc, rX` or `ADD rX, rX, pc` (register,
+    ///     no shift, no S, AL), becomes one `LDR rX` from a pool slot holding the literal plus
+    ///     the ADD's pc (its address + 4 in T32, not word-aligned as a literal load's base is;
+    ///     + 8 in A32). The ADD emits nothing, and its ip map points at that load. Without the
+    ///     partner, `ADD rX, pc` is refused.
     ///   - An `IT` and the instructions of its block are copied verbatim and contiguously when
     ///     none of them is pc-relative.
     ///   - Every other plain, return or indirect-branch instruction is copied as is.
@@ -101,7 +107,8 @@ namespace shng::detail::arm32 {
     /// misaligned `dest`, or a `literal_source` smaller than the window;
     /// errc::unsupported_instruction for `TBB`/`TBH`, any other instruction that reads pc, a
     /// pc-relative instruction inside an IT block, a span that ends inside an IT block, an ADR
-    /// value inside the stolen range, and a branch into the middle of a stolen instruction;
+    /// value inside the stolen range, a branch to the ADD of a PIC pair, and a branch into the
+    /// middle of a stolen instruction;
     /// errc::not_enough_space for more than 16 instructions. Every load reaches its pool slot
     /// within that limit (static_assert in relocate.cpp).
     auto relocate(std::span<const decode::insn> insns,
