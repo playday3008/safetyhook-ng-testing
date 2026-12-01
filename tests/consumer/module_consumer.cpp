@@ -54,8 +54,12 @@ namespace {
     static_assert(sizeof(shng::rv64::freg) == 8);
     static_assert(std::is_same_v<shng::context, shng::rv64::context>);
     static_assert(requires(shng::options o) { o.scratch_register; });
+#elifdef SHNG_ARCH_ARM32
+    static_assert(sizeof(shng::arm32::dreg) == 8);
+    static_assert(std::is_same_v<shng::context, shng::arm32::context>);
 #endif
-#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64) || \
+    defined(SHNG_ARCH_ARM32)
     static_assert(shng::patch::patch_policy<shng::patch::abs_only>);
 #endif
 

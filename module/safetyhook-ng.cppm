@@ -168,7 +168,8 @@ export namespace shng::threads {
 } // namespace shng::threads
 
 export namespace shng::patch {
-#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
+#if defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64) || \
+    defined(SHNG_ARCH_ARM32)
     using shng::patch::abs_only;
 #endif
     using shng::patch::hot_patch_first;

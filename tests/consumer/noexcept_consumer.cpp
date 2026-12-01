@@ -1,5 +1,7 @@
 // Built with -fno-exceptions -fno-rtti (MSVC: /EHs-c- /GR-). Only the umbrella header is
 // included, and every hook template is instantiated with the default and a custom policy pack.
+#include <cstdint>
+
 #include <safetyhook-ng.hpp>
 
 namespace {
@@ -82,6 +84,20 @@ namespace {
             int(int, int),
             shng::with_patch<custom_policies, shng::patch::abs_only>>::create(target, &add_hooked);
         if (!ab) {
+            return false;
+        }
+#elifdef SHNG_ARCH_ARM32
+        // The absolute form is a clobber-free LDR pc literal and needs no opt-in. Bit 0 of the
+        // target selects Thumb.
+        auto ab = shng::inline_hook<
+            int(int, int),
+            shng::with_patch<custom_policies, shng::patch::abs_only>>::create(target, &add_hooked);
+        if (!ab) {
+            return false;
+        }
+        auto thumb = reinterpret_cast<void *>(reinterpret_cast<std::uintptr_t>(target) | 1U);
+        auto mt    = shng::mid_hook<custom_policies>::create(thumb, &mid_noop);
+        if (!mt) {
             return false;
         }
 #endif
