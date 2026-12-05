@@ -98,6 +98,10 @@ namespace shng::threads {
     struct freebsd_signal_stop {
         static_assert(Offset >= 0);
 
+        /// `Offset`, for what else takes a signal by this policy's rule: a breakpoint hook's
+        /// reset() does, for as long as it waits for threads to leave the trap handler.
+        static constexpr int signal_offset = Offset;
+
         template<memory::memory_policy M>
         static auto run_frozen(std::span<const ip_map>                            maps,
                                detail::function_ref<std::expected<void, error>()> fn,

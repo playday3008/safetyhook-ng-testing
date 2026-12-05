@@ -65,6 +65,7 @@ set(SHNG_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/alloc.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/block_heap.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/breakpoint_engine.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/breakpoint_registry.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/call_site_engine.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/error.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/freeze_lock.cpp"

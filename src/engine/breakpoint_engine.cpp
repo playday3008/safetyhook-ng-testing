@@ -6,6 +6,8 @@
 #include <safetyhook-ng/detail/engine.hpp>
 #include <safetyhook-ng/error.hpp>
 
+#include "engine/breakpoint_registry.hpp"
+
 #if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
 #    include "arch/x86/breakpoint.hpp"
 #endif
@@ -37,3 +39,13 @@ namespace shng::detail {
     }
 #endif
 } // namespace shng::detail
+
+namespace shng::detail::bp {
+    auto is_trap([[maybe_unused]] std::uintptr_t address) -> bool {
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+        return *reinterpret_cast<const std::uint8_t *>(address) == x86::k_trap_opcode;
+#else
+        return false;
+#endif
+    }
+} // namespace shng::detail::bp

@@ -2,35 +2,121 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
+#include <array>
 #include <concepts>
 #include <expected>
+#include <memory>
+#include <new>
 #include <span>
+#include <type_traits>
 #include <utility>
 
 #include <safetyhook-ng/config.hpp>
 #include <safetyhook-ng/context.hpp>
+#include <safetyhook-ng/detail/breakpoint.hpp>
 #include <safetyhook-ng/detail/engine.hpp>
 #include <safetyhook-ng/error.hpp>
+#include <safetyhook-ng/heap.hpp>
 #include <safetyhook-ng/mid_hook.hpp>
 #include <safetyhook-ng/options.hpp>
+#include <safetyhook-ng/os.hpp>
+#include <safetyhook-ng/policy/alloc.hpp>
 #include <safetyhook-ng/policy/default_policies.hpp>
 
 namespace shng {
-    /// How a breakpoint hook traps execution at its target.
-    enum class breakpoint_kind : std::uint8_t {
-        /// A trap instruction written over the start of the target.
-        software,
-        /// A CPU debug register; no code is written.
-        hardware,
-    };
-
-    /// Runs a callback, with the mid-hook contract (shng::context, pc redirect), when execution
-    /// reaches an instruction, by trapping on it. The hooked instruction runs out of line in a
-    /// slot, so the target is never overwritten by more than the trap.
+    /// Runs a callback when execution reaches an instruction, by trapping on it. The callback
+    /// has the mid-hook contract: it sees, and may change, the registers in shng::context, and
+    /// execution resumes at ctx's pc, which starts as the hooked instruction's out-of-line copy
+    /// in a slot, so leaving it alone runs that instruction and continues after it. On x86
+    /// `trampoline_rsp`/`trampoline_esp` starts pointing at `rip`/`eip`; setting it to the
+    /// address S of another slot resumes at `*S` with the stack pointer just above S, so
+    /// `trampoline_rsp = rsp` at a function entry returns to the caller. The stack pointer is
+    /// never restored from the context. A callback written for mid_hook works unchanged.
     ///
-    /// Move-only. create validates its arguments; installing the trap is not implemented yet and
-    /// fails with errc::not_supported.
+    /// A software breakpoint overwrites the start of the target instruction with the
+    /// architecture's trap (x86: the one-byte `INT3`), so, unlike a mid hook, it needs no
+    /// branch reach, steals no neighbouring instruction and clobbers no register. The price is
+    /// a kernel round trip (a signal) per hit: microseconds, against nanoseconds for a mid hook.
+    /// The instruction must be one the relocator can move; creation fails with its error
+    /// otherwise.
+    ///
+    /// The trap is taken by one process-wide handler, installed the first time a breakpoint
+    /// hook is enabled and kept for the life of the process. On POSIX it is the SIGTRAP action,
+    /// with SA_SIGINFO | SA_ONSTACK | SA_NODEFER; every SIGTRAP that is not a breakpoint hook's
+    /// is passed to the action it replaced. Consequences:
+    /// - An application that replaces the SIGTRAP action afterwards loses its breakpoint hooks:
+    ///   a hit then reaches that action instead.
+    /// - A thread that has SIGTRAP blocked (pthread_sigmask) when it hits a breakpoint kills
+    ///   the process: the kernel does not deliver a blocked trap, it forces the default action.
+    /// - A debugger sees the trap first; whether the hook runs is the debugger's choice.
+    /// - On Linux x86 a trap is recognised as `INT3` by the kernel's siginfo and the registry.
+    ///   A thread that took the trap of a hook that has since been disabled or destroyed
+    ///   re-executes the restored instruction, and one that meets the hook's trap while the
+    ///   hook is being enabled or disabled takes it again. Every other SIGTRAP reaches the
+    ///   previous action: a foreign `INT3`, the two-byte `INT 3` (`CD 03`), the program's own
+    ///   `INT3` under a hook that is disabled, and a trap that something else writes over the
+    ///   address of a disabled or destroyed hook.
+    ///
+    /// The callback runs on the trapping thread, inside the handler: on any thread,
+    /// concurrently, and while that thread holds whatever locks the hooked code holds, as a
+    /// mid-hook callback does. It may itself run code that holds a breakpoint hook. On x86 it
+    /// sees the general-purpose registers, flags and xmm0-xmm15 (xmm0-xmm7 on x86); the rest of
+    /// the FPU state is whatever the callback leaves, restored by the kernel on return.
+    ///
+    /// At most one breakpoint hook exists per target address, enabled or not, and at most 256
+    /// software breakpoint hooks per process.
+    ///
+    /// Move-only. Destroying the hook (or reset()) disables it, waits until no thread is inside
+    /// its callback, then makes sure no thread is still on its way from the handler into the
+    /// slot: every thread that last left the handler for this hook is sent a probe signal,
+    /// which it can take only once it is back from the handler. The probe's handler moves a
+    /// thread it finds in the slot back to the target, and reset() waits for each thread to
+    /// answer or to be gone. It then moves the threads that are in the slot for any other
+    /// reason back to the target (one more freeze with the thread policy) and frees the slot
+    /// and the callable.
+    ///
+    /// The probe signal is taken for the duration of that wait only, and only when some other
+    /// thread has to be asked, by the rule of the freezing thread policies: the first
+    /// real-time signal in [SIGRTMIN + Offset, SIGRTMAX] whose action is SIG_DFL, with Offset
+    /// that of `Policies::threads` if it is threads::linux_signal_stop<Offset> (or declares a
+    /// `signal_offset`), else 0. Its handler runs with SA_RESTART. Before the previous action
+    /// is restored, every probe still pending is discarded, so none arrives later; the freeze
+    /// lock is held meanwhile, so no freeze competes for the signal. What
+    /// threads::linux_signal_stop documents for its stop signal holds for the probe as well:
+    /// an application that uses a real-time signal with the action SIG_DFL, blocking it and
+    /// reading it with sigwaitinfo or a signalfd, can have that signal taken and instances of
+    /// it consumed or discarded; give such signals a lower number than SIGRTMIN + Offset.
+    ///
+    /// The slot is leaked instead of freed whenever that cannot be established:
+    /// - reset() called from inside the hook's own callback, where the wait would never end
+    ///   (the callable is leaked too);
+    /// - a thread that does not answer the probe within options::freeze_timeout_ms, which
+    ///   reset() then waits out: one that keeps the probe signal blocked (a thread that
+    ///   blocks every signal, say in sigwait, after having hit the hook), or is stopped, or
+    ///   frozen by a cgroup freezer, or asleep in a fault another process has to resolve;
+    /// - no free real-time signal in the range, or the freeze lock not taken within
+    ///   options::lock_timeout_ms;
+    /// - a thread that could not be tracked because more than 1024 threads have taken
+    ///   breakpoint traps;
+    /// - a failed freeze;
+    /// - a hooked instruction that is a call through a register or memory, or a far call: it
+    ///   runs from the slot, so its return address is the slot's. A relative call does not: the
+    ///   slot pushes the original return address and jumps to the callee.
+    ///
+    /// Not covered, as for every hook type: a thread that was interrupted in the slot by a
+    /// signal handler of the application and is still inside that handler. Neither the probe
+    /// nor a freeze sees the interrupted context.
+    ///
+    /// With threads::none the probe wait is the same but nothing moves a thread that was never
+    /// in the handler's way out of the slot afterwards, so the caller must rule out that
+    /// another thread is executing the hooked instruction while the hook is reset, as for
+    /// every other hook type under that policy. If disabling fails, everything is leaked and
+    /// the hook stays armed. Two hooks whose callbacks each reset the other from different
+    /// threads wait for each other forever.
+    ///
+    /// breakpoint_kind::hardware is not implemented yet and fails with errc::not_supported.
     template<policy_pack Policies = default_policies>
     class breakpoint_hook {
       public:
@@ -38,25 +124,33 @@ namespace shng {
         breakpoint_hook(const breakpoint_hook &)                     = delete;
         auto operator=(const breakpoint_hook &) -> breakpoint_hook & = delete;
         breakpoint_hook(breakpoint_hook &&other) noexcept
-            : target_(std::exchange(other.target_, {})),
-              kind_(std::exchange(other.kind_, {})) {}
+            : s_(std::exchange(other.s_, {})),
+              box_(std::exchange(other.box_, {})) {}
         auto operator=(breakpoint_hook &&other) noexcept -> breakpoint_hook & {
             if (this != &other) {
                 reset();
-                target_ = std::exchange(other.target_, {});
-                kind_   = std::exchange(other.kind_, {});
+                s_   = std::exchange(other.s_, {});
+                box_ = std::exchange(other.box_, {});
             }
             return *this;
         }
         ~breakpoint_hook() { reset(); }
 
-        /// Fails with errc::invalid_argument for a null `target` or `fn`.
+        /// Hooks the instruction at `target` so `fn` runs before it. Unless `o.start_disabled`,
+        /// the hook is then enabled once, and an enable failure is returned as is. Fails with
+        /// errc::invalid_argument for a null `target` or `fn` or a target that already has a
+        /// breakpoint hook, errc::not_enough_space when the process has 256 already,
+        /// errc::not_supported where breakpoint hooks are not implemented, and otherwise with
+        /// the decoder's, the relocator's or the allocator's error.
         [[nodiscard]] static auto create(void           *target,
                                          mid_fn          fn,
                                          const options  &o    = {},
                                          breakpoint_kind kind = breakpoint_kind::software)
             -> std::expected<breakpoint_hook, error> {
-            return create_checked(target, fn != nullptr, o, kind);
+            if (fn == nullptr) {
+                return make_error(errc::invalid_argument, reinterpret_cast<std::uintptr_t>(target));
+            }
+            return create_with(target, &call_fn, reinterpret_cast<void *>(fn), {}, o, kind);
         }
 
         /// As above, with `user` passed to `fn` on every call.
@@ -66,11 +160,15 @@ namespace shng {
                                          const options  &o    = {},
                                          breakpoint_kind kind = breakpoint_kind::software)
             -> std::expected<breakpoint_hook, error> {
-            static_cast<void>(user);
-            return create_checked(target, fn != nullptr, o, kind);
+            if (fn == nullptr) {
+                return make_error(errc::invalid_argument, reinterpret_cast<std::uintptr_t>(target));
+            }
+            return create_with(target, fn, user, {}, o, kind);
         }
 
-        /// As above, with a callable (such as a capturing lambda).
+        /// As above, with a callable (such as a capturing lambda) moved or copied into a box
+        /// allocated from shng::current_heap() and owned by the hook. Fails with
+        /// errc::bad_allocation if the heap returns null.
         template<class F>
             requires std::invocable<F &, context &>
         [[nodiscard]] static auto create(void           *target,
@@ -78,45 +176,308 @@ namespace shng {
                                          const options  &o    = {},
                                          breakpoint_kind kind = breakpoint_kind::software)
             -> std::expected<breakpoint_hook, error> {
-            static_cast<void>(callable);
-            return create_checked(target, true, o, kind);
+            using T = std::remove_cvref_t<F>;
+            // Placement new writes through `space`, which the check does not see.
+            // NOLINTNEXTLINE(misc-const-correctness)
+            void *space = current_heap().allocate(sizeof(T), alignof(T));
+            if (space == nullptr) {
+                return make_error(errc::bad_allocation);
+            }
+            // The box owns the object and destroys it through destroy_box.
+            // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
+            T *obj = ::new (space) T(std::forward<F>(callable));
+            return create_with(target, &call_box<T>, obj, box {obj, &destroy_box<T>}, o, kind);
         }
 
-        [[nodiscard]] auto target() const -> std::uintptr_t { return target_; }
-        [[nodiscard]] auto kind() const -> breakpoint_kind { return kind_; }
+        [[nodiscard]] auto target() const -> std::uintptr_t { return s_.target; }
+        [[nodiscard]] auto kind() const -> breakpoint_kind { return s_.kind; }
         /// Software: the bytes the trap replaced. Hardware: empty.
-        [[nodiscard]] auto original_bytes() const -> std::span<const std::uint8_t> { return {}; }
-        /// errc::already_enabled if the breakpoint is armed.
+        [[nodiscard]] auto original_bytes() const -> std::span<const std::uint8_t> {
+            return {s_.original.data(), s_.trap_size};
+        }
+
+        /// Writes the trap. errc::already_enabled if it is in place.
         [[nodiscard]] auto enable() -> std::expected<void, error> {
-            return make_error(errc::not_supported, target_);
+            if (s_.rec == nullptr) {
+                return make_error(errc::invalid_argument);
+            }
+            if (s_.enabled) {
+                return make_error(errc::already_enabled, s_.target);
+            }
+            if (auto r = detail::bp::ensure_handler(); !r) {
+                return r;
+            }
+            // Counted as possibly in memory, and armed, before the trap exists: a thread that
+            // traps on it finds it armed, or at least knows whose trap it is.
+            s_.rec->trap_writes.fetch_add(1);
+            s_.rec->armed.store(true);
+            const std::span<const std::uint8_t> bytes {s_.trap.data(), s_.trap_size};
+            if (auto r = write_frozen({}, bytes); !r) {
+                s_.rec->armed.store(false);
+                s_.rec->trap_writes.fetch_add(1);
+                return r;
+            }
+            s_.enabled     = true;
+            s_.was_enabled = true;
+            Policies::observer::on_patch(s_.rec->trap_address,
+                                         original_bytes(),
+                                         bytes,
+                                         patch_kind::breakpoint);
+            return {};
         }
-        /// errc::not_enabled if the breakpoint is not armed.
+
+        /// Writes the original bytes back and moves every thread that is in the slot back to
+        /// the target. errc::not_enabled if the trap is not in place. A thread that trapped
+        /// just before may still run the callback once.
         [[nodiscard]] auto disable() -> std::expected<void, error> {
-            return make_error(errc::not_enabled, target_);
+            if (s_.rec == nullptr) {
+                return make_error(errc::invalid_argument);
+            }
+            if (!s_.enabled) {
+                return make_error(errc::not_enabled, s_.target);
+            }
+            if (auto r = write_frozen({s_.back_maps.data(), s_.back_count}, original_bytes()); !r) {
+                return r;
+            }
+            // Unarmed after the instruction is back, so a thread that trapped before the write
+            // and looks the hook up after this re-executes the restored instruction. Only then
+            // is the trap counted as gone: from here on a trap at the address is not the
+            // hook's.
+            s_.rec->armed.store(false);
+            s_.rec->trap_writes.fetch_add(1);
+            s_.enabled = false;
+            Policies::observer::on_unpatch(s_.rec->trap_address,
+                                           original_bytes(),
+                                           patch_kind::breakpoint);
+            return {};
         }
-        [[nodiscard]] auto enabled() const -> bool { return false; }
+
+        [[nodiscard]] auto enabled() const -> bool { return s_.enabled; }
         /// Windows: re-arms a hardware breakpoint on every current thread. Elsewhere a no-op.
         [[nodiscard]] auto refresh() -> std::expected<void, error> { return {}; }
-        /// Disables, frees everything and leaves an empty hook.
+
+        /// Disables, waits for the callbacks in flight, frees everything and leaves an empty
+        /// hook; see the class description for what is leaked instead when that cannot be
+        /// done.
         void reset() {
-            target_ = 0;
-            kind_   = breakpoint_kind::software;
+            const state s = std::exchange(s_, {});
+            const box   b = std::exchange(box_, {});
+            if (s.rec == nullptr) {
+                destroy(b);
+                return;
+            }
+            if (s.enabled) {
+                s_                  = s;
+                const bool disabled = disable().has_value();
+                s_                  = {};
+                if (!disabled) {
+                    // The trap is still there and still dispatches to the record.
+                    return;
+                }
+            }
+            detail::bp::retract(*s.rec);
+            if (detail::bp::inside_own_callback(*s.rec)) {
+                // The handler under this call still uses the record and resumes into the slot.
+                return;
+            }
+            detail::bp::wait_idle(*s.rec);
+            if (s.slot.exec != 0 && can_free_slot(s)) {
+                Policies::alloc::free(s.slot);
+            }
+            destroy(b);
+            std::destroy_at(s.rec);
+            current_heap().deallocate(s.rec,
+                                      sizeof(detail::bp::record),
+                                      alignof(detail::bp::record));
         }
+
         /// True unless the hook is empty (default-constructed, moved from or reset).
-        explicit operator bool() const { return target_ != 0; }
+        explicit operator bool() const { return s_.rec != nullptr; }
 
       private:
-        static auto
-            create_checked(void *target, bool has_callback, const options &, breakpoint_kind)
-                -> std::expected<breakpoint_hook, error> {
-            const auto t = reinterpret_cast<std::uintptr_t>(target);
-            if (t == 0 || !has_callback) {
-                return make_error(errc::invalid_argument, t);
-            }
-            return make_error(errc::not_supported, t);
+        /// A heap-allocated callable and the function that destroys and frees it.
+        struct box {
+            void *object {};
+            void (*destroy)(void *) {};
+        };
+
+        struct state {
+            /// Heap-allocated, so the handler's pointer survives a move of the hook.
+            detail::bp::record                          *rec {};
+            std::uintptr_t                               target {};
+            alloc::allocation                            slot {};
+            decltype(detail::breakpoint_plan::trap)      trap {};
+            decltype(detail::breakpoint_plan::original)  original {};
+            std::size_t                                  trap_size {};
+            decltype(detail::breakpoint_plan::back_maps) back_maps {};
+            std::uint8_t                                 back_count {};
+            breakpoint_kind                              kind {};
+            bool                                         enabled {};
+            /// Whether the trap was ever written, so a thread may be in the slot.
+            bool was_enabled {};
+            /// The slot holds an instruction that leaves a slot address behind; never freed.
+            bool    slot_pinned {};
+            options opts {};
+        };
+
+        static void SHNG_MID_CC call_fn(context &ctx, void *user) {
+            reinterpret_cast<mid_fn>(user)(ctx);
         }
 
-        std::uintptr_t  target_ {};
-        breakpoint_kind kind_ {};
+        template<class T>
+        static void SHNG_MID_CC call_box(context &ctx, void *user) {
+            (*static_cast<T *>(user))(ctx);
+        }
+
+        template<class T>
+        static void destroy_box(void *object) {
+            std::destroy_at(static_cast<T *>(object));
+            current_heap().deallocate(object, sizeof(T), alignof(T));
+        }
+
+        /// The first real-time signal, counted from SIGRTMIN, the probe may take.
+        static auto signal_offset() -> int {
+            if constexpr (requires { Policies::threads::signal_offset; }) {
+                return Policies::threads::signal_offset;
+            } else {
+                return 0;
+            }
+        }
+
+        /// Whether no thread can still be in, or on its way into, the slot of the retracted
+        /// and idle hook `s`. Moves the threads that are in it back to the target.
+        static auto can_free_slot(const state &s) -> bool {
+            if (!s.was_enabled) {
+                return true;
+            }
+            if (s.slot_pinned) {
+                return false;
+            }
+            const std::span<const threads::ip_map> maps {s.back_maps.data(), s.back_count};
+            // No thread that left the handler for the slot returns into it any more...
+            if (!detail::bp::settle(
+                    *s.rec,
+                    {.begin = s.slot.exec, .end = s.slot.exec + s.slot.size, .maps = maps},
+                    signal_offset(),
+                    s.opts)) {
+                return false;
+            }
+            // ...so a thread still in it runs there with its own mask, and a freeze finds it at
+            // one of the slot's instruction boundaries.
+            auto nothing = []() -> std::expected<void, error> {
+                return {};
+            };
+            return Policies::threads::template run_frozen<typename Policies::memory>(maps,
+                                                                                     nothing,
+                                                                                     s.opts)
+                .has_value();
+        }
+
+        static void destroy(const box &b) {
+            if (b.object != nullptr) {
+                b.destroy(b.object);
+            }
+        }
+
+        /// The address the trap for `target` is written at.
+        static auto trap_address_of(std::uintptr_t target) -> std::uintptr_t {
+#ifdef SHNG_ARCH_ARM32
+            return target & ~std::uintptr_t {1};
+#else
+            return target;
+#endif
+        }
+
+        /// Takes ownership of `b`, which is destroyed on failure.
+        static auto create_with(
+            void *target, mid_user_fn fn, void *user, box b, const options &o, breakpoint_kind kind)
+            -> std::expected<breakpoint_hook, error> {
+            // Destroyed on every failure below, which frees whatever it holds by then.
+            breakpoint_hook out;
+            out.box_     = b;
+            const auto t = reinterpret_cast<std::uintptr_t>(target);
+            if (t == 0) {
+                return make_error(errc::invalid_argument, t);
+            }
+            if (kind != breakpoint_kind::software) {
+                return make_error(errc::not_supported, t);
+            }
+
+            // NOLINTNEXTLINE(misc-const-correctness)
+            void *space =
+                current_heap().allocate(sizeof(detail::bp::record), alignof(detail::bp::record));
+            if (space == nullptr) {
+                return make_error(errc::bad_allocation);
+            }
+            // Owned by the hook and freed in reset().
+            // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
+            auto *rec         = ::new (space) detail::bp::record {};
+            rec->fn           = fn;
+            rec->user         = user;
+            rec->trap_address = trap_address_of(t);
+            rec->kind         = kind;
+            // Published before the target is decoded, so a target that already holds another
+            // hook's trap is refused instead of analysed.
+            if (auto r = detail::bp::publish(*rec); !r) {
+                std::destroy_at(rec);
+                current_heap().deallocate(rec,
+                                          sizeof(detail::bp::record),
+                                          alignof(detail::bp::record));
+                return std::unexpected {r.error()};
+            }
+            out.s_.rec    = rec;
+            out.s_.target = t;
+            out.s_.kind   = kind;
+            out.s_.opts   = o;
+
+            const auto a = detail::analyze_breakpoint(t);
+            if (!a) {
+                return std::unexpected {a.error()};
+            }
+            const auto mem = Policies::alloc::allocate(a->slot_size, a->slot_range, o);
+            if (!mem) {
+                return std::unexpected {mem.error()};
+            }
+            out.s_.slot     = *mem;
+            const auto plan = detail::plan_breakpoint(*a, *mem);
+            if (!plan) {
+                return std::unexpected {plan.error()};
+            }
+            std::memcpy(reinterpret_cast<void *>(mem->write), plan->slot.data(), plan->slot_size);
+            os::flush_icache(mem->exec, plan->slot_size);
+            rec->slot_entry    = plan->slot_entry;
+            rec->resume        = plan->resume;
+            rec->return_trap   = plan->return_trap;
+            out.s_.trap        = plan->trap;
+            out.s_.original    = plan->original;
+            out.s_.trap_size   = plan->trap_size;
+            out.s_.back_maps   = plan->back_maps;
+            out.s_.back_count  = plan->back_count;
+            out.s_.slot_pinned = plan->slot_pinned;
+
+            if (!o.start_disabled) {
+                if (auto r = out.enable(); !r) {
+                    return std::unexpected {r.error()};
+                }
+            }
+            return out;
+        }
+
+        auto write_frozen(std::span<const threads::ip_map> maps,
+                          std::span<const std::uint8_t>    bytes) -> std::expected<void, error> {
+            if constexpr (requires { Policies::memory::prepare(); }) {
+                Policies::memory::prepare();
+            }
+            const auto address = s_.rec->trap_address;
+            auto       write   = [&]() -> std::expected<void, error> {
+                return Policies::memory::write(address, bytes);
+            };
+            return Policies::threads::template run_frozen<typename Policies::memory>(maps,
+                                                                                     write,
+                                                                                     s_.opts);
+        }
+
+        state s_ {};
+        box   box_ {};
     };
 } // namespace shng

@@ -81,6 +81,15 @@ namespace shng::detail::freeze {
     /// return to it. Defined per OS; a no-op except on FreeBSD ARM32.
     void prepare_return(ucontext_t &uc);
 
+    /// Installs `ours` on the first real-time signal in [SIGRTMIN + offset, SIGRTMAX] whose
+    /// action is SIG_DFL and returns that signal, with the action it replaced in `old`; 0 if
+    /// none is free. The one rule by which the library takes a signal for itself.
+    auto claim_signal(int offset, const struct sigaction &ours, struct sigaction &old) -> int;
+
+    /// Gives back a signal claim_signal() returned: discards every instance still pending, on
+    /// any thread, then restores `old`.
+    void release_signal(int sig, const struct sigaction &old);
+
     /// Parks every other thread of the process in a handler on a free real-time signal in
     /// [SIGRTMIN + offset, SIGRTMAX] while `fn` runs, and remaps their instruction pointers
     /// through `maps` once `fn` succeeded. The contract is the one threads::linux_signal_stop

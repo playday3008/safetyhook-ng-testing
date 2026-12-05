@@ -1,0 +1,130 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include <atomic>
+#include <expected>
+#include <span>
+
+#include <safetyhook-ng/config.hpp>
+#include <safetyhook-ng/error.hpp>
+#include <safetyhook-ng/mid_hook.hpp>
+#include <safetyhook-ng/options.hpp>
+#include <safetyhook-ng/policy/threads.hpp>
+
+namespace shng {
+    /// How a breakpoint hook traps execution at its target.
+    enum class breakpoint_kind : std::uint8_t {
+        /// A trap instruction written over the start of the target.
+        software,
+        /// A CPU debug register; no code is written.
+        hardware,
+    };
+} // namespace shng
+
+/// What breakpoint_hook shares with the process-wide trap handler.
+namespace shng::detail::bp {
+    /// Most software breakpoint hooks that can exist in one process at a time.
+    inline constexpr std::size_t k_max_breakpoints = 256;
+
+    /// One breakpoint hook as the trap handler sees it. The hook owns the record and keeps it
+    /// at one address from publish() until retract() and wait_idle() have returned. Every field
+    /// but the atomics is written only while the record is unarmed and no thread is inside its
+    /// callback.
+    struct record {
+        mid_user_fn fn {};
+        void       *user {};
+        /// Address of the trap instruction (ARM32: bit 0 clear).
+        std::uintptr_t trap_address {};
+        /// Where a trapped thread resumes: the hooked instruction's out-of-line copy.
+        std::uintptr_t slot_entry {};
+        /// `target + length`, where the slot's way back continues.
+        std::uintptr_t resume {};
+        /// Address of the slot's return trap, 0 if the slot ends in a branch.
+        std::uintptr_t return_trap {};
+        /// Threads between finding this record in the handler and leaving the handler.
+        std::atomic<std::uint32_t> active {0};
+        /// Whether the trap is, or is about to be, in place. A trap taken while this is false
+        /// is stale: the thread re-executes the restored instruction.
+        std::atomic<bool> armed {false};
+        /// Set when a thread left the handler toward the slot without being recorded, so
+        /// settle() can never say the slot is free of it.
+        std::atomic<bool> untracked {false};
+        /// Odd while the hook's trap may be in memory: incremented before the trap is written
+        /// and again once the original bytes are back (or the write failed). A trap at this
+        /// address while the hook is not armed is the hook's own, still being written or
+        /// removed, exactly when this is odd or changes while the handler looks; otherwise
+        /// somebody else's.
+        std::atomic<std::uint32_t> trap_writes {0};
+        breakpoint_kind            kind {};
+    };
+
+    /// The slot of a record, for settle(): its address range and the maps that move a thread
+    /// from each of its instruction boundaries back to the original code.
+    struct slot_exit {
+        std::uintptr_t                   begin {};
+        std::uintptr_t                   end {};
+        std::span<const threads::ip_map> maps;
+    };
+
+    /// Enters `r` into the registry under `r.trap_address`, which must be set. From then on a
+    /// trap at that address finds `r`, and dispatches to it once `r.armed` is set. Fails with
+    /// errc::invalid_argument if the address already has a record (or is 0) and with
+    /// errc::not_enough_space once k_max_breakpoints records are published.
+    SHNG_API auto publish(record &r) -> std::expected<void, error>;
+
+    /// Removes `r` from the registry and waits for every handler that is looking it up, so
+    /// that afterwards a handler either never sees `r` or is counted in `r.active`. A no-op for
+    /// a record that is not published.
+    SHNG_API void retract(record &r);
+
+    /// Waits until no thread is counted in `r.active`. With `r` retracted, the count cannot
+    /// rise again, so `r` and what it points to are then out of every handler's reach. A thread
+    /// that was counted may still be on its way out of the handler into the slot; settle()
+    /// waits for those.
+    SHNG_API void wait_idle(const record &r);
+
+    /// After retract() and wait_idle(): makes sure that no thread that left the handler toward
+    /// the slot of `r` will still return into it, so that afterwards only a thread executing
+    /// in the slot with signals unblocked can be there, which a freeze that remaps `slot.maps`
+    /// finds. Returns false, and the slot must then be leaked, if that is not established
+    /// within `o.freeze_timeout_ms`, or cannot be at all (`r.untracked`, no free signal, the
+    /// freeze lock not taken within `o.lock_timeout_ms`).
+    ///
+    /// A thread on its way out has every signal blocked until the kernel restores its context
+    /// and mask in one step, and it marked itself before it dropped out of `r.active`. If any
+    /// thread but the caller is marked, settle(), holding the freeze lock:
+    /// 1. claims a probe signal by the freeze's rule (first real-time signal in
+    ///    [SIGRTMIN + signal_offset, SIGRTMAX] whose action is SIG_DFL) and installs the
+    ///    probe handler on it;
+    /// 2. publishes `r` and `slot` as the one settling record;
+    /// 3. queues the probe to every marked thread and waits for each mark to clear, or the
+    ///    thread to be gone;
+    /// 4. retracts the settling record and waits for every probe handler that may have read
+    ///    it;
+    /// 5. discards the probes still pending and restores the signal's previous action.
+    /// The probe handler acts only on a thread whose mark is the settling record: if the
+    /// context it interrupted is in the slot, it moves it through `slot.maps`, and only then
+    /// clears the mark (a context in the slot that no map covers keeps the mark). It can run
+    /// only once the thread has signals unblocked again, which for a thread on its way out is
+    /// after it has returned, possibly straight from that return, at the slot entry. A
+    /// cleared mark therefore means the thread does not return into the slot. A probe that
+    /// is delivered late, or while another record is settling, finds no mark that matches
+    /// and does nothing. Nothing is inferred from what the OS reports about the thread. A
+    /// marked thread that keeps the probe signal blocked, or is stopped or frozen, never
+    /// answers, and costs the timeout and the slot. The calling thread is never waited for.
+    SHNG_API auto
+        settle(const record &r, const slot_exit &slot, int signal_offset, const options &o) -> bool;
+
+    /// Whether the calling thread is inside the callback of `r` (at any nesting depth), where
+    /// wait_idle(r) would never return.
+    SHNG_API auto inside_own_callback(const record &r) -> bool;
+
+    /// Installs the process-wide trap handler, once; later calls only report the first
+    /// result's success. POSIX: sigaction(SIGTRAP) with SA_SIGINFO | SA_ONSTACK | SA_NODEFER,
+    /// chaining to the action it replaced for every trap that is not a breakpoint hook's.
+    /// Fails with errc::not_supported where there is no handler for this OS
+    /// and architecture, or with the errno in os_code if the action cannot be installed.
+    SHNG_API auto ensure_handler() -> std::expected<void, error>;
+} // namespace shng::detail::bp

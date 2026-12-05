@@ -1,0 +1,1544 @@
+#include <csignal>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <expected>
+#include <optional>
+#include <pthread.h>
+#include <span>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <thread>
+#include <type_traits>
+#include <ucontext.h>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+#include <safetyhook-ng/breakpoint_hook.hpp>
+#include <safetyhook-ng/config.hpp>
+#include <safetyhook-ng/context.hpp>
+#include <safetyhook-ng/error.hpp>
+#include <safetyhook-ng/options.hpp>
+#include <safetyhook-ng/policy/alloc.hpp>
+#include <safetyhook-ng/policy/default_policies.hpp>
+#include <safetyhook-ng/policy/observer.hpp>
+
+#include "support/code_buffer.hpp"
+
+namespace {
+    using namespace shng;
+
+    using none_policies = with_threads<default_policies, threads::none>;
+
+    // ---- Architecture-specific part: code buffers and register access. ----
+
+#if defined(SHNG_ARCH_X64)
+    /// mov eax, edi; add eax, 1; ret
+    constexpr std::array<std::uint8_t, 8> k_plus1 {0x89, 0xF8, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3};
+    constexpr std::size_t                 k_add_at = 2;
+    /// lea eax, [rdi + rsi]; ret
+    constexpr std::array<std::uint8_t, 4> k_sum {0x8D, 0x04, 0x37, 0xC3};
+    /// movss xmm0, xmm1; nop5; ret
+    constexpr std::array<std::uint8_t, 10> k_float {
+        0xF3, 0x0F, 0x10, 0xC1, 0x0F, 0x1F, 0x44, 0x00, 0x00, 0xC3};
+    constexpr std::size_t k_float_hook_at = 4;
+    using float_fn                        = float(float, float);
+    /// mov eax, [rip + 1]; ret; .long 0x12345678
+    constexpr std::array<std::uint8_t, 11> k_pc_relative_load {
+        0x8B, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3, 0x78, 0x56, 0x34, 0x12};
+
+    /// sub rsp, 8; call helper; add eax, 1; add rsp, 8; ret; helper: mov rax, imm64; jmp rax.
+    /// The imm64 at k_call_out_imm is the function the helper tail-calls; the call is at
+    /// k_call_out_at.
+    constexpr std::array<std::uint8_t, 29> k_call_out {
+        0x48, 0x83, 0xEC, 0x08, 0xE8, 0x08, 0x00, 0x00, 0x00, 0x83, 0xC0, 0x01, 0x48, 0x83, 0xC4,
+        0x08, 0xC3, 0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xE0};
+    constexpr std::size_t k_call_out_at  = 4;
+    constexpr std::size_t k_call_out_imm = 19;
+
+    /// Everything the breakpoint context carries, as the round-trip harness loads and stores
+    /// it. `sp` is only stored.
+    struct register_image {
+        std::uint64_t                rax, rbx, rcx, rdx, rsi, rdi, rbp;
+        std::uint64_t                r8, r9, r10, r11, r12, r13, r14, r15;
+        std::uint64_t                sp;
+        std::uint64_t                flags;
+        std::array<std::uint8_t, 16> xmm[16]; // NOLINT(*-avoid-c-arrays)
+    };
+    constexpr std::size_t k_xmm_count = 16;
+
+    auto arg0(const context &ctx) -> std::uintptr_t {
+        return ctx.rdi;
+    }
+    auto arg1(const context &ctx) -> std::uintptr_t {
+        return ctx.rsi;
+    }
+    void set_result(context &ctx, std::uintptr_t value) {
+        ctx.rax = value;
+    }
+    void set_pc(context &ctx, std::uintptr_t pc) {
+        ctx.rip = pc;
+    }
+    void return_to_caller(context &ctx) {
+        ctx.trampoline_rsp = ctx.rsp;
+    }
+    void double_float(context &ctx) {
+        ctx.xmm0.f32[0] *= 2.0F;
+    }
+    auto call_float(const test::code_buffer &code, float value) -> float {
+        return code.as<float_fn>()(-1.0F, value);
+    }
+    constexpr int k_ip_register = REG_RIP;
+#elif defined(SHNG_ARCH_X86)
+    /// mov eax, [esp + 4]; add eax, 1; ret
+    constexpr std::array<std::uint8_t, 10> k_plus1 {
+        0x8B, 0x44, 0x24, 0x04, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3};
+    constexpr std::size_t k_add_at = 4;
+    /// mov eax, [esp + 4]; add eax, [esp + 8]; ret
+    constexpr std::array<std::uint8_t, 9> k_sum {
+        0x8B, 0x44, 0x24, 0x04, 0x03, 0x44, 0x24, 0x08, 0xC3};
+    /// movss xmm0, [esp + 4]; nop5; movss [esp + 4], xmm0; fld dword [esp + 4]; ret
+    constexpr std::array<std::uint8_t, 22> k_float {0xF3, 0x0F, 0x10, 0x44, 0x24, 0x04, 0x0F, 0x1F,
+                                                    0x44, 0x00, 0x00, 0xF3, 0x0F, 0x11, 0x44, 0x24,
+                                                    0x04, 0xD9, 0x44, 0x24, 0x04, 0xC3};
+    constexpr std::size_t                  k_float_hook_at = 6;
+    using float_fn                                         = float(float);
+
+    /// sub esp, 12; call helper; add eax, 1; add esp, 12; ret; helper: mov eax, imm32; jmp eax.
+    /// The imm32 at k_call_out_imm is the function the helper tail-calls; the call is at
+    /// k_call_out_at.
+    constexpr std::array<std::uint8_t, 22> k_call_out {0x83, 0xEC, 0x0C, 0xE8, 0x07, 0x00,
+                                                       0x00, 0x00, 0x83, 0xC0, 0x01, 0x83,
+                                                       0xC4, 0x0C, 0xC3, 0xB8, 0x00, 0x00,
+                                                       0x00, 0x00, 0xFF, 0xE0};
+    constexpr std::size_t                  k_call_out_at  = 3;
+    constexpr std::size_t                  k_call_out_imm = 16;
+
+    /// Everything the breakpoint context carries, as the round-trip harness loads and stores
+    /// it. `sp` is only stored.
+    struct register_image {
+        std::uint32_t                eax, ebx, ecx, edx, esi, edi, ebp;
+        std::uint32_t                sp;
+        std::uint32_t                flags;
+        std::array<std::uint8_t, 16> xmm[8]; // NOLINT(*-avoid-c-arrays)
+    };
+    constexpr std::size_t k_xmm_count = 8;
+
+    auto stack_word(const context &ctx, std::size_t index) -> std::uintptr_t {
+        std::uintptr_t value {};
+        std::memcpy(&value,
+                    reinterpret_cast<const void *>(ctx.esp + (index * sizeof(value))),
+                    sizeof(value));
+        return value;
+    }
+    /// Valid at a function entry, where [esp] is the return address.
+    auto arg0(const context &ctx) -> std::uintptr_t {
+        return stack_word(ctx, 1);
+    }
+    auto arg1(const context &ctx) -> std::uintptr_t {
+        return stack_word(ctx, 2);
+    }
+    void set_result(context &ctx, std::uintptr_t value) {
+        ctx.eax = value;
+    }
+    void set_pc(context &ctx, std::uintptr_t pc) {
+        ctx.eip = pc;
+    }
+    void return_to_caller(context &ctx) {
+        ctx.trampoline_esp = ctx.esp;
+    }
+    void double_float(context &ctx) {
+        ctx.xmm0.f32[0] *= 2.0F;
+    }
+    auto call_float(const test::code_buffer &code, float value) -> float {
+        return code.as<float_fn>()(value);
+    }
+    constexpr int k_ip_register = REG_EIP;
+#endif
+
+    /// ret. Redirect target that keeps whatever the callback left in the result register.
+    constexpr std::array<std::uint8_t, 1> k_ret {0xC3};
+    /// call helper; add eax, 1; ret; nop; nop; helper: mov eax, 41; ret
+    constexpr std::array<std::uint8_t, 17> k_relative_call {0xE8,
+                                                            0x06,
+                                                            0x00,
+                                                            0x00,
+                                                            0x00,
+                                                            0x83,
+                                                            0xC0,
+                                                            0x01,
+                                                            0xC3,
+                                                            0x90,
+                                                            0x90,
+                                                            0xB8,
+                                                            0x29,
+                                                            0x00,
+                                                            0x00,
+                                                            0x00,
+                                                            0xC3};
+    /// int3; mov eax, 7; ret. A trap that belongs to nobody.
+    constexpr std::array<std::uint8_t, 7> k_foreign_trap {0xCC, 0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3};
+    /// int 3 (the two-byte form); mov eax, 7; ret. Raises the same signal as int3.
+    constexpr std::array<std::uint8_t, 8> k_two_byte_trap {
+        0xCD, 0x03, 0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3};
+    /// The trap a software breakpoint writes.
+    constexpr std::array<std::uint8_t, 1> k_trap {0xCC};
+    /// One-byte instruction a row of breakpoints is placed on.
+    constexpr std::uint8_t k_nop = 0x90;
+    /// mov eax, 5; ret. Ends the row of nops.
+    constexpr std::array<std::uint8_t, 6> k_ret5 {0xB8, 0x05, 0x00, 0x00, 0x00, 0xC3};
+
+    // ---- Architecture-neutral part. ----
+
+    using int_fn  = int(int);
+    using int2_fn = int(int, int);
+    using void_fn = int();
+
+    auto at(const test::code_buffer &code, std::size_t offset = 0) -> void * {
+        return reinterpret_cast<void *>(code.address() + offset);
+    }
+
+    /// The SIGTRAP action in place before the library installs its own, which every trap that
+    /// is not a breakpoint hook's must reach. Installed before main so it precedes the first
+    /// hook whatever order the tests run in.
+    namespace previous {
+        std::atomic<int> calls {0};
+        std::atomic<int> last_code {0};
+        /// Where a test planted an int3 that this handler removes when it is handed it, and
+        /// the byte it puts back; 0 if none.
+        std::atomic<std::uintptr_t> planted_at {0};
+        std::atomic<std::uint8_t>   planted_over {0};
+
+        void on_trap(int /*sig*/, siginfo_t *info, void *context) {
+            last_code.store(info->si_code);
+            auto &ip = static_cast<ucontext_t *>(context)->uc_mcontext.gregs[k_ip_register];
+            if (const auto planted = planted_at.load();
+                planted != 0 && static_cast<std::uintptr_t>(ip) == planted + 1) {
+                // As a debugger would: the instruction back, and the thread onto it.
+                *reinterpret_cast<volatile std::uint8_t *>(planted) = planted_over.load();
+                ip                                                  = static_cast<greg_t>(planted);
+            }
+            calls.fetch_add(1);
+        }
+
+        /// Set in a child process that wants another action in place of on_trap: "default"
+        /// or "ignore".
+        constexpr const char *k_action_variable = "SHNG_TEST_BREAKPOINT_PREVIOUS";
+
+        auto install() -> bool {
+            struct sigaction sa {};
+            sigemptyset(&sa.sa_mask);
+            // Runs before main and before any thread exists.
+            // NOLINTNEXTLINE(concurrency-mt-unsafe)
+            const char *action = std::getenv(k_action_variable);
+            if (action != nullptr && std::strcmp(action, "default") == 0) {
+                sa.sa_handler = SIG_DFL;
+            } else if (action != nullptr && std::strcmp(action, "ignore") == 0) {
+                sa.sa_handler = SIG_IGN;
+            } else {
+                sa.sa_sigaction = &on_trap;
+                sa.sa_flags     = SA_SIGINFO;
+            }
+            return sigaction(SIGTRAP, &sa, nullptr) == 0;
+        }
+
+        const bool installed = install();
+    } // namespace previous
+
+    std::atomic<int> g_hits {0};
+
+    void count_hit(context & /*ctx*/) {
+        g_hits.fetch_add(1);
+    }
+
+    [[gnu::noinline]] auto compiled_target(int a, int b) -> int {
+        volatile int x = a;
+        volatile int y = b;
+        return (x * 3) + y;
+    }
+
+    struct recording_observer {
+        static inline int                       patches   = 0;
+        static inline int                       unpatches = 0;
+        static inline std::uintptr_t            address   = 0;
+        static inline std::vector<std::uint8_t> original;
+        static inline std::vector<std::uint8_t> replacement;
+        static inline std::vector<std::uint8_t> restored;
+        static inline patch_kind                patch {};
+        static inline patch_kind                unpatch {};
+
+        static void on_patch(std::uintptr_t                a,
+                             std::span<const std::uint8_t> o,
+                             std::span<const std::uint8_t> r,
+                             patch_kind                    kind) {
+            ++patches;
+            address = a;
+            original.assign(o.begin(), o.end());
+            replacement.assign(r.begin(), r.end());
+            patch = kind;
+        }
+        static void
+            on_unpatch(std::uintptr_t /*a*/, std::span<const std::uint8_t> r, patch_kind kind) {
+            ++unpatches;
+            restored.assign(r.begin(), r.end());
+            unpatch = kind;
+        }
+    };
+
+    /// alloc::nearby, counting what is outstanding.
+    struct counting_alloc {
+        static inline std::atomic<int> outstanding {0};
+
+        static auto allocate(std::size_t n, alloc::near_range r, const options &o)
+            -> std::expected<alloc::allocation, error> {
+            auto a = alloc::nearby::allocate(n, r, o);
+            if (a) {
+                outstanding.fetch_add(1);
+            }
+            return a;
+        }
+        static void free(const alloc::allocation &a) {
+            outstanding.fetch_sub(1);
+            alloc::nearby::free(a);
+        }
+    };
+    /// The flags the round trip sets and reads: CF, PF, AF, ZF, SF and OF.
+    constexpr std::uintptr_t k_flag_mask = 0x8D5;
+
+    /// Runs this test binary again with only `test_name` selected and `previous_action` in
+    /// place of the SIGTRAP handler; returns its wait status.
+    auto run_child(const char *test_name, const char *previous_action) -> int {
+        const pid_t pid = fork();
+        REQUIRE(pid >= 0);
+        if (pid == 0) {
+            // No core file for the deaths these children are meant to die.
+            const rlimit none {};
+            setrlimit(RLIMIT_CORE, &none);
+            setenv(previous::k_action_variable, previous_action, 1);
+            execl("/proc/self/exe", "safetyhook-ng.tests", test_name, static_cast<char *>(nullptr));
+            _exit(127);
+        }
+        int status = 0;
+        REQUIRE(waitpid(pid, &status, 0) == pid);
+        return status;
+    }
+
+    std::atomic<bool> g_callee_entered {false};
+    std::atomic<bool> g_callee_release {false};
+
+    /// Called from k_call_out's helper; returns to the instruction after the hooked call.
+    auto blocking_callee() -> int {
+        g_callee_entered.store(true);
+        while (!g_callee_release.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds {1});
+        }
+        return 41;
+    }
+} // namespace
+
+extern "C" {
+/// Loads every register from `in`, runs the one-byte nop at shng_test_bp_roundtrip_site,
+/// then stores every register to `out`.
+void shng_test_bp_roundtrip(const void *in, void *out);
+// An address label, not an object.
+// NOLINTNEXTLINE(*-avoid-c-arrays)
+extern const char shng_test_bp_roundtrip_site[];
+}
+
+// The harness has to hold every register at once, which only assembly can do.
+#if defined(SHNG_ARCH_X64)
+// rdi = in, rsi = out. Offsets are those of register_image.
+asm(R"(
+    .pushsection .text
+    .globl shng_test_bp_roundtrip
+    .globl shng_test_bp_roundtrip_site
+    .type shng_test_bp_roundtrip, @function
+shng_test_bp_roundtrip:
+    push %rbx
+    push %rbp
+    push %r12
+    push %r13
+    push %r14
+    push %r15
+    push %rsi
+    pushq 128(%rdi)
+    popfq
+    movups 136(%rdi), %xmm0
+    movups 152(%rdi), %xmm1
+    movups 168(%rdi), %xmm2
+    movups 184(%rdi), %xmm3
+    movups 200(%rdi), %xmm4
+    movups 216(%rdi), %xmm5
+    movups 232(%rdi), %xmm6
+    movups 248(%rdi), %xmm7
+    movups 264(%rdi), %xmm8
+    movups 280(%rdi), %xmm9
+    movups 296(%rdi), %xmm10
+    movups 312(%rdi), %xmm11
+    movups 328(%rdi), %xmm12
+    movups 344(%rdi), %xmm13
+    movups 360(%rdi), %xmm14
+    movups 376(%rdi), %xmm15
+    mov 0(%rdi), %rax
+    mov 8(%rdi), %rbx
+    mov 16(%rdi), %rcx
+    mov 24(%rdi), %rdx
+    mov 32(%rdi), %rsi
+    mov 48(%rdi), %rbp
+    mov 56(%rdi), %r8
+    mov 64(%rdi), %r9
+    mov 72(%rdi), %r10
+    mov 80(%rdi), %r11
+    mov 88(%rdi), %r12
+    mov 96(%rdi), %r13
+    mov 104(%rdi), %r14
+    mov 112(%rdi), %r15
+    mov 40(%rdi), %rdi
+shng_test_bp_roundtrip_site:
+    nop
+    xchg %rax, (%rsp)
+    mov %rbx, 8(%rax)
+    mov %rcx, 16(%rax)
+    mov %rdx, 24(%rax)
+    mov %rsi, 32(%rax)
+    mov %rdi, 40(%rax)
+    mov %rbp, 48(%rax)
+    mov %r8, 56(%rax)
+    mov %r9, 64(%rax)
+    mov %r10, 72(%rax)
+    mov %r11, 80(%rax)
+    mov %r12, 88(%rax)
+    mov %r13, 96(%rax)
+    mov %r14, 104(%rax)
+    mov %r15, 112(%rax)
+    mov %rsp, 120(%rax)
+    pushfq
+    popq 128(%rax)
+    movups %xmm0, 136(%rax)
+    movups %xmm1, 152(%rax)
+    movups %xmm2, 168(%rax)
+    movups %xmm3, 184(%rax)
+    movups %xmm4, 200(%rax)
+    movups %xmm5, 216(%rax)
+    movups %xmm6, 232(%rax)
+    movups %xmm7, 248(%rax)
+    movups %xmm8, 264(%rax)
+    movups %xmm9, 280(%rax)
+    movups %xmm10, 296(%rax)
+    movups %xmm11, 312(%rax)
+    movups %xmm12, 328(%rax)
+    movups %xmm13, 344(%rax)
+    movups %xmm14, 360(%rax)
+    movups %xmm15, 376(%rax)
+    pop %rcx
+    mov %rcx, 0(%rax)
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %rbp
+    pop %rbx
+    ret
+    .size shng_test_bp_roundtrip, . - shng_test_bp_roundtrip
+    .popsection
+)");
+#elif defined(SHNG_ARCH_X86)
+// cdecl: in at 4(%esp), out at 8(%esp). Offsets are those of register_image.
+asm(R"(
+    .pushsection .text
+    .globl shng_test_bp_roundtrip
+    .globl shng_test_bp_roundtrip_site
+    .type shng_test_bp_roundtrip, @function
+shng_test_bp_roundtrip:
+    push %ebx
+    push %ebp
+    push %esi
+    push %edi
+    mov 20(%esp), %eax
+    pushl 24(%esp)
+    pushl 32(%eax)
+    popfl
+    movups 36(%eax), %xmm0
+    movups 52(%eax), %xmm1
+    movups 68(%eax), %xmm2
+    movups 84(%eax), %xmm3
+    movups 100(%eax), %xmm4
+    movups 116(%eax), %xmm5
+    movups 132(%eax), %xmm6
+    movups 148(%eax), %xmm7
+    mov 4(%eax), %ebx
+    mov 8(%eax), %ecx
+    mov 12(%eax), %edx
+    mov 16(%eax), %esi
+    mov 20(%eax), %edi
+    mov 24(%eax), %ebp
+    mov 0(%eax), %eax
+shng_test_bp_roundtrip_site:
+    nop
+    xchg %eax, (%esp)
+    mov %ebx, 4(%eax)
+    mov %ecx, 8(%eax)
+    mov %edx, 12(%eax)
+    mov %esi, 16(%eax)
+    mov %edi, 20(%eax)
+    mov %ebp, 24(%eax)
+    mov %esp, 28(%eax)
+    pushfl
+    popl 32(%eax)
+    movups %xmm0, 36(%eax)
+    movups %xmm1, 52(%eax)
+    movups %xmm2, 68(%eax)
+    movups %xmm3, 84(%eax)
+    movups %xmm4, 100(%eax)
+    movups %xmm5, 116(%eax)
+    movups %xmm6, 132(%eax)
+    movups %xmm7, 148(%eax)
+    pop %ecx
+    mov %ecx, 0(%eax)
+    pop %edi
+    pop %esi
+    pop %ebp
+    pop %ebx
+    ret
+    .size shng_test_bp_roundtrip, . - shng_test_bp_roundtrip
+    .popsection
+)");
+#endif
+
+namespace {
+#if defined(SHNG_ARCH_X64)
+    static_assert(offsetof(register_image, sp) == 120);
+    static_assert(offsetof(register_image, flags) == 128);
+    static_assert(offsetof(register_image, xmm) == 136);
+
+    /// The general-purpose registers of `ctx` in register_image order, without the stack
+    /// pointer.
+    auto gprs(context &ctx) -> std::array<std::uintptr_t *, 15> {
+        return {&ctx.rax,
+                &ctx.rbx,
+                &ctx.rcx,
+                &ctx.rdx,
+                &ctx.rsi,
+                &ctx.rdi,
+                &ctx.rbp,
+                &ctx.r8,
+                &ctx.r9,
+                &ctx.r10,
+                &ctx.r11,
+                &ctx.r12,
+                &ctx.r13,
+                &ctx.r14,
+                &ctx.r15};
+    }
+    auto gprs(register_image &image) -> std::array<std::uint64_t *, 15> {
+        return {&image.rax,
+                &image.rbx,
+                &image.rcx,
+                &image.rdx,
+                &image.rsi,
+                &image.rdi,
+                &image.rbp,
+                &image.r8,
+                &image.r9,
+                &image.r10,
+                &image.r11,
+                &image.r12,
+                &image.r13,
+                &image.r14,
+                &image.r15};
+    }
+    auto flags_of(context &ctx) -> std::uintptr_t & {
+        return ctx.rflags;
+    }
+    auto sp_of(context &ctx) -> std::uintptr_t & {
+        return ctx.rsp;
+    }
+    auto xmms(context &ctx) -> std::array<x86::xmm *, k_xmm_count> {
+        return {&ctx.xmm0,
+                &ctx.xmm1,
+                &ctx.xmm2,
+                &ctx.xmm3,
+                &ctx.xmm4,
+                &ctx.xmm5,
+                &ctx.xmm6,
+                &ctx.xmm7,
+                &ctx.xmm8,
+                &ctx.xmm9,
+                &ctx.xmm10,
+                &ctx.xmm11,
+                &ctx.xmm12,
+                &ctx.xmm13,
+                &ctx.xmm14,
+                &ctx.xmm15};
+    }
+#elif defined(SHNG_ARCH_X86)
+    static_assert(offsetof(register_image, sp) == 28);
+    static_assert(offsetof(register_image, flags) == 32);
+    static_assert(offsetof(register_image, xmm) == 36);
+
+    auto gprs(context &ctx) -> std::array<std::uintptr_t *, 7> {
+        return {&ctx.eax, &ctx.ebx, &ctx.ecx, &ctx.edx, &ctx.esi, &ctx.edi, &ctx.ebp};
+    }
+    auto gprs(register_image &image) -> std::array<std::uint32_t *, 7> {
+        return {&image.eax, &image.ebx, &image.ecx, &image.edx, &image.esi, &image.edi, &image.ebp};
+    }
+    auto flags_of(context &ctx) -> std::uintptr_t & {
+        return ctx.eflags;
+    }
+    auto sp_of(context &ctx) -> std::uintptr_t & {
+        return ctx.esp;
+    }
+    auto xmms(context &ctx) -> std::array<x86::xmm *, k_xmm_count> {
+        return {&ctx.xmm0,
+                &ctx.xmm1,
+                &ctx.xmm2,
+                &ctx.xmm3,
+                &ctx.xmm4,
+                &ctx.xmm5,
+                &ctx.xmm6,
+                &ctx.xmm7};
+    }
+#endif
+
+    /// An image whose every field differs from every other and from `seed`'s neighbours.
+    auto make_image(std::uint8_t seed, std::uintptr_t flags) -> register_image {
+        register_image image {};
+        std::uint8_t   n = seed;
+        for (auto *reg : gprs(image)) {
+            *reg =
+                static_cast<std::remove_pointer_t<decltype(reg)>>(0x0101'0101'0101'0101ULL * ++n);
+        }
+        image.flags = flags;
+        for (auto &lanes : image.xmm) {
+            ++n;
+            for (std::size_t i = 0; i < lanes.size(); ++i) {
+                lanes[i] = static_cast<std::uint8_t>(n ^ (i << 4U));
+            }
+        }
+        return image;
+    }
+} // namespace
+
+TEST_CASE("every register round-trips through the breakpoint context", "[breakpoint]") {
+    // CF, ZF and OF in; PF, AF and SF out.
+    register_image in         = make_image(0x10, 0x841);
+    register_image want       = make_image(0x60, 0x094);
+    register_image out        = {};
+    std::uintptr_t seen_sp    = 0;
+    std::uintptr_t seen_flags = 0;
+    bool           inputs_ok  = true;
+
+    const auto site = reinterpret_cast<std::uintptr_t>(&shng_test_bp_roundtrip_site[0]);
+    auto       h =
+        breakpoint_hook<none_policies>::create(reinterpret_cast<void *>(site), [&](context &ctx) {
+            // Every field arrives as the harness loaded it...
+            const auto ctx_gprs = gprs(ctx);
+            const auto in_gprs  = gprs(in);
+            const auto new_gprs = gprs(want);
+            for (std::size_t i = 0; i < ctx_gprs.size(); ++i) {
+                inputs_ok    = inputs_ok && *ctx_gprs[i] == *in_gprs[i];
+                *ctx_gprs[i] = *new_gprs[i];
+            }
+            const auto ctx_xmms = xmms(ctx);
+            for (std::size_t i = 0; i < ctx_xmms.size(); ++i) {
+                inputs_ok = inputs_ok && std::memcmp(ctx_xmms[i], in.xmm[i].data(), 16) == 0;
+                std::memcpy(ctx_xmms[i], want.xmm[i].data(), 16);
+            }
+            seen_flags = flags_of(ctx);
+            seen_sp    = sp_of(ctx);
+            // ...and every field written is restored, except the stack pointer.
+            flags_of(ctx) = (flags_of(ctx) & ~k_flag_mask) | want.flags;
+            sp_of(ctx)    = 0x1000;
+        });
+    REQUIRE(h.has_value());
+
+    shng_test_bp_roundtrip(&in, &out);
+
+    CHECK(inputs_ok);
+    CHECK((seen_flags & k_flag_mask) == in.flags);
+    const auto out_gprs  = gprs(out);
+    const auto want_gprs = gprs(want);
+    for (std::size_t i = 0; i < out_gprs.size(); ++i) {
+        INFO("general-purpose register " << i);
+        CHECK(*out_gprs[i] == *want_gprs[i]);
+    }
+    for (std::size_t i = 0; i < k_xmm_count; ++i) {
+        INFO("xmm" << i);
+        CHECK(out.xmm[i] == want.xmm[i]);
+    }
+    CHECK((out.flags & k_flag_mask) == want.flags);
+    // The harness stored the stack pointer the callback saw, not the one it wrote.
+    CHECK(seen_sp != 0);
+    CHECK(out.sp == seen_sp);
+
+    // Without the hook the harness is the identity, which is what the checks above rely on.
+    h->reset();
+    out = {};
+    shng_test_bp_roundtrip(&in, &out);
+    CHECK(*gprs(out)[0] == *gprs(in)[0]);
+    CHECK(out.xmm[k_xmm_count - 1] == in.xmm[k_xmm_count - 1]);
+    CHECK((out.flags & k_flag_mask) == in.flags);
+}
+
+TEST_CASE("breakpoint callback runs and the function still returns its value", "[breakpoint]") {
+    g_hits = 0;
+    // Called through a pointer the optimiser cannot see through, so every call reaches the
+    // function's own entry.
+    int (*volatile target)(int, int) = &compiled_target;
+    const auto fn                    = target;
+    auto       h = breakpoint_hook<none_policies>::create(reinterpret_cast<void *>(fn), &count_hit);
+    REQUIRE(h.has_value());
+    CHECK(h->enabled());
+    CHECK(h->kind() == breakpoint_kind::software);
+    CHECK(h->target() == reinterpret_cast<std::uintptr_t>(fn));
+    CHECK(fn(5, 4) == 19);
+    CHECK(g_hits == 1);
+    CHECK(fn(1, 1) == 4);
+    CHECK(g_hits == 2);
+    h->reset();
+    CHECK_FALSE(static_cast<bool>(*h));
+    CHECK(fn(5, 4) == 19);
+    CHECK(g_hits == 2);
+}
+
+TEST_CASE("breakpoint on a code buffer instruction, enable and disable", "[breakpoint]") {
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+    auto h = breakpoint_hook<none_policies>::create(at(code, k_add_at),
+                                                    &count_hit,
+                                                    options {.start_disabled = true});
+    REQUIRE(h.has_value());
+    CHECK_FALSE(h->enabled());
+    CHECK(code.as<int_fn>()(1) == 2);
+    CHECK(g_hits == 0);
+    CHECK(h->disable().error().code == errc::not_enabled);
+
+    REQUIRE(h->enable().has_value());
+    CHECK(h->enable().error().code == errc::already_enabled);
+    CHECK(code.as<int_fn>()(1) == 2);
+    CHECK(g_hits == 1);
+    REQUIRE(h->original_bytes().size() == k_trap.size());
+    CHECK(h->original_bytes()[0] == k_plus1[k_add_at]);
+    CHECK(std::memcmp(at(code, k_add_at), k_trap.data(), k_trap.size()) == 0);
+
+    REQUIRE(h->disable().has_value());
+    CHECK(std::memcmp(at(code), k_plus1.data(), k_plus1.size()) == 0);
+    CHECK(code.as<int_fn>()(1) == 2);
+    CHECK(g_hits == 1);
+
+    // A moved-to hook keeps working; the moved-from one is empty.
+    REQUIRE(h->enable().has_value());
+    breakpoint_hook<none_policies> moved {std::move(*h)};
+    CHECK_FALSE(static_cast<bool>(*h));
+    CHECK(code.as<int_fn>()(2) == 3);
+    CHECK(g_hits == 2);
+}
+
+TEST_CASE("breakpoint create rejects bad arguments", "[breakpoint]") {
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    CHECK(breakpoint_hook<none_policies>::create(nullptr, &count_hit).error().code ==
+          errc::invalid_argument);
+    CHECK(breakpoint_hook<none_policies>::create(at(code), static_cast<mid_fn>(nullptr))
+              .error()
+              .code == errc::invalid_argument);
+    CHECK(
+        breakpoint_hook<none_policies>::create(at(code), static_cast<mid_user_fn>(nullptr), nullptr)
+            .error()
+            .code == errc::invalid_argument);
+}
+
+TEST_CASE("callback reads arguments and changes the return path", "[breakpoint]") {
+    auto code = test::make_code(k_sum);
+    auto ret  = test::make_code(k_ret);
+    REQUIRE(code.address() != 0);
+    REQUIRE(ret.address() != 0);
+
+    struct seen {
+        std::uintptr_t a {};
+        std::uintptr_t b {};
+        std::uintptr_t ret {};
+    } s {.ret = ret.address()};
+
+    auto h = breakpoint_hook<none_policies>::create(
+        at(code),
+        +[](context &ctx, void *user) SHNG_MID_CC {
+            auto &u = *static_cast<seen *>(user);
+            u.a     = arg0(ctx);
+            u.b     = arg1(ctx);
+            set_result(ctx, 1000);
+            set_pc(ctx, u.ret);
+        },
+        &s);
+    REQUIRE(h.has_value());
+    CHECK(code.as<int2_fn>()(30, 12) == 1000);
+    CHECK(s.a == 30);
+    CHECK(s.b == 12);
+    h->reset();
+    CHECK(code.as<int2_fn>()(30, 12) == 42);
+}
+
+TEST_CASE("callback writes an xmm register the target then reads", "[breakpoint]") {
+    auto code = test::make_code(k_float);
+    REQUIRE(code.address() != 0);
+    float seen = 0.0F;
+    auto  h = breakpoint_hook<none_policies>::create(at(code, k_float_hook_at), [&](context &ctx) {
+        seen = ctx.xmm0.f32[0];
+        double_float(ctx);
+    });
+    REQUIRE(h.has_value());
+    CHECK(call_float(code, 1.25F) == 2.5F);
+    CHECK(seen == 1.25F);
+}
+
+TEST_CASE("trampoline_rsp = rsp at the entry returns to the caller", "[breakpoint]") {
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    auto h = breakpoint_hook<none_policies>::create(at(code), [](context &ctx) {
+        set_result(ctx, 77);
+        return_to_caller(ctx);
+    });
+    REQUIRE(h.has_value());
+    CHECK(code.as<int_fn>()(1) == 77);
+    CHECK(code.as<int_fn>()(5) == 77);
+}
+
+TEST_CASE("slot runs a rip-relative load and a relative call correctly", "[breakpoint]") {
+    g_hits = 0;
+#ifdef SHNG_ARCH_X64
+    {
+        auto code = test::make_code(k_pc_relative_load);
+        REQUIRE(code.address() != 0);
+        auto h = breakpoint_hook<none_policies>::create(at(code), &count_hit);
+        REQUIRE(h.has_value());
+        CHECK(code.as<void_fn>()() == 0x12345678);
+        CHECK(g_hits == 1);
+    }
+    g_hits = 0;
+#endif
+    auto code = test::make_code(k_relative_call);
+    REQUIRE(code.address() != 0);
+    auto h = breakpoint_hook<none_policies>::create(at(code), &count_hit);
+    REQUIRE(h.has_value());
+    CHECK(code.as<void_fn>()() == 42);
+    CHECK(g_hits == 1);
+}
+
+TEST_CASE("second breakpoint on the same target is refused", "[breakpoint]") {
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits     = 0;
+    auto first = breakpoint_hook<none_policies>::create(at(code, k_add_at), &count_hit);
+    REQUIRE(first.has_value());
+
+    int  other = 0;
+    auto second =
+        breakpoint_hook<none_policies>::create(at(code, k_add_at), [&](context &) { ++other; });
+    REQUIRE_FALSE(second.has_value());
+    CHECK(second.error().code == errc::invalid_argument);
+
+    CHECK(code.as<int_fn>()(1) == 2);
+    CHECK(g_hits == 1);
+    CHECK(other == 0);
+
+    // A disabled hook still owns its address.
+    REQUIRE(first->disable().has_value());
+    CHECK(breakpoint_hook<none_policies>::create(at(code, k_add_at), &count_hit).error().code ==
+          errc::invalid_argument);
+    // Once it is gone the address is free again.
+    first->reset();
+    auto third = breakpoint_hook<none_policies>::create(at(code, k_add_at), &count_hit);
+    REQUIRE(third.has_value());
+    CHECK(code.as<int_fn>()(1) == 2);
+    CHECK(g_hits == 2);
+}
+
+TEST_CASE("breakpoint inside a breakpoint callback", "[breakpoint]") {
+    auto outer_code = test::make_code(k_plus1);
+    auto inner_code = test::make_code(k_plus1);
+    REQUIRE(outer_code.address() != 0);
+    REQUIRE(inner_code.address() != 0);
+
+    int  inner_calls  = 0;
+    int  outer_calls  = 0;
+    int  inner_result = 0;
+    auto inner        = breakpoint_hook<none_policies>::create(at(inner_code, k_add_at),
+                                                               [&](context &) { ++inner_calls; });
+    REQUIRE(inner.has_value());
+    auto outer = breakpoint_hook<none_policies>::create(at(outer_code, k_add_at), [&](context &) {
+        ++outer_calls;
+        inner_result = inner_code.as<int_fn>()(10);
+    });
+    REQUIRE(outer.has_value());
+
+    CHECK(outer_code.as<int_fn>()(1) == 2);
+    CHECK(outer_calls == 1);
+    CHECK(inner_calls == 1);
+    CHECK(inner_result == 11);
+}
+
+TEST_CASE("foreign trap reaches the previous handler", "[breakpoint]") {
+    REQUIRE(previous::installed);
+    auto code    = test::make_code(k_plus1);
+    auto foreign = test::make_code(k_foreign_trap);
+    REQUIRE(code.address() != 0);
+    REQUIRE(foreign.address() != 0);
+    g_hits = 0;
+    auto h = breakpoint_hook<none_policies>::create(at(code, k_add_at), &count_hit);
+    REQUIRE(h.has_value());
+
+    const int before = previous::calls.load();
+    REQUIRE(raise(SIGTRAP) == 0);
+    CHECK(previous::calls.load() == before + 1);
+    CHECK(previous::last_code.load() <= 0);
+
+    // The previous handler returns, so execution continues after the int3.
+    CHECK(foreign.as<void_fn>()() == 7);
+    CHECK(previous::calls.load() == before + 2);
+    CHECK(previous::last_code.load() > 0);
+
+    // Ours still works and is not passed on.
+    CHECK(code.as<int_fn>()(1) == 2);
+    CHECK(g_hits == 1);
+    CHECK(previous::calls.load() == before + 2);
+}
+
+TEST_CASE("stale trap retries the restored instruction", "[breakpoint]") {
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits                    = 0;
+    const int previous_before = previous::calls.load();
+
+    std::atomic<bool>          stop {false};
+    std::atomic<bool>          running {false};
+    std::atomic<std::uint64_t> calls {0};
+    std::atomic<std::uint64_t> wrong {0};
+    std::thread                worker {[&] {
+        const auto fn = code.as<int_fn>();
+        int        x  = 0;
+        running.store(true);
+        while (!stop.load(std::memory_order_relaxed)) {
+            if (fn(x) != x + 1) {
+                wrong.fetch_add(1);
+            }
+            x = (x + 1) & 0xFFFF;
+            calls.fetch_add(1, std::memory_order_relaxed);
+        }
+    }};
+    while (!running.load()) {
+        std::this_thread::yield();
+    }
+
+    {
+        auto h = breakpoint_hook<>::create(at(code, k_add_at), &count_hit);
+        REQUIRE(h.has_value());
+        for (int i = 0; i < 200; ++i) {
+            REQUIRE(h->disable().has_value());
+            REQUIRE(h->enable().has_value());
+        }
+    }
+    // Creation and destruction as well: the hook leaves the registry while the worker traps.
+    for (int i = 0; i < 20; ++i) {
+        auto h = breakpoint_hook<>::create(at(code, k_add_at), &count_hit);
+        REQUIRE(h.has_value());
+        const auto seen = calls.load();
+        while (calls.load() == seen) {
+            std::this_thread::yield();
+        }
+    }
+    stop.store(true);
+    worker.join();
+
+    CHECK(wrong.load() == 0);
+    CHECK(calls.load() > 0);
+    CHECK(g_hits.load() > 0);
+    // No stale trap of ours was handed to the previous action.
+    CHECK(previous::calls.load() == previous_before);
+    CHECK(std::memcmp(at(code), k_plus1.data(), k_plus1.size()) == 0);
+}
+
+TEST_CASE("reset waits for an in-flight callback", "[breakpoint]") {
+    using P                     = with_alloc<default_policies, counting_alloc>;
+    counting_alloc::outstanding = 0;
+    auto code                   = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+
+    std::atomic<bool> entered {false};
+    std::atomic<bool> latch {false};
+    std::atomic<bool> reset_done {false};
+    std::atomic<int>  result {0};
+
+    auto h = breakpoint_hook<P>::create(at(code, k_add_at), [&](context &) {
+        entered.store(true);
+        while (!latch.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds {1});
+        }
+    });
+    REQUIRE(h.has_value());
+    CHECK(counting_alloc::outstanding.load() == 1);
+
+    std::thread caller {[&] { result.store(code.as<int_fn>()(41)); }};
+    while (!entered.load()) {
+        std::this_thread::yield();
+    }
+    std::thread resetter {[&] {
+        h->reset();
+        reset_done.store(true);
+    }};
+
+    std::this_thread::sleep_for(std::chrono::milliseconds {100});
+    CHECK_FALSE(reset_done.load());
+    // The trap is already gone: only the wait for the callback holds reset back.
+    CHECK(std::memcmp(at(code), k_plus1.data(), k_plus1.size()) == 0);
+    CHECK(counting_alloc::outstanding.load() == 1);
+
+    latch.store(true);
+    resetter.join();
+    caller.join();
+    CHECK(reset_done.load());
+    CHECK(result.load() == 42);
+    CHECK_FALSE(static_cast<bool>(*h));
+    CHECK(counting_alloc::outstanding.load() == 0);
+}
+
+TEST_CASE("reset from inside the callback leaks instead of deadlocking", "[breakpoint]") {
+    using P                     = with_alloc<none_policies, counting_alloc>;
+    counting_alloc::outstanding = 0;
+    auto code                   = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+
+    std::optional<breakpoint_hook<P>> hook;
+    int                               calls = 0;
+    auto h = breakpoint_hook<P>::create(at(code, k_add_at), [&](context &) {
+        ++calls;
+        hook->reset();
+    });
+    REQUIRE(h.has_value());
+    hook.emplace(std::move(*h));
+
+    CHECK(code.as<int_fn>()(1) == 2);
+    CHECK(calls == 1);
+    CHECK_FALSE(static_cast<bool>(*hook));
+    CHECK(std::memcmp(at(code), k_plus1.data(), k_plus1.size()) == 0);
+    // The slot the trapped thread resumed through is leaked, not freed under it.
+    CHECK(counting_alloc::outstanding.load() == 1);
+
+    CHECK(code.as<int_fn>()(7) == 8);
+    CHECK(calls == 1);
+
+    // The address is free for a new hook.
+    g_hits     = 0;
+    auto again = breakpoint_hook<P>::create(at(code, k_add_at), &count_hit);
+    REQUIRE(again.has_value());
+    CHECK(code.as<int_fn>()(7) == 8);
+    CHECK(g_hits == 1);
+}
+
+TEST_CASE("observer sees the trap bytes with patch_kind::breakpoint", "[breakpoint]") {
+    using P   = with_observer<none_policies, recording_observer>;
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    recording_observer::patches   = 0;
+    recording_observer::unpatches = 0;
+
+    auto h = breakpoint_hook<P>::create(at(code, k_add_at), &count_hit);
+    REQUIRE(h.has_value());
+    CHECK(recording_observer::patches == 1);
+    CHECK(recording_observer::address == code.address() + k_add_at);
+    CHECK(recording_observer::patch == patch_kind::breakpoint);
+    CHECK(recording_observer::replacement ==
+          std::vector<std::uint8_t> {k_trap.begin(), k_trap.end()});
+    REQUIRE(recording_observer::original.size() == k_trap.size());
+    CHECK(recording_observer::original[0] == k_plus1[k_add_at]);
+
+    h->reset();
+    CHECK(recording_observer::unpatches == 1);
+    CHECK(recording_observer::unpatch == patch_kind::breakpoint);
+    CHECK(recording_observer::restored == recording_observer::original);
+}
+
+TEST_CASE("256 breakpoints, then not_enough_space", "[breakpoint]") {
+    constexpr std::size_t     k_count = 256;
+    std::vector<std::uint8_t> bytes(k_count + 1, k_nop);
+    bytes.insert(bytes.end(), k_ret5.begin(), k_ret5.end());
+    auto code = test::make_code(bytes);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+
+    std::vector<breakpoint_hook<none_policies>> hooks;
+    hooks.reserve(k_count);
+    for (std::size_t i = 0; i < k_count; ++i) {
+        auto h = breakpoint_hook<none_policies>::create(at(code, i), &count_hit);
+        REQUIRE(h.has_value());
+        hooks.push_back(std::move(*h));
+    }
+    auto extra = breakpoint_hook<none_policies>::create(at(code, k_count), &count_hit);
+    REQUIRE_FALSE(extra.has_value());
+    CHECK(extra.error().code == errc::not_enough_space);
+
+    CHECK(code.as<void_fn>()() == 5);
+    CHECK(g_hits == static_cast<int>(k_count));
+
+    // Freeing one makes room for one.
+    hooks.pop_back();
+    auto again = breakpoint_hook<none_policies>::create(at(code, k_count), &count_hit);
+    REQUIRE(again.has_value());
+    g_hits = 0;
+    CHECK(code.as<void_fn>()() == 5);
+    CHECK(g_hits == static_cast<int>(k_count));
+}
+
+TEST_CASE("threads::none and the default policy both work", "[breakpoint]") {
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+    {
+        auto h = breakpoint_hook<none_policies>::create(at(code, k_add_at), &count_hit);
+        REQUIRE(h.has_value());
+        CHECK(code.as<int_fn>()(1) == 2);
+        CHECK(g_hits == 1);
+    }
+    {
+        auto h = breakpoint_hook<>::create(at(code, k_add_at), &count_hit);
+        REQUIRE(h.has_value());
+        CHECK(code.as<int_fn>()(1) == 2);
+        CHECK(g_hits == 2);
+        REQUIRE(h->disable().has_value());
+        CHECK(code.as<int_fn>()(1) == 2);
+        CHECK(g_hits == 2);
+    }
+    CHECK(code.as<int_fn>()(1) == 2);
+    CHECK(g_hits == 2);
+}
+
+TEST_CASE("a two-byte int 3 reaches the previous handler", "[breakpoint]") {
+    REQUIRE(previous::installed);
+    auto code    = test::make_code(k_plus1);
+    auto foreign = test::make_code(k_two_byte_trap);
+    REQUIRE(code.address() != 0);
+    REQUIRE(foreign.address() != 0);
+    g_hits = 0;
+    auto h = breakpoint_hook<none_policies>::create(at(code, k_add_at), &count_hit);
+    REQUIRE(h.has_value());
+
+    // Its siginfo is an int3's, but the byte before the saved ip is not a trap and the address
+    // never held a hook: it is passed on untouched and continues after the instruction.
+    const int before = previous::calls.load();
+    CHECK(foreign.as<void_fn>()() == 7);
+    CHECK(previous::calls.load() == before + 1);
+    CHECK(g_hits == 0);
+}
+
+// Run only in a child process, by name, with SIG_DFL or SIG_IGN as the previous action.
+TEST_CASE("child: a foreign trap takes the previous default action", "[.breakpoint_child]") {
+    auto code    = test::make_code(k_plus1);
+    auto foreign = test::make_code(k_foreign_trap);
+    REQUIRE(code.address() != 0);
+    REQUIRE(foreign.address() != 0);
+    g_hits = 0;
+    auto h = breakpoint_hook<none_policies>::create(at(code, k_add_at), &count_hit);
+    REQUIRE(h.has_value());
+    // The hook's own trap is handled whatever the previous action is.
+    REQUIRE(code.as<int_fn>()(1) == 2);
+    REQUIRE(g_hits == 1);
+    // A SIGTRAP someone sent: fatal by default, dropped when ignored.
+    // NOLINTNEXTLINE(concurrency-mt-unsafe)
+    const char *action = std::getenv(previous::k_action_variable);
+    REQUIRE(action != nullptr);
+    if (std::strcmp(action, "ignore") == 0) {
+        REQUIRE(raise(SIGTRAP) == 0);
+    }
+    // A real trap cannot be ignored: it kills the process either way.
+    static_cast<void>(foreign.as<void_fn>()());
+    // Not reached; a normal exit tells the parent so.
+    _exit(3);
+}
+
+TEST_CASE("a foreign trap with SIG_DFL or SIG_IGN before the hook kills the process",
+          "[breakpoint]") {
+    constexpr const char *k_child = "child: a foreign trap takes the previous default action";
+    for (const char *action : {"default", "ignore"}) {
+        INFO("previous action: " << action);
+        const int status = run_child(k_child, action);
+        CHECK(WIFSIGNALED(status));
+        if (WIFSIGNALED(status)) {
+            CHECK(WTERMSIG(status) == SIGTRAP);
+        }
+    }
+}
+
+TEST_CASE("reset while a thread is inside the callee of a hooked call", "[breakpoint]") {
+    using P                     = with_alloc<default_policies, counting_alloc>;
+    counting_alloc::outstanding = 0;
+    auto       bytes            = k_call_out;
+    const auto callee           = reinterpret_cast<std::uintptr_t>(&blocking_callee);
+    std::memcpy(bytes.data() + k_call_out_imm, &callee, sizeof(callee));
+    auto code = test::make_code(bytes);
+    REQUIRE(code.address() != 0);
+    g_callee_entered = false;
+    g_callee_release = false;
+    g_hits           = 0;
+
+    auto h = breakpoint_hook<P>::create(at(code, k_call_out_at), &count_hit);
+    REQUIRE(h.has_value());
+    std::atomic<int> result {0};
+    std::thread      caller {[&] { result.store(code.as<void_fn>()()); }};
+    while (!g_callee_entered.load()) {
+        std::this_thread::yield();
+    }
+    CHECK(g_hits == 1);
+
+    // The callee's return address is in the original code, so nothing holds the slot.
+    h->reset();
+    CHECK(counting_alloc::outstanding.load() == 0);
+
+    g_callee_release.store(true);
+    caller.join();
+    CHECK(result.load() == 42);
+}
+
+TEST_CASE("reset races many trapping threads", "[breakpoint]") {
+    constexpr int k_threads = 8;
+    constexpr int k_rounds  = 150;
+    auto          code      = test::make_code(k_plus1);
+    auto          calls     = test::make_code(k_relative_call);
+    REQUIRE(code.address() != 0);
+    REQUIRE(calls.address() != 0);
+    g_hits                    = 0;
+    const int previous_before = previous::calls.load();
+
+    std::atomic<bool>          stop {false};
+    std::atomic<int>           running {0};
+    std::atomic<std::uint64_t> wrong {0};
+    std::vector<std::thread>   workers;
+    workers.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            const auto plus1 = code.as<int_fn>();
+            const auto call  = calls.as<void_fn>();
+            int        x     = t;
+            running.fetch_add(1);
+            while (!stop.load(std::memory_order_relaxed)) {
+                if (plus1(x) != x + 1 || call() != 42) {
+                    wrong.fetch_add(1);
+                }
+                x = (x + 1) & 0xFFFF;
+            }
+        });
+    }
+    while (running.load() != k_threads) {
+        std::this_thread::yield();
+    }
+
+    // Every round frees both slots while the workers trap on them, sit in the callbacks and
+    // run through the slots.
+    for (int i = 0; i < k_rounds; ++i) {
+        auto a = breakpoint_hook<>::create(at(code, k_add_at), &count_hit);
+        auto b = breakpoint_hook<>::create(at(calls), &count_hit);
+        REQUIRE(a.has_value());
+        REQUIRE(b.has_value());
+        std::this_thread::yield();
+    }
+    stop.store(true);
+    for (auto &w : workers) {
+        w.join();
+    }
+
+    CHECK(wrong.load() == 0);
+    CHECK(g_hits.load() > 0);
+    // No stale trap of ours was handed to the previous action.
+    CHECK(previous::calls.load() == previous_before);
+    CHECK(std::memcmp(at(code), k_plus1.data(), k_plus1.size()) == 0);
+    CHECK(std::memcmp(at(calls), k_relative_call.data(), k_relative_call.size()) == 0);
+}
+
+TEST_CASE("a disabled hook over an int3 reaches the previous handler", "[breakpoint]") {
+    REQUIRE(previous::installed);
+    auto code = test::make_code(k_foreign_trap);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+
+    // Enabled: the callback runs, then the copy of the int3 in the slot traps as a foreign one.
+    auto h = breakpoint_hook<none_policies>::create(at(code), &count_hit);
+    REQUIRE(h.has_value());
+    int before = previous::calls.load();
+    CHECK(code.as<void_fn>()() == 7);
+    CHECK(g_hits == 1);
+    CHECK(previous::calls.load() == before + 1);
+
+    // Disabled: the trap at the hook's address is the program's own again, not a stale one of
+    // the hook's, so it is passed on rather than retried forever.
+    REQUIRE(h->disable().has_value());
+    before = previous::calls.load();
+    CHECK(code.as<void_fn>()() == 7);
+    CHECK(g_hits == 1);
+    CHECK(previous::calls.load() == before + 1);
+}
+
+TEST_CASE("an int3 planted over a disabled hook reaches the previous handler", "[breakpoint]") {
+    REQUIRE(previous::installed);
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+    auto h = breakpoint_hook<none_policies>::create(at(code, k_add_at), &count_hit);
+    REQUIRE(h.has_value());
+    CHECK(code.as<int_fn>()(1) == 2);
+    REQUIRE(h->disable().has_value());
+
+    // Somebody else's trap, over an instruction that is not one, at the address of a hook
+    // that has no trap in memory: not the hook's, so it is passed on, not retried.
+    const std::uintptr_t address = code.address() + k_add_at;
+    const int            before  = previous::calls.load();
+    previous::planted_over.store(k_plus1[k_add_at]);
+    previous::planted_at.store(address);
+    *reinterpret_cast<volatile std::uint8_t *>(address) = k_trap[0];
+
+    std::atomic<int>  result {0};
+    std::atomic<bool> done {false};
+    std::thread       worker {[&] {
+        result.store(code.as<int_fn>()(1));
+        done.store(true);
+    }};
+    // The previous handler puts the instruction back and the call completes. A handler that
+    // took the trap for the hook's own would have the thread take it for ever.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {20};
+    while (!done.load() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds {1});
+    }
+    CHECK(done.load());
+    CHECK(previous::calls.load() == before + 1);
+    previous::planted_at.store(0);
+    // Whatever happened, the thread gets on once the instruction is back.
+    *reinterpret_cast<volatile std::uint8_t *>(address) = k_plus1[k_add_at];
+    worker.join();
+    CHECK(result.load() == 2);
+    CHECK(g_hits == 1);
+
+    // The same for a hook that is gone.
+    h->reset();
+    previous::planted_at.store(address);
+    *reinterpret_cast<volatile std::uint8_t *>(address) = k_trap[0];
+    CHECK(code.as<int_fn>()(1) == 2);
+    CHECK(previous::calls.load() == before + 2);
+    previous::planted_at.store(0);
+    CHECK(std::memcmp(at(code), k_plus1.data(), k_plus1.size()) == 0);
+}
+
+TEST_CASE("reset takes its probe signal from the thread policy's range and gives it back",
+          "[breakpoint]") {
+    // Leaves the freeze one or two signals at the top of the range, whichever the C library
+    // has there; the probe has to come from the same ones and be back before the freeze.
+    using narrow       = threads::linux_signal_stop<29>;
+    using P            = with_alloc<with_threads<default_policies, narrow>, counting_alloc>;
+    const auto actions = [] {
+        int count = 0;
+        for (int s = SIGRTMIN; s <= SIGRTMAX; ++s) {
+            struct sigaction sa {};
+            if (sigaction(s, nullptr, &sa) == 0 &&
+                ((sa.sa_flags & SA_SIGINFO) != 0 || sa.sa_handler != SIG_DFL)) {
+                ++count;
+            }
+        }
+        return count;
+    };
+    const int before            = actions();
+    counting_alloc::outstanding = 0;
+    auto code                   = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+    for (int round = 0; round < 3; ++round) {
+        auto h = breakpoint_hook<P>::create(at(code, k_add_at), &count_hit);
+        REQUIRE(h.has_value());
+        // Another thread hits the hook and lives on, so reset() has somebody to probe.
+        std::atomic<bool> hit {false};
+        std::atomic<bool> stop {false};
+        std::thread       worker {[&] {
+            CHECK(code.as<int_fn>()(1) == 2);
+            hit.store(true);
+            while (!stop.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds {1});
+            }
+        }};
+        while (!hit.load()) {
+            std::this_thread::yield();
+        }
+        h->reset();
+        CHECK(counting_alloc::outstanding.load() == 0);
+        CHECK(actions() == before);
+        stop.store(true);
+        worker.join();
+    }
+    CHECK(g_hits == 3);
+    // The freeze still finds its signal, for this hook type and any other.
+    auto again = breakpoint_hook<P>::create(at(code, k_add_at), &count_hit);
+    REQUIRE(again.has_value());
+    CHECK(code.as<int_fn>()(1) == 2);
+    CHECK(g_hits == 4);
+}
+
+namespace {
+    /// Hits `fn` once, then stays alive with `blocked` blocked: spinning if `spin`, asleep
+    /// otherwise.
+    struct masked_thread {
+        masked_thread(int_fn *fn, const sigset_t &blocked, bool spin)
+            : thread {[this, fn, blocked, spin] {
+                  result.store(fn(1));
+                  pthread_sigmask(SIG_BLOCK, &blocked, nullptr);
+                  ready.store(true);
+                  while (!stop.load()) {
+                      if (!spin) {
+                          std::this_thread::sleep_for(std::chrono::milliseconds {1});
+                      }
+                  }
+              }} {
+            while (!ready.load()) {
+                std::this_thread::yield();
+            }
+        }
+        masked_thread(const masked_thread &)                     = delete;
+        auto operator=(const masked_thread &) -> masked_thread & = delete;
+        masked_thread(masked_thread &&)                          = delete;
+        auto operator=(masked_thread &&) -> masked_thread &      = delete;
+        ~masked_thread() {
+            stop.store(true);
+            thread.join();
+        }
+
+        std::atomic<int>  result {0};
+        std::atomic<bool> ready {false};
+        std::atomic<bool> stop {false};
+        std::thread       thread;
+    };
+
+    auto reset_ms(auto &hook) -> long long {
+        const auto start = std::chrono::steady_clock::now();
+        hook.reset();
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - start)
+            .count();
+    }
+} // namespace
+
+TEST_CASE("reset does not wait for a thread that can take the probe", "[breakpoint]") {
+    using P                     = with_alloc<none_policies, counting_alloc>;
+    counting_alloc::outstanding = 0;
+    auto code                   = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+    sigset_t trap;
+    sigemptyset(&trap);
+    sigaddset(&trap, SIGTRAP);
+
+    SECTION("another thread, running") {
+        auto h = breakpoint_hook<P>::create(at(code, k_add_at),
+                                            &count_hit,
+                                            options {.freeze_timeout_ms = 5000});
+        REQUIRE(h.has_value());
+        const masked_thread t {code.as<int_fn>(), trap, true};
+        CHECK(t.result.load() == 2);
+        CHECK(reset_ms(*h) < 2500);
+        CHECK(counting_alloc::outstanding.load() == 0);
+    }
+    SECTION("the resetting thread itself, with every signal blocked") {
+        auto h = breakpoint_hook<P>::create(at(code, k_add_at),
+                                            &count_hit,
+                                            options {.freeze_timeout_ms = 5000});
+        REQUIRE(h.has_value());
+        CHECK(code.as<int_fn>()(1) == 2);
+        sigset_t all;
+        sigfillset(&all);
+        sigset_t saved;
+        REQUIRE(pthread_sigmask(SIG_BLOCK, &all, &saved) == 0);
+        const auto ms = reset_ms(*h);
+        pthread_sigmask(SIG_SETMASK, &saved, nullptr);
+        CHECK(ms < 2500);
+        CHECK(counting_alloc::outstanding.load() == 0);
+    }
+    CHECK(g_hits == 1);
+}
+
+TEST_CASE("reset leaks the slot when a thread cannot be shown to have left the handler",
+          "[breakpoint]") {
+    using P                     = with_alloc<none_policies, counting_alloc>;
+    counting_alloc::outstanding = 0;
+    auto code                   = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    auto h = breakpoint_hook<P>::create(at(code, k_add_at),
+                                        &count_hit,
+                                        options {.freeze_timeout_ms = 50});
+    REQUIRE(h.has_value());
+    sigset_t all;
+    sigfillset(&all);
+    // Every signal blocked after its hit, as a thread still inside the handler has them: the
+    // probe gets no answer, whether the thread runs or sleeps.
+    const bool          spin = GENERATE(true, false);
+    const masked_thread t {code.as<int_fn>(), all, spin};
+    CHECK(reset_ms(*h) >= 50);
+    CHECK_FALSE(static_cast<bool>(*h));
+    CHECK(counting_alloc::outstanding.load() == 1);
+    CHECK(std::memcmp(at(code), k_plus1.data(), k_plus1.size()) == 0);
+}
+
+// Run only in a child process, by name, with SIG_DFL as the previous action: any trap of the
+// hook that was passed on as foreign would kill it.
+TEST_CASE("child: a toggled hook never passes its own trap on", "[.breakpoint_child]") {
+    constexpr int k_threads = 4;
+    constexpr int k_toggles = 300;
+    auto          code      = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+
+    std::atomic<bool>          stop {false};
+    std::atomic<int>           running {0};
+    std::atomic<std::uint64_t> wrong {0};
+    std::vector<std::thread>   workers;
+    workers.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            const auto fn = code.as<int_fn>();
+            int        x  = t;
+            running.fetch_add(1);
+            while (!stop.load(std::memory_order_relaxed)) {
+                if (fn(x) != x + 1) {
+                    wrong.fetch_add(1);
+                }
+                x = (x + 1) & 0xFFFF;
+            }
+        });
+    }
+    while (running.load() != k_threads) {
+        std::this_thread::yield();
+    }
+    {
+        auto h = breakpoint_hook<>::create(at(code, k_add_at), &count_hit);
+        REQUIRE(h.has_value());
+        for (int i = 0; i < k_toggles; ++i) {
+            REQUIRE(h->disable().has_value());
+            REQUIRE(h->enable().has_value());
+        }
+    }
+    stop.store(true);
+    for (auto &w : workers) {
+        w.join();
+    }
+    CHECK(wrong.load() == 0);
+    CHECK(g_hits.load() > 0);
+}
+
+TEST_CASE("a toggled hook's own trap never reaches a previous SIG_DFL", "[breakpoint]") {
+    const int status = run_child("child: a toggled hook never passes its own trap on", "default");
+    CHECK(WIFEXITED(status));
+    if (WIFEXITED(status)) {
+        CHECK(WEXITSTATUS(status) == 0);
+    }
+}

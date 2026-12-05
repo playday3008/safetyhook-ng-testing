@@ -448,6 +448,37 @@ namespace shng::detail::freeze {
         }
     } // namespace
 
+    auto claim_signal(int offset, const struct sigaction &ours, struct sigaction &old) -> int {
+        if (offset < 0 || offset > SIGRTMAX - SIGRTMIN) {
+            return 0;
+        }
+        for (int s = SIGRTMIN + offset; s <= SIGRTMAX; ++s) {
+            struct sigaction cur {};
+            if (sigaction(s, nullptr, &cur) != 0 || !is_default(cur)) {
+                continue;
+            }
+            if (sigaction(s, &ours, &old) != 0) {
+                continue;
+            }
+            if (is_default(old)) {
+                return s;
+            }
+            // Taken between the two calls.
+            sigaction(s, &old, nullptr);
+        }
+        return 0;
+    }
+
+    void release_signal(int sig, const struct sigaction &old) {
+        // SIG_IGN discards every instance still pending, such as one sent to a thread that
+        // blocks the signal, which would otherwise hit the restored default action later.
+        struct sigaction ignore {};
+        ignore.sa_handler = SIG_IGN;
+        sigemptyset(&ignore.sa_mask);
+        sigaction(sig, &ignore, nullptr);
+        sigaction(sig, &old, nullptr);
+    }
+
     // The bounded lock take, signal claim, freeze passes, write and thaw share one freeze state,
     // so the steps stay in one body.
     // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -475,24 +506,7 @@ namespace shng::detail::freeze {
         sigfillset(&ours.sa_mask);
 
         struct sigaction old {};
-        int              sig = 0;
-        if (offset >= 0 && offset <= SIGRTMAX - SIGRTMIN) {
-            for (int s = SIGRTMIN + offset; s <= SIGRTMAX; ++s) {
-                struct sigaction cur {};
-                if (sigaction(s, nullptr, &cur) != 0 || !is_default(cur)) {
-                    continue;
-                }
-                if (sigaction(s, &ours, &old) != 0) {
-                    continue;
-                }
-                if (is_default(old)) {
-                    sig = s;
-                    break;
-                }
-                // Taken between the two calls.
-                sigaction(s, &old, nullptr);
-            }
-        }
+        const int        sig = claim_signal(offset, ours, old);
         if (sig == 0) {
             pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
             return make_error(errc::thread_freeze_failed);
@@ -556,14 +570,8 @@ namespace shng::detail::freeze {
 
         release_pass();
 
-        // SIG_IGN discards every instance still pending, such as one sent to a thread that
-        // blocks the signal, which would otherwise hit the restored default action later.
         if (owned) {
-            struct sigaction ignore {};
-            ignore.sa_handler = SIG_IGN;
-            sigemptyset(&ignore.sa_mask);
-            sigaction(sig, &ignore, nullptr);
-            sigaction(sig, &old, nullptr);
+            release_signal(sig, old);
         }
 
         g_maps      = nullptr;
