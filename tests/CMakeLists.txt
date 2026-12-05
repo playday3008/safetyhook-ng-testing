@@ -15,6 +15,7 @@ add_executable(safetyhook-ng.tests
     test_arm64_relocate.cpp
     test_arm64_stubs.cpp
     test_batch.cpp
+    test_breakpoint_plan.cpp
     test_call_site_hook.cpp
     test_config.cpp
     test_decode.cpp
@@ -41,19 +42,23 @@ set_source_files_properties(test_vmt_rtti.cpp PROPERTIES
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")
     target_sources(safetyhook-ng.tests PRIVATE
-        test_breakpoint_plan.cpp
         test_x86_relocate.cpp
         test_x86_stubs.cpp
     )
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR WIN32)
-        target_sources(safetyhook-ng.tests PRIVATE
-            test_breakpoint_hook.cpp
-            test_breakpoint_registry.cpp
-        )
-        # Every breakpoint hook test in one process, sharing one trap handler and registry, so
-        # `ctest -R breakpoint` selects all of them.
-        add_test(NAME breakpoint.hooks COMMAND safetyhook-ng.tests "[breakpoint]")
-    endif()
+endif()
+# Where software breakpoint hooks have a trap handler to test: Linux and Windows on x86 and
+# x64, Linux on ARM64 (Windows ARM64 is built, not run).
+if((CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$" AND
+    (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR WIN32)) OR
+   (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|AARCH64|arm64|ARM64)$" AND
+    CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    target_sources(safetyhook-ng.tests PRIVATE
+        test_breakpoint_hook.cpp
+        test_breakpoint_registry.cpp
+    )
+    # Every breakpoint hook test in one process, sharing one trap handler and registry, so
+    # `ctest -R breakpoint` selects all of them.
+    add_test(NAME breakpoint.hooks COMMAND safetyhook-ng.tests "[breakpoint]")
 endif()
 
 if(WIN32)

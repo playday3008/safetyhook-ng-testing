@@ -108,6 +108,19 @@ namespace shng::detail::bp {
             /// The record whose slot the thread last left the handler toward; see begin_exit().
             /// Only compared, never dereferenced, by anyone but the hook that owns the record.
             std::atomic<const record *> leaving {nullptr};
+#if defined(SHNG_DETAIL_BP_HANDLER) && !defined(SHNG_OS_WINDOWS)
+            /// Probes the thread has taken; see ask_marked().
+            std::atomic<std::uint32_t> probes_taken {0};
+#endif
+#ifdef SHNG_DETAIL_BP_RETURN_TRAPS
+            /// The return and branch traps of that slot, copied from the record, and where
+            /// each continues; see return_destination(). Used only by the thread itself.
+            struct exit_trap {
+                std::atomic<std::uintptr_t> at {0};
+                std::atomic<std::uintptr_t> to {0};
+            };
+            std::array<exit_trap, 2> exits {};
+#endif
         };
 
         constinit std::array<thread_state, k_max_threads> g_threads {};
@@ -160,6 +173,12 @@ namespace shng::detail::bp {
                     // Whatever the dead thread left behind means nothing now.
                     t.top = nullptr;
                     t.leaving.store(nullptr);
+#    ifdef SHNG_DETAIL_BP_RETURN_TRAPS
+                    for (auto &x : t.exits) {
+                        x.at.store(0);
+                        x.to.store(0);
+                    }
+#    endif
                     return &t;
                 }
             }
@@ -299,6 +318,36 @@ namespace shng::detail::bp {
         }
 
 #    ifndef SHNG_OS_WINDOWS
+        /// Yields, then sleeps, between looks at another thread.
+        void pause(std::uint32_t spins) {
+            if (spins < 64) {
+                std::this_thread::yield();
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds {200});
+            }
+        }
+
+        /// Waits, up to `deadline`, for thread `tid` (entry `t`) to take the probe it was sent
+        /// once its count of probes taken was `taken`. Its mark can go before it has: when it
+        /// enters a callback first. The probe is then still on its way, and is let land
+        /// rather than discarded by close_probe(). Linux discards a pending signal exactly,
+        /// but qemu-user delivers one its own host handler already took with whatever action
+        /// is installed by the time it gets to it, SIG_DFL included. Best effort: the thread
+        /// has left the slot either way.
+        void let_probe_land(const thread_state                   &t,
+                            std::uint32_t                         tid,
+                            std::uint32_t                         taken,
+                            std::chrono::steady_clock::time_point deadline) {
+            for (std::uint32_t spins = 0;
+                 t.probes_taken.load() == taken && std::chrono::steady_clock::now() < deadline;
+                 ++spins) {
+                if (spins % 64 == 0 && thread_gone(tid)) {
+                    return;
+                }
+                pause(spins);
+            }
+        }
+
         /// Probes every thread marked for `r` and waits for the marks to go. False at the
         /// deadline.
         auto ask_marked(const record &r, std::chrono::steady_clock::time_point deadline) -> bool {
@@ -313,28 +362,31 @@ namespace shng::detail::bp {
                     clear_mark(t, r);
                     continue;
                 }
-                bool sent = false;
+                bool                sent  = false;
+                bool                gone  = false;
+                const std::uint32_t taken = t.probes_taken.load();
                 for (std::uint32_t spins = 0; t.leaving.load() == &r; ++spins) {
                     if (!sent) {
                         const probe_result p = send_exit_probe(tid);
                         if (p == probe_result::gone) {
                             clear_mark(t, r);
+                            gone = true;
                             break;
                         }
                         sent = p == probe_result::sent;
                     } else if (spins % 64 == 0 && thread_gone(tid)) {
                         // It died with the probe pending.
                         clear_mark(t, r);
+                        gone = true;
                         break;
                     }
                     if (std::chrono::steady_clock::now() >= deadline) {
                         return false;
                     }
-                    if (spins < 64) {
-                        std::this_thread::yield();
-                    } else {
-                        std::this_thread::sleep_for(std::chrono::microseconds {200});
-                    }
+                    pause(spins);
+                }
+                if (sent && !gone) {
+                    let_probe_land(t, tid, taken, deadline);
                 }
             }
             return true;
@@ -467,8 +519,12 @@ namespace shng::detail::bp {
 #if defined(SHNG_DETAIL_BP_HANDLER) && !defined(SHNG_OS_WINDOWS)
     void answer_probe(std::uintptr_t ip, function_ref<void(std::uintptr_t)> move) {
         g_probe_users.fetch_add(1);
-        const record *r = g_settling.rec.load();
-        thread_state *t = r != nullptr ? own_state(thread_id()) : nullptr;
+        const record *r    = g_settling.rec.load();
+        thread_state *self = own_state(thread_id());
+        if (self != nullptr) {
+            self->probes_taken.fetch_add(1);
+        }
+        thread_state *t = r != nullptr ? self : nullptr;
         // Running at all shows the thread has signals unblocked, so it has returned from the
         // handler it marked itself in, and `ip` is where it is.
         if (t != nullptr && t->leaving.load() == r) {
@@ -579,8 +635,45 @@ namespace shng::detail::bp {
         return {.what = foreign ? verdict::pass : verdict::resume};
     }
 
+#    ifdef SHNG_DETAIL_BP_RETURN_TRAPS
+    namespace {
+        /// Copies the traps of the slot of `r` into the calling thread's entry `t`.
+        void keep_exits(thread_state &t, const record &r) {
+            // NOLINTBEGIN(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+            t.exits[0].to.store(r.resume);
+            t.exits[0].at.store(r.return_trap);
+            t.exits[1].to.store(r.branch_target);
+            t.exits[1].at.store(r.branch_trap);
+            // NOLINTEND(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+        }
+    } // namespace
+
+    auto keep_exit_traps(const record &r) -> bool {
+        thread_state *t = own_or_claim_state();
+        if (t == nullptr) {
+            return false;
+        }
+        keep_exits(*t, r);
+        return true;
+    }
+
+    auto return_destination(std::uintptr_t trap) -> std::uintptr_t {
+        if (const thread_state *t = own_state(thread_id()); t != nullptr) {
+            for (const auto &x : t->exits) {
+                if (x.at.load() == trap) {
+                    return x.to.load();
+                }
+            }
+        }
+        return return_literal(trap);
+    }
+#    endif
+
     void begin_exit(record &r) {
         if (thread_state *t = own_or_claim_state(); t != nullptr) {
+#    ifdef SHNG_DETAIL_BP_RETURN_TRAPS
+            keep_exits(*t, r);
+#    endif
             t->leaving.store(&r);
         } else {
             r.untracked.store(true);

@@ -13,10 +13,15 @@
 
 // Whether this OS and architecture have a trap handler and a context conversion.
 #if (defined(SHNG_OS_LINUX) || defined(SHNG_OS_WINDOWS)) && \
-    (defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64))
+    (defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64))
 // Selects code at preprocessing time.
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #    define SHNG_DETAIL_BP_HANDLER 1
+#    ifdef SHNG_ARCH_ARM64
+// Whether a slot can end in a return trap (or hold a branch trap).
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
+#        define SHNG_DETAIL_BP_RETURN_TRAPS 1
+#    endif
 #    ifdef SHNG_OS_WINDOWS
 #        include <windows.h>
 #    else
@@ -62,7 +67,8 @@ namespace shng::detail::bp {
     void release(record &r);
 
     /// Records that the calling thread is about to leave the handler toward the slot of `r`,
-    /// for settle(). Called while `r` is still counted. POSIX: with every signal blocked, so
+    /// for settle(), and keeps the slot's return and branch traps for return_destination().
+    /// Called while `r` is still counted. POSIX: with every signal blocked, so
     /// the mark is never visible on a thread that could still take a signal before it has
     /// left; the mark stays until answer_probe() clears it or the thread's next callback.
     /// Windows: the mark stays until settle() clears it or the thread's next begin_exit().
@@ -114,6 +120,30 @@ namespace shng::detail::bp {
 
     /// Whether the bytes at `address` are this architecture's breakpoint trap.
     auto is_trap(std::uintptr_t address) -> bool;
+
+#ifdef SHNG_DETAIL_BP_RETURN_TRAPS
+    /// Where a thread that took a trap at `trap` continues if that is a slot's return or
+    /// branch trap, else 0.
+    ///
+    /// Decided from the calling thread's own tracking entry first, which begin_exit() filled
+    /// from the record whose slot it left the handler for: a thread gets into a slot only that
+    /// way, and this reads neither the record nor the slot. Neither may still exist: once the
+    /// thread is in this handler, a probe it answers here finds it outside the slot, and the
+    /// slot may be freed under the handler. Only for a thread with no entry (more than
+    /// k_max_threads tracked; the record is then marked untracked and its slot never freed)
+    /// is the trap read: return_literal().
+    auto return_destination(std::uintptr_t trap) -> std::uintptr_t;
+
+    /// Copies the return and branch traps of the slot of `r` into the calling thread's
+    /// tracking entry, as begin_exit() does, without marking the thread as leaving; false if
+    /// the thread has no entry and none can be claimed.
+    auto keep_exit_traps(const record &r) -> bool;
+
+    /// The destination stored in the return trap at `address` (`BRK` with the return
+    /// immediate, then the marker, then the literal), or 0 if the bytes there are not one.
+    /// Defined per architecture.
+    auto return_literal(std::uintptr_t address) -> std::uintptr_t;
+#endif
 
     /// Threads that can be tracked at once: each thread that takes a breakpoint trap keeps
     /// one tracking entry. One beyond that runs its callback untracked: inside_own_callback()

@@ -1,12 +1,14 @@
 #include <safetyhook-ng/config.hpp>
 
-#if (defined(SHNG_OS_LINUX) || defined(SHNG_OS_WINDOWS)) && \
-    (defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64))
+#if ((defined(SHNG_OS_LINUX) || defined(SHNG_OS_WINDOWS)) && \
+     (defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64))) ||  \
+    (defined(SHNG_OS_LINUX) && defined(SHNG_ARCH_ARM64))
 
 #    include <csignal>
 #    include <cstddef>
 #    include <cstdint>
 
+#    include <algorithm>
 #    include <array>
 #    include <atomic>
 #    include <chrono>
@@ -164,6 +166,38 @@ namespace {
         return true;
     }
 
+#    ifdef SHNG_ARCH_ARM64
+    /// Instruction words as the bytes AArch64 fetches.
+    template<std::size_t N>
+    constexpr auto words(const std::array<std::uint32_t, N> &w) -> std::array<std::uint8_t, 4 * N> {
+        std::array<std::uint8_t, 4 * N> out {};
+        for (std::size_t i = 0; i < 4 * N; ++i) {
+            out.at(i) = static_cast<std::uint8_t>(w.at(i / 4) >> (8 * (i % 4)));
+        }
+        return out;
+    }
+
+    constexpr std::uint32_t k_ret_word = 0xD65F'03C0U;
+    constexpr std::uint32_t k_nop_word = 0xD503'201FU;
+
+    /// nop; mov w0, #1; ret. The nop is where the trap goes.
+    constexpr auto k_target = words<3>({k_nop_word, 0x5280'0020U, k_ret_word});
+    /// b .; mov w0, #9; ret; mov w0, #7; ret. A slot a thread never leaves by itself, then
+    /// where it ends up if the slot is taken away under it, then where the slot's map leads.
+    constexpr auto k_slot =
+        words<5>({0x1400'0000U, 0x5280'0120U, k_ret_word, 0x5280'00E0U, k_ret_word});
+    constexpr std::size_t k_slot_size   = 4;
+    constexpr std::size_t k_slot_mapped = 12;
+    /// mov w0, #0; add w0, w0, #1; ret. Returns 1, or 0 if the add is skipped; the add is
+    /// where the trap goes.
+    constexpr auto        k_carry    = words<3>({0x5280'0000U, 0x1100'0400U, k_ret_word});
+    constexpr std::size_t k_carry_at = 4;
+    /// brk #0x5348, a breakpoint hook's trap.
+    constexpr std::uint32_t k_int3 = 0xD42A'6900U;
+    /// What turns the slot's `b .` into a fall-through.
+    constexpr std::uint32_t k_unspin  = k_nop_word;
+    constexpr std::size_t   k_spin_at = 0;
+#    else
     /// nop; mov eax, 1; ret. The nop is where the trap goes.
     constexpr std::array<std::uint8_t, 7> k_target {0x90, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
     /// jmp $; mov eax, 9; ret; mov eax, 7; ret. A slot a thread never leaves by itself, then
@@ -176,13 +210,38 @@ namespace {
     /// is where the trap goes.
     constexpr std::array<std::uint8_t, 11> k_carry {
         0xF8, 0xF9, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x83, 0xD0, 0x00, 0xC3};
-    constexpr std::size_t  k_carry_at = 1;
-    constexpr std::uint8_t k_int3     = 0xCC;
+    constexpr std::size_t   k_carry_at = 1;
+    constexpr std::uint32_t k_int3     = 0xCC;
+    /// What turns the slot's `jmp $` into a jump to the next instruction, and where.
+    constexpr std::uint32_t k_unspin  = 0x00;
+    constexpr std::size_t   k_spin_at = 1;
+#    endif
 
     void SHNG_MID_CC no_callback(shng::context & /*ctx*/, void * /*user*/) {}
 
-    void poke(std::uintptr_t address, std::uint8_t byte) {
-        *reinterpret_cast<volatile std::uint8_t *>(address) = byte;
+    /// Writes one instruction's worth (x86: the low byte of `code`, ARM64: the word) at
+    /// `address`, as one store, and makes it visible to instruction fetch.
+    void poke(std::uintptr_t address, std::uint32_t code) {
+#    ifdef SHNG_ARCH_ARM64
+        *reinterpret_cast<volatile std::uint32_t *>(address) = code;
+        __builtin___clear_cache(reinterpret_cast<char *>(address),
+                                reinterpret_cast<char *>(address + sizeof(code)));
+#    else
+        *reinterpret_cast<volatile std::uint8_t *>(address) = static_cast<std::uint8_t>(code);
+#    endif
+    }
+
+    /// The instruction (x86: the byte) at `at` in `code`, as poke() takes it.
+    template<std::size_t N>
+    auto code_at(const std::array<std::uint8_t, N> &code, std::size_t at) -> std::uint32_t {
+#    ifdef SHNG_ARCH_ARM64
+        return static_cast<std::uint32_t>(code.at(at)) |
+               (static_cast<std::uint32_t>(code.at(at + 1)) << 8) |
+               (static_cast<std::uint32_t>(code.at(at + 2)) << 16) |
+               (static_cast<std::uint32_t>(code.at(at + 3)) << 24);
+#    else
+        return code.at(at);
+#    endif
     }
 
     /// A hand-made hook over k_target whose slot is k_slot, and a thread that hits it: the
@@ -239,7 +298,7 @@ namespace {
         /// As disable() and the first half of reset() do: afterwards the thread is in the
         /// slot or on its way there.
         void retire() {
-            poke(target.address(), k_target[0]);
+            poke(target.address(), code_at(k_target, 0));
             rec.armed.store(false);
             rec.trap_writes.fetch_add(1);
             leave_callback.store(true);
@@ -249,7 +308,7 @@ namespace {
 
         /// What freeing the slot amounts to for a thread still in it: `jmp $` becomes a jump
         /// to the next instruction, and the thread returns 9.
-        void free_slot() const { poke(slot.address() + 1, 0x00); }
+        void free_slot() const { poke(slot.address() + k_spin_at, k_unspin); }
 
         [[nodiscard]] auto exit() const -> bp::slot_exit {
             return {.begin = slot.address(), .end = slot.address() + k_slot_size, .maps = maps};
@@ -354,6 +413,47 @@ TEST_CASE("settle never waits for the calling thread", "[breakpoint]") {
 }
 
 #    ifndef SHNG_OS_WINDOWS
+TEST_CASE("a probe the thread has yet to take when its mark goes is not discarded",
+          "[breakpoint]") {
+    REQUIRE(bp::ensure_handler().has_value());
+    bp::record        r {};
+    std::atomic<bool> marked {false};
+    std::atomic<bool> still_pending {false};
+    const auto        rt_pending = [] {
+        sigset_t pending;
+        sigpending(&pending);
+        for (int s = SIGRTMIN; s <= SIGRTMAX; ++s) {
+            if (sigismember(&pending, s) == 1) {
+                return true;
+            }
+        }
+        return false;
+    };
+    std::thread t {[&] {
+        {
+            const all_signals_blocked blocked;
+            bp::begin_exit(r);
+            marked.store(true);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {20};
+            while (!rt_pending() && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::yield();
+            }
+            // As its next callback entry would: the mark goes with the probe still pending.
+            const auto self = bp::own_thread();
+            REQUIRE(self.has_value());
+            bp::clear_mark(self->index, r);
+            // settle() has no thread to wait for any more, but must not take the probe away
+            // from under this one, which takes it once it unblocks its signals.
+            std::this_thread::sleep_for(std::chrono::milliseconds {50});
+            still_pending.store(rt_pending());
+        }
+    }};
+    REQUIRE(wait_for(marked));
+    CHECK(settle(r, 60000));
+    t.join();
+    CHECK(still_pending.load());
+}
+
 TEST_CASE("a probe still pending when settle gives up is discarded", "[breakpoint]") {
     REQUIRE(bp::ensure_handler().has_value());
     const claimed_signals before = claimed();
@@ -749,7 +849,7 @@ TEST_CASE("a trap taken between the handler and the landing is left untracked", 
     thread.join();
     CHECK(settle(outer, 5000));
 
-    poke(target.address(), k_target[0]);
+    poke(target.address(), code_at(k_target, 0));
     inner.armed.store(false);
     inner.trap_writes.fetch_add(1);
     bp::retract(inner);
@@ -766,6 +866,104 @@ TEST_CASE("the TEB's thread id and last error are the system's", "[breakpoint]")
     std::thread other([&] { agrees = teb::thread_id() == GetCurrentThreadId(); });
     other.join();
     CHECK(agrees);
+}
+#    endif
+
+#    ifdef SHNG_DETAIL_BP_RETURN_TRAPS
+namespace {
+    /// brk #0x5349, the return trap's BRK, and the marker after it.
+    constexpr std::uint32_t k_return_brk    = 0xD42A'6920U;
+    constexpr std::uint32_t k_return_marker = 0x0000'5352U;
+
+    /// A return trap that continues at `to`, then `ret`.
+    auto return_trap_code(std::uintptr_t to) -> std::array<std::uint8_t, 20> {
+        auto code = words<5>({k_return_brk,
+                              k_return_marker,
+                              static_cast<std::uint32_t>(to),
+                              static_cast<std::uint32_t>(static_cast<std::uint64_t>(to) >> 32),
+                              k_ret_word});
+        return code;
+    }
+} // namespace
+
+TEST_CASE("a return trap's destination is read only for a thread with no entry", "[breakpoint]") {
+    const auto bytes = return_trap_code(0x1234'5678);
+    auto       code  = shng::test::make_code(bytes);
+    REQUIRE(code.address() != 0);
+    CHECK(bp::return_literal(code.address()) == 0x1234'5678);
+
+    // Not a return trap: another BRK, or no marker after it.
+    auto other = bytes;
+    other[0]   = 0x00;
+    auto plain = shng::test::make_code(other);
+    REQUIRE(plain.address() != 0);
+    CHECK(bp::return_literal(plain.address()) == 0);
+    other       = bytes;
+    other[4]    = 0x00;
+    auto plain2 = shng::test::make_code(other);
+    REQUIRE(plain2.address() != 0);
+    CHECK(bp::return_literal(plain2.address()) == 0);
+
+    // A thread that never left a handler has no traps of its own to go by.
+    std::uintptr_t seen = 0;
+    std::thread    t {[&] { seen = bp::return_destination(code.address()); }};
+    t.join();
+    CHECK(seen == 0x1234'5678);
+}
+
+TEST_CASE("a return trap resumes from the thread's own entry, not the slot", "[breakpoint]") {
+    auto target = shng::test::make_code(k_target);
+    REQUIRE(target.address() != 0);
+    // b .; then the return trap to the instruction after the target's nop.
+    std::array<std::uint8_t, 24> bytes {};
+    const auto                   spin = words<1>({0x1400'0000U});
+    const auto                   trap = return_trap_code(target.address() + 4);
+    std::copy(spin.begin(), spin.end(), bytes.begin());
+    std::copy(trap.begin(), trap.end(), bytes.begin() + 4);
+    auto slot = shng::test::make_code(bytes);
+    REQUIRE(slot.address() != 0);
+    REQUIRE(bp::ensure_handler().has_value());
+
+    static std::atomic<bool> entered {false};
+    entered = false;
+    bp::record rec {};
+    rec.fn = [](shng::context & /*ctx*/, void * /*user*/) {
+        entered.store(true);
+    };
+    rec.trap_address = target.address();
+    rec.slot_entry   = slot.address();
+    rec.resume       = target.address() + 4;
+    rec.return_trap  = slot.address() + 4;
+    REQUIRE(bp::publish(rec).has_value());
+    rec.trap_writes.fetch_add(1);
+    rec.armed.store(true);
+    poke(target.address(), k_int3);
+
+    std::atomic<int>  result {0};
+    std::atomic<bool> done {false};
+    std::thread       thread {[&] {
+        result.store(target.as<int()>()());
+        done.store(true);
+    }};
+    REQUIRE(wait_for(entered));
+    // Disabled and gone, as reset() leaves it; the thread spins in the slot.
+    poke(target.address(), code_at(k_target, 0));
+    rec.armed.store(false);
+    rec.trap_writes.fetch_add(1);
+    bp::retract(rec);
+    bp::wait_idle(rec);
+    // What a freed and reused slot may hold by now: a literal that leads somewhere else
+    // (code that returns 9).
+    auto elsewhere = shng::test::make_code(words<2>({0x5280'0120U, k_ret_word}));
+    REQUIRE(elsewhere.address() != 0);
+    const auto wrong = static_cast<std::uint64_t>(elsewhere.address());
+    poke(slot.address() + 12, static_cast<std::uint32_t>(wrong));
+    poke(slot.address() + 16, static_cast<std::uint32_t>(wrong >> 32U));
+    // The thread takes the return trap, and its own entry says where it goes.
+    poke(slot.address(), k_unspin);
+    CHECK(wait_for(done));
+    thread.join();
+    CHECK(result.load() == 1);
 }
 #    endif
 
@@ -796,7 +994,7 @@ TEST_CASE("a hook's own trap in flight is retried and never passed on", "[breakp
     CHECK_FALSE(done.load());
 
     // The disable completes: the instruction is back, then the count.
-    poke(trap, k_carry[k_carry_at]);
+    poke(trap, code_at(k_carry, k_carry_at));
     r.trap_writes.fetch_add(1);
     CHECK(wait_for(done));
     worker.join();

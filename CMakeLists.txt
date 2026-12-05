@@ -82,10 +82,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)
         "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/x86/relocate.cpp"
     )
 endif()
-# The AArch64 encoders, relocator and trampoline layout are pure computation, so test builds
-# compile them on every host and their tests run there too.
+# The AArch64 encoders, relocator, trampoline and breakpoint slot layouts are pure computation,
+# so test builds compile them on every host and their tests run there too.
 if(SHNG_BUILD_TESTS OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|AARCH64|arm64|ARM64)$")
     list(APPEND SHNG_SOURCES
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/arm64/breakpoint.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/arm64/inline_plan.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/arm64/jumps.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/arm64/relocate.cpp"

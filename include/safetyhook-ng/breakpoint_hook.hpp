@@ -59,6 +59,30 @@ namespace shng {
     ///   previous action: a foreign `INT3`, the two-byte `INT 3` (`CD 03`), the program's own
     ///   `INT3` under a hook that is disabled, and a trap that something else writes over the
     ///   address of a disabled or destroyed hook.
+    /// - On Linux ARM64 the trap is `BRK #0x5348`, an immediate the kernel delivers as SIGTRAP
+    ///   with TRAP_BRKPT and the pc on the BRK, and the same rules apply to every BRK
+    ///   (`BRK #0` of a debugger, `__builtin_trap`, ...) as to `INT3` above.
+    ///
+    /// ARM64 slots. The slot is allocated within `B` reach of the target (and of a hooked
+    /// branch's target) if the allocation policy finds memory there, and anywhere otherwise
+    /// (an S/D/Q literal load only within reach of its literal). Within reach it ends in
+    /// `B target + 4`; beyond reach it ends in a return trap, a second `BRK` (`#0x5349` on
+    /// Linux) whose handler sets pc to target + 4, at the cost of a second kernel round trip
+    /// per hit. Nothing is clobbered either way. A hooked branch is re-encoded to its target:
+    /// directly, as its inverse over a `B`, or beyond reach as a trap of the same kind; a
+    /// hooked `BL` is not copied but emulated (x30 is loaded with target + 4 and the callee is
+    /// branched or trapped to), so the callee returns to the original code and no slot address
+    /// is ever left in x30 or on a stack. A hooked `BLR` (and its PAC forms) is copied, so its
+    /// return address is the slot's, and the slot is never freed. A target that is a BTI
+    /// landing pad is trapped like any instruction (BRK is valid wherever a pad is required);
+    /// the slot runs the pad's copy, which is a NOP in the slot's unguarded page, and the
+    /// thread resumes with PSTATE.BTYPE clear, so a redirected pc needs no landing pad.
+    /// PACIASP and the like are copied and sign with the same sp and lr as at the target. A
+    /// breakpoint between a load-exclusive and its store-exclusive makes that store fail
+    /// every time (the trap clears the exclusive monitor), so a retry loop never completes.
+    /// The handler knows a slot's return and branch traps from the trapping thread's own
+    /// tracking entry, which it filled when it sent that thread into the slot, never from the
+    /// hook or the slot, so a thread that takes one is safe however late it is.
     ///
     /// On Windows the handler is a vectored exception handler, added first in the list
     /// (AddVectoredExceptionHandler(1, ...)). It knows a hook's trap by the exception code
@@ -95,12 +119,20 @@ namespace shng {
     ///   resume at the landing or the slot, as for any handler that redirects a thread.
     /// - If the library is part of a DLL, the handler is removed when the DLL is unloaded; a
     ///   hook still enabled then leaves a trap nobody handles.
+    /// - On ARM64 the trap is `BRK #0xF000` (__debugbreak's, the only immediate that raises
+    ///   EXCEPTION_BREAKPOINT), and the return trap the same instruction followed by a marker
+    ///   word. There is no landing (AArch64 has no store and no indirect jump that leave every
+    ///   register alone), so a hooked thread resumes at its destination directly, settle()
+    ///   cannot follow it, and the slot of every hook that was ever hit is leaked at reset.
+    ///   Built, not run: nothing here is verified on Windows ARM64.
     ///
     /// The callback runs on the trapping thread, inside the handler: on any thread,
     /// concurrently, and while that thread holds whatever locks the hooked code holds, as a
     /// mid-hook callback does. It may itself run code that holds a breakpoint hook. On x86 it
     /// sees the general-purpose registers, flags and xmm0-xmm15 (xmm0-xmm7 on x86); the rest of
-    /// the FPU state is whatever the callback leaves, restored by the kernel on return.
+    /// the FPU state is whatever the callback leaves, restored by the kernel on return. On ARM64
+    /// it sees x0-x30, sp (not written back), nzcv, fpsr, fpcr and q0-q31; on Linux the SVE
+    /// bits above 128 of each Z register come back as they were.
     ///
     /// At most one breakpoint hook exists per target address, enabled or not, and at most 256
     /// software breakpoint hooks per process.
@@ -138,9 +170,10 @@ namespace shng {
     /// - a thread that could not be tracked because more than 1024 threads have taken
     ///   breakpoint traps;
     /// - a failed freeze;
-    /// - a hooked instruction that is a call through a register or memory, or a far call: it
-    ///   runs from the slot, so its return address is the slot's. A relative call does not: the
-    ///   slot pushes the original return address and jumps to the callee.
+    /// - a hooked instruction that is a call through a register or memory, or a far call (ARM64:
+    ///   `BLR`): it runs from the slot, so its return address is the slot's. A relative call
+    ///   (ARM64: `BL`) does not: the slot pushes (loads into x30) the original return address
+    ///   and jumps to the callee.
     ///
     /// Not covered, as for every hook type: a thread that was interrupted in the slot by a
     /// signal handler of the application and is still inside that handler. Neither the probe
@@ -494,7 +527,13 @@ namespace shng {
             if (!a) {
                 return std::unexpected {a.error()};
             }
-            const auto mem = Policies::alloc::allocate(a->slot_size, a->slot_range, o);
+            // Where the slot needs no return trap first, then wherever it works.
+            auto mem = a->preferred_range.lo < a->preferred_range.hi
+                           ? Policies::alloc::allocate(a->slot_size, a->preferred_range, o)
+                           : Policies::alloc::allocate(a->slot_size, a->slot_range, o);
+            if (!mem && a->preferred_range.lo < a->preferred_range.hi) {
+                mem = Policies::alloc::allocate(a->slot_size, a->slot_range, o);
+            }
             if (!mem) {
                 return std::unexpected {mem.error()};
             }
@@ -508,6 +547,8 @@ namespace shng {
             rec->slot_entry    = plan->slot_entry;
             rec->resume        = plan->resume;
             rec->return_trap   = plan->return_trap;
+            rec->branch_trap   = plan->branch_trap;
+            rec->branch_target = plan->branch_target;
             out.s_.trap        = plan->trap;
             out.s_.original    = plan->original;
             out.s_.trap_size   = plan->trap_size;

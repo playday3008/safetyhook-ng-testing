@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <cstring>
 
 #include <expected>
 
@@ -10,6 +11,14 @@
 
 #if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
 #    include "arch/x86/breakpoint.hpp"
+#elifdef SHNG_ARCH_ARM64
+#    include <array>
+#    include <span>
+
+#    include "arch/arm64/breakpoint.hpp"
+#    include "arch/arm64/jumps.hpp"
+#    include "decode/decoder.hpp"
+#    include "engine/readable.hpp"
 #endif
 
 namespace shng::detail {
@@ -24,6 +33,31 @@ namespace shng::detail {
     auto plan_breakpoint(const breakpoint_analysis &a, const alloc::allocation &slot)
         -> std::expected<breakpoint_plan, error> {
         return x86::plan_breakpoint(a, slot);
+    }
+#elifdef SHNG_ARCH_ARM64
+    auto analyze_breakpoint(std::uintptr_t target) -> std::expected<breakpoint_analysis, error> {
+        if (target == 0 || target % arm64::k_insn_size != 0) {
+            return make_error(errc::invalid_argument, target);
+        }
+        if (readable(target, arm64::k_insn_size) != arm64::k_insn_size) {
+            return make_error(errc::failed_to_query, target);
+        }
+        std::array<std::uint8_t, arm64::k_insn_size> word {};
+        std::memcpy(word.data(), reinterpret_cast<const void *>(target), word.size());
+        auto dec = decode::decoder::open(decode::isa::aarch64);
+        if (!dec) {
+            return std::unexpected {dec.error()};
+        }
+        const auto i = dec->decode(target, std::span {word});
+        if (!i) {
+            return std::unexpected {i.error()};
+        }
+        return arm64::analyze_breakpoint(*i);
+    }
+
+    auto plan_breakpoint(const breakpoint_analysis &a, const alloc::allocation &slot)
+        -> std::expected<breakpoint_plan, error> {
+        return arm64::plan_breakpoint(a, slot);
     }
 #else
     auto analyze_breakpoint(std::uintptr_t target) -> std::expected<breakpoint_analysis, error> {
@@ -44,8 +78,36 @@ namespace shng::detail::bp {
     auto is_trap([[maybe_unused]] std::uintptr_t address) -> bool {
 #if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
         return *reinterpret_cast<const std::uint8_t *>(address) == x86::k_trap_opcode;
+#elifdef SHNG_ARCH_ARM64
+        // Any BRK, the hooks' and everybody else's: each one traps the same way.
+        std::uint32_t w = 0;
+        std::memcpy(&w, reinterpret_cast<const void *>(address), sizeof(w));
+        return arm64::is_brk(w);
 #else
         return false;
 #endif
     }
+
+#ifdef SHNG_DETAIL_BP_RETURN_TRAPS
+    auto return_literal(std::uintptr_t address) -> std::uintptr_t {
+        std::uint32_t w = 0;
+        std::memcpy(&w, reinterpret_cast<const void *>(address), sizeof(w));
+        if (w != arm64::brk(arm64::k_return_imm)) {
+            return 0;
+        }
+#    ifdef SHNG_OS_WINDOWS
+        // The return trap's BRK is __debugbreak's, which may end a mapping.
+        if (readable(address, arm64::k_return_trap_size) != arm64::k_return_trap_size) {
+            return 0;
+        }
+#    endif
+        std::memcpy(&w, reinterpret_cast<const void *>(address + arm64::k_insn_size), sizeof(w));
+        if (w != arm64::k_return_marker) {
+            return 0;
+        }
+        std::uint64_t to = 0;
+        std::memcpy(&to, reinterpret_cast<const void *>(address + 8), sizeof(to));
+        return static_cast<std::uintptr_t>(to);
+    }
+#endif
 } // namespace shng::detail::bp

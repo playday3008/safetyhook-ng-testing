@@ -168,6 +168,14 @@ namespace shng::detail::bp {
                 errno = saved_errno;
                 return;
             }
+#ifdef SHNG_DETAIL_BP_RETURN_TRAPS
+            // A slot's own way out, which no hook's record is needed for.
+            if (const std::uintptr_t to = return_destination(trap); to != 0) {
+                freeze::set_ip(uc, to);
+                errno = saved_errno;
+                return;
+            }
+#endif
             const resolution what = resolve(trap);
             switch (what.what) {
                 case verdict::run:

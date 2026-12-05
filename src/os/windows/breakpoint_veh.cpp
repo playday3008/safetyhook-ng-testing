@@ -25,6 +25,7 @@
 
 namespace shng::detail::bp {
     namespace {
+#ifdef SHNG_DETAIL_BP_LANDINGS
         /// What a landing keeps for its thread; see breakpoint_veh.hpp.
         struct landing_data {
             std::uintptr_t            dest {};
@@ -48,6 +49,7 @@ namespace shng::detail::bp {
         /// the first ensure_handler() and never freed, since a thread may be in one at any
         /// time.
         constinit std::atomic<std::uint8_t *> g_landings {nullptr};
+#endif
 
         enum class install_state : std::uint8_t { none, installing, installed };
 
@@ -61,26 +63,31 @@ namespace shng::detail::bp {
 
         static_assert(std::atomic<install_state>::is_always_lock_free);
 
+#ifdef SHNG_DETAIL_BP_LANDINGS
         constexpr DWORD k_thread_access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
                                           THREAD_SET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION |
                                           SYNCHRONIZE;
 
         auto ip_of(const CONTEXT &ctx) -> std::uintptr_t {
-#ifdef SHNG_ARCH_X64
+#    ifdef SHNG_ARCH_X64
             return ctx.Rip;
-#else
+#    else
             return ctx.Eip;
-#endif
+#    endif
         }
+#endif
 
         void set_ip(CONTEXT &ctx, std::uintptr_t ip) {
 #ifdef SHNG_ARCH_X64
             ctx.Rip = ip;
+#elifdef SHNG_ARCH_ARM64
+            ctx.Pc = ip;
 #else
             ctx.Eip = ip;
 #endif
         }
 
+#ifdef SHNG_DETAIL_BP_LANDINGS
         auto data_of(std::uint8_t *base, std::size_t index) -> landing_data * {
             // The data follows the code in one allocation, laid out by make_landings().
             // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
@@ -89,11 +96,11 @@ namespace shng::detail::bp {
 
         /// The address field of an instruction that refers to `target` and ends at `next`.
         auto operand(std::uintptr_t target, [[maybe_unused]] std::uintptr_t next) -> std::uint32_t {
-#ifdef SHNG_ARCH_X64
+#    ifdef SHNG_ARCH_X64
             return static_cast<std::uint32_t>(target - next);
-#else
+#    else
             return static_cast<std::uint32_t>(target);
-#endif
+#    endif
         }
 
         /// Allocates and writes every landing. False, with the error in GetLastError(), if the
@@ -154,11 +161,14 @@ namespace shng::detail::bp {
             }
             return self->index;
         }
+#endif
 
         /// Runs the callback of the record acquire() handed out and leaves toward its slot.
         void run(record &r, CONTEXT &native) {
+#ifdef SHNG_DETAIL_BP_LANDINGS
             // Before the callback claims the thread's tracking entry, so a new one is noticed.
             static_cast<void>(own_landing());
+#endif
             dispatch(r, native);
             depart(r, native);
             release(r);
@@ -183,6 +193,14 @@ namespace shng::detail::bp {
             const DWORD saved_error = teb::last_error();
             const auto  trap =
                 reinterpret_cast<std::uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
+#ifdef SHNG_DETAIL_BP_RETURN_TRAPS
+            // A slot's own way out, which no hook's record is needed for.
+            if (const std::uintptr_t to = trap != 0 ? return_destination(trap) : 0; to != 0) {
+                set_ip(*ep->ContextRecord, to);
+                teb::set_last_error(saved_error);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+#endif
             LONG             disposition = EXCEPTION_CONTINUE_EXECUTION;
             const resolution what        = trap != 0 ? resolve(trap) : resolution {};
             switch (what.what) {
@@ -224,9 +242,11 @@ namespace shng::detail::bp {
 
         /// The steps of ensure_handler() that can fail, with the error in GetLastError().
         auto install() -> bool {
+#ifdef SHNG_DETAIL_BP_LANDINGS
             if (g_landings.load(std::memory_order_acquire) == nullptr && !make_landings()) {
                 return false;
             }
+#endif
             // In an executable the handler stays for good: its atexit functions run while
             // other threads still run, and may still trap.
             if (!g_teardown_registered && !in_executable()) {
@@ -254,6 +274,7 @@ namespace shng::detail::bp {
             return foreign(thread) || WaitForSingleObject(thread, 0) == WAIT_OBJECT_0;
         }
 
+#ifdef SHNG_DETAIL_BP_LANDINGS
         /// Whether the suspended thread `thread`, which owns tracking entry `index` and whose
         /// context is `ctx`, will not execute in `slot` again, moving it out if it is there.
         /// Decided from where the thread is and nothing else.
@@ -319,8 +340,10 @@ namespace shng::detail::bp {
             CloseHandle(thread);
             return left;
         }
+#endif
     } // namespace
 
+#ifdef SHNG_DETAIL_BP_LANDINGS
     auto landing_of(std::size_t index) -> landing_view {
         std::uint8_t *base  = g_landings.load(std::memory_order_acquire);
         landing_data *data  = data_of(base, index);
@@ -395,6 +418,22 @@ namespace shng::detail::bp {
         }
         return true;
     }
+#else
+    void depart(record &r, native_context & /*native*/) {
+        // No landing: the thread resumes at its destination directly, and settle() could
+        // never tell whether it is still to get there, so the slot is never freed. The
+        // slot's traps are still the thread's to take.
+        static_cast<void>(keep_exit_traps(r));
+        r.untracked.store(true);
+    }
+
+    auto settle_marked(const record & /*r*/,
+                       const slot_exit & /*slot*/,
+                       int /*signal_offset*/,
+                       const options & /*o*/) -> bool {
+        return false;
+    }
+#endif
 
     auto thread_gone(std::uint32_t tid) -> bool {
         HANDLE thread = OpenThread(SYNCHRONIZE | THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);

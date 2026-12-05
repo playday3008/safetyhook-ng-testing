@@ -13,4 +13,9 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)
         "${CMAKE_CURRENT_SOURCE_DIR}/src/os/linux/breakpoint_context_x86.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/os/posix/breakpoint_signal.cpp"
     )
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|AARCH64|arm64|ARM64)$")
+    list(APPEND SHNG_SOURCES
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/os/linux/breakpoint_context_arm64.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/os/posix/breakpoint_signal.cpp"
+    )
 endif()

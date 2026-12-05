@@ -281,3 +281,345 @@ TEST_CASE("breakpoint back_maps cover the slot", "[breakpoint]") {
 }
 
 #endif
+
+// The AArch64 planner is pure computation, like the relocator: these run on every host whose
+// Capstone carries the AArch64 module.
+#ifdef SHNG_CAPSTONE_AARCH64
+#    include <cstddef>
+#    include <cstdint>
+
+#    include <array>
+#    include <span>
+
+#    include <catch2/catch_test_macros.hpp>
+
+#    include <safetyhook-ng/detail/engine.hpp>
+#    include <safetyhook-ng/error.hpp>
+#    include <safetyhook-ng/policy/alloc.hpp>
+
+#    include "arch/arm64/breakpoint.hpp"
+#    include "arch/arm64/jumps.hpp"
+#    include "decode/decoder.hpp"
+
+namespace {
+    namespace a64 {
+        using namespace shng::detail;
+
+        // Every address fits 32 bits, as in the relocator's tests.
+        constexpr std::uintptr_t k_src = 0x1000'0000;
+        // Close enough for every field.
+        constexpr std::uintptr_t k_near = k_src + 0x1000;
+        // 64 MiB away: inside imm26 reach, outside imm19 reach.
+        constexpr std::uintptr_t k_mid = k_src + 0x0400'0000;
+        // 1.75 GiB away: out of reach of every branch field.
+        constexpr std::uintptr_t k_far = 0x8000'0000;
+
+        constexpr std::uint32_t k_nop    = 0xD503'201FU;
+        constexpr std::uint32_t k_bti_c  = 0xD503'245FU;
+        constexpr std::uint32_t k_marker = arm64::k_return_marker;
+
+        auto le(std::uint32_t w) -> std::array<std::uint8_t, 4> {
+            return {static_cast<std::uint8_t>(w),
+                    static_cast<std::uint8_t>(w >> 8),
+                    static_cast<std::uint8_t>(w >> 16),
+                    static_cast<std::uint8_t>(w >> 24)};
+        }
+
+        auto decode_word(std::uint32_t w, std::uintptr_t pc) -> decode::insn {
+            auto d = decode::decoder::open(decode::isa::aarch64);
+            REQUIRE(d.has_value());
+            const auto b = le(w);
+            auto       i = d->decode(pc, b);
+            REQUIRE(i.has_value());
+            return *i;
+        }
+
+        struct planned {
+            breakpoint_analysis a;
+            breakpoint_plan     p;
+        };
+
+        /// Plans a breakpoint on `w` at k_src into a slot at `slot_at`.
+        auto plan(std::uint32_t w, std::uintptr_t slot_at) -> planned {
+            const auto a = arm64::analyze_breakpoint(decode_word(w, k_src));
+            REQUIRE(a.has_value());
+            const auto p = arm64::plan_breakpoint(
+                *a,
+                shng::alloc::allocation {.exec = slot_at, .write = slot_at, .size = a->slot_size});
+            REQUIRE(p.has_value());
+            return {.a = *a, .p = *p};
+        }
+
+        auto word(const breakpoint_plan &p, std::size_t off) -> std::uint32_t {
+            REQUIRE(off + 4 <= p.slot_size);
+            std::uint32_t w = 0;
+            for (std::size_t n = 0; n < 4; ++n) {
+                w |= static_cast<std::uint32_t>(p.slot.at(off + n)) << (8 * n);
+            }
+            return w;
+        }
+
+        auto quad(const breakpoint_plan &p, std::size_t off) -> std::uint64_t {
+            return word(p, off) | (static_cast<std::uint64_t>(word(p, off + 4)) << 32);
+        }
+
+        /// The slot word at `off`, decoded where it runs.
+        auto slot_insn(const breakpoint_plan &p, std::size_t off) -> decode::insn {
+            return decode_word(word(p, off), p.slot_entry + off);
+        }
+
+        /// The address `from` maps back to, or 0 if it has no map.
+        auto back_of(const breakpoint_plan &p, std::uintptr_t from) -> std::uintptr_t {
+            for (const auto &m : std::span {p.back_maps}.first(p.back_count)) {
+                if (m.from == from) {
+                    return m.to;
+                }
+            }
+            return 0;
+        }
+
+        /// A return trap at slot offset `off` that continues at `to`.
+        void check_trap(const breakpoint_plan &p, std::size_t off, std::uintptr_t to) {
+            CHECK(word(p, off) == arm64::brk(arm64::k_return_imm));
+            CHECK(word(p, off + 4) == k_marker);
+            CHECK(quad(p, off + 8) == to);
+            CHECK(back_of(p, p.slot_entry + off) == to);
+        }
+
+        auto contains(const shng::alloc::near_range &r, std::uintptr_t at, std::size_t size)
+            -> bool {
+            return r.lo <= at && at + size <= r.hi;
+        }
+
+        // Inside the namespace, so its names hide the x86 cases' ones.
+
+        TEST_CASE("arm64 trap is BRK with the step-7 immediate", "[breakpoint]") {
+            const auto [a, p] = plan(k_nop, k_near);
+            CHECK(a.trap_size == 4);
+            CHECK(p.trap_address == k_src);
+            CHECK(p.trap_size == 4);
+            CHECK(p.trap == le(arm64::brk(arm64::k_trap_imm)));
+            CHECK(p.trap == le(0xD420'0000U | (arm64::k_trap_imm << 5)));
+            CHECK(arm64::is_brk(arm64::brk(arm64::k_trap_imm)));
+            CHECK(p.original == le(k_nop));
+#    ifdef SHNG_OS_WINDOWS
+            // The one immediate Windows raises EXCEPTION_BREAKPOINT for.
+            CHECK(arm64::k_trap_imm == 0xF000);
+            CHECK(arm64::k_return_imm == 0xF000);
+#    else
+            // Not one the kernel or a compiler uses, and the return trap is told apart by its own.
+            for (const std::uint32_t taken : {0x0U, 0x1U, 0x3E8U, 0xF000U}) {
+                CHECK(arm64::k_trap_imm != taken);
+                CHECK(arm64::k_return_imm != taken);
+            }
+            for (const std::uint32_t imm : {arm64::k_trap_imm, arm64::k_return_imm}) {
+                CHECK_FALSE((imm >= 0x4U && imm <= 0x7U));
+                CHECK_FALSE((imm == 0x100U || imm == 0x400U || imm == 0x401U || imm == 0x800U));
+                CHECK_FALSE((imm >= 0x900U && imm <= 0x9FFU));
+                CHECK_FALSE((imm >= 0x5500U && imm <= 0x55FFU));
+                CHECK_FALSE((imm >= 0x8000U && imm <= 0x83FFU));
+            }
+            CHECK(arm64::k_trap_imm != arm64::k_return_imm);
+#    endif
+            // A misaligned target has no instruction.
+            auto odd = decode_word(k_nop, k_src);
+            odd.address += 2;
+            CHECK(arm64::analyze_breakpoint(odd).error().code == shng::errc::invalid_argument);
+        }
+
+        TEST_CASE("arm64 slot ends in B when it reaches", "[breakpoint]") {
+            for (const std::uint32_t w : {k_nop, k_bti_c}) {
+                const auto [a, p] = plan(w, k_near);
+                CHECK(p.slot_entry == k_near);
+                CHECK(p.resume == k_src + 4);
+                CHECK(p.return_trap == 0);
+                CHECK(p.branch_trap == 0);
+                CHECK_FALSE(p.slot_pinned);
+                REQUIRE(p.slot_size == 8);
+                // The instruction itself (a BTI pad too: the slot is not a guarded page), then B.
+                CHECK(word(p, 0) == w);
+                const auto back = slot_insn(p, 4);
+                CHECK(back.kind == decode::kind::rel_jump);
+                CHECK(back.target == p.resume);
+                CHECK(p.back_count == 2);
+                CHECK(back_of(p, k_near) == k_src);
+                CHECK(back_of(p, k_near + 4) == p.resume);
+                // Near the target is where the slot is tried first, and the far one is not.
+                CHECK(contains(a.preferred_range, k_near, a.slot_size));
+                CHECK_FALSE(contains(a.preferred_range, k_far, a.slot_size));
+                CHECK(contains(a.slot_range, k_far, a.slot_size));
+            }
+        }
+
+        TEST_CASE("arm64 slot ends in the return trap beyond B reach", "[breakpoint]") {
+            const auto [a, p] = plan(k_nop, k_far);
+            CHECK(p.slot_entry == k_far);
+            CHECK(p.resume == k_src + 4);
+            CHECK(word(p, 0) == k_nop);
+            // One instruction, then the trap.
+            CHECK(p.return_trap == k_far + (4 * 1));
+            check_trap(p, 4, p.resume);
+            CHECK(p.slot_size == 4 + arm64::k_return_trap_size);
+            CHECK(p.slot_size <= a.slot_size);
+            CHECK(p.branch_trap == 0);
+            CHECK(back_of(p, k_far) == k_src);
+            CHECK(p.back_count == 2);
+        }
+
+        TEST_CASE("arm64 slot relocates ADRP, LDR literal, B.cond and BL", "[breakpoint]") {
+            SECTION("ADRP: the page it computed at the target") {
+                // ADRP x1, #0x1000
+                const auto [a, p] = plan(0xB000'0001U, k_far);
+                const auto load   = slot_insn(p, 0);
+                CHECK(load.kind == decode::kind::pc_rel_load);
+                CHECK(load.reg == 1);
+                CHECK(quad(p, 8) == k_src + 0x1000);
+                CHECK(back_of(p, k_far) == k_src);
+                CHECK(back_of(p, k_far + 4) == k_src);
+                check_trap(p, 16, k_src + 4);
+                CHECK(p.return_trap == k_far + 16);
+            }
+            SECTION("LDR literal: direct in reach, through its own register beyond") {
+                // LDR x2, #8
+                const std::uint32_t ldr = 0x5800'0042U;
+                {
+                    const auto [a, p] = plan(ldr, k_near);
+                    const auto load   = slot_insn(p, 0);
+                    CHECK(load.kind == decode::kind::pc_rel_load);
+                    CHECK(load.target == k_src + 8);
+                    CHECK(slot_insn(p, 4).target == k_src + 4);
+                }
+                {
+                    const auto [a, p] = plan(ldr, k_far);
+                    // LDR x2, #12; LDR x2, [x2]; B #12; .quad address
+                    const auto load = slot_insn(p, 0);
+                    CHECK(load.kind == decode::kind::pc_rel_load);
+                    CHECK(load.reg == 2);
+                    CHECK(word(p, 4) == 0xF940'0042U);
+                    CHECK(quad(p, 12) == k_src + 8);
+                    check_trap(p, 20, k_src + 4);
+                }
+                // An S/D/Q literal has no form without x17: its slot must stay within LDR reach.
+                const auto q = arm64::analyze_breakpoint(decode_word(0x9C00'0040U, k_src));
+                REQUIRE(q.has_value());
+                CHECK(contains(q->slot_range, k_near, q->slot_size));
+                CHECK_FALSE(contains(q->slot_range, k_mid, q->slot_size));
+            }
+            SECTION("B.cond: direct, over a B, over a trap") {
+                // B.EQ #16
+                const std::uint32_t  beq   = 0x5400'0080U;
+                const std::uintptr_t taken = k_src + 16;
+                {
+                    const auto [a, p] = plan(beq, k_near);
+                    const auto c      = slot_insn(p, 0);
+                    CHECK(c.kind == decode::kind::cond_jump);
+                    CHECK(c.cond == 0);
+                    CHECK(c.target == taken);
+                    CHECK(slot_insn(p, 4).target == k_src + 4);
+                    CHECK(p.branch_trap == 0);
+                }
+                {
+                    const auto [a, p] = plan(beq, k_mid);
+                    // B.NE over the B.
+                    const auto c = slot_insn(p, 0);
+                    CHECK(c.cond == 1);
+                    CHECK(c.target == k_mid + 8);
+                    const auto b = slot_insn(p, 4);
+                    CHECK(b.kind == decode::kind::rel_jump);
+                    CHECK(b.target == taken);
+                    CHECK(back_of(p, k_mid) == k_src);
+                    CHECK(back_of(p, k_mid + 4) == taken);
+                    CHECK(slot_insn(p, 8).target == k_src + 4);
+                    CHECK(p.branch_trap == 0);
+                }
+                {
+                    const auto [a, p] = plan(beq, k_far);
+                    // B.NE over the trap that stands for the taken branch.
+                    const auto c = slot_insn(p, 0);
+                    CHECK(c.cond == 1);
+                    CHECK(c.target == k_far + 4 + arm64::k_return_trap_size);
+                    CHECK(p.branch_trap == k_far + 4);
+                    CHECK(p.branch_target == taken);
+                    check_trap(p, 4, taken);
+                    CHECK(p.return_trap == k_far + 4 + arm64::k_return_trap_size);
+                    check_trap(p, 4 + arm64::k_return_trap_size, k_src + 4);
+                    CHECK(back_of(p, k_far) == k_src);
+                }
+                // CBZ and TBZ invert to CBNZ and TBNZ.
+                {
+                    const auto [a, p] = plan(0xB400'0045U, k_far);
+                    CHECK(word(p, 0) == (0xB500'0005U | (5U << 5)));
+                    CHECK(p.branch_target == k_src + 8);
+                }
+                {
+                    const auto [a, p] = plan(0x3618'0046U, k_far);
+                    CHECK(word(p, 0) == (0x3718'0006U | (5U << 5)));
+                    CHECK(p.branch_target == k_src + 8);
+                }
+            }
+            SECTION("BL: x30 from a literal, then the callee") {
+                // BL #0x100
+                const std::uint32_t  bl     = 0x9400'0040U;
+                const std::uintptr_t callee = k_src + 0x100;
+                {
+                    const auto [a, p] = plan(bl, k_near);
+                    const auto lr     = slot_insn(p, 0);
+                    CHECK(lr.kind == decode::kind::pc_rel_load);
+                    CHECK(lr.reg == 30);
+                    CHECK(lr.target == k_near + 8);
+                    CHECK(quad(p, 8) == k_src + 4);
+                    const auto b = slot_insn(p, 4);
+                    CHECK(b.kind == decode::kind::rel_jump);
+                    CHECK(b.target == callee);
+                    CHECK(p.slot_size == 16);
+                    CHECK(p.return_trap == 0);
+                    // Before the load the thread is at the BL; after it, x30 is what the BL would
+                    // have left, so it is at the callee's entry.
+                    CHECK(back_of(p, k_near) == k_src);
+                    CHECK(back_of(p, k_near + 4) == callee);
+                    CHECK(p.back_count == 2);
+                    CHECK_FALSE(p.slot_pinned);
+                }
+                {
+                    const auto [a, p] = plan(bl, k_far);
+                    const auto lr     = slot_insn(p, 0);
+                    CHECK(lr.reg == 30);
+                    CHECK(quad(p, lr.target - k_far) == k_src + 4);
+                    CHECK(p.branch_trap == k_far + 4);
+                    CHECK(p.branch_target == callee);
+                    check_trap(p, 4, callee);
+                    CHECK(p.return_trap == 0);
+                    CHECK(p.back_count == 2);
+                    CHECK_FALSE(p.slot_pinned);
+                }
+            }
+            SECTION("B: direct, or a trap beyond reach") {
+                // B #0x40
+                const std::uint32_t  b  = 0x1400'0010U;
+                const std::uintptr_t to = k_src + 0x40;
+                {
+                    const auto [a, p] = plan(b, k_mid);
+                    CHECK(slot_insn(p, 0).target == to);
+                    CHECK(p.branch_trap == 0);
+                }
+                {
+                    const auto [a, p] = plan(b, k_far);
+                    CHECK(p.branch_trap == k_far);
+                    CHECK(p.branch_target == to);
+                    check_trap(p, 0, to);
+                }
+            }
+        }
+
+        TEST_CASE("arm64 slot of an indirect call is pinned", "[breakpoint]") {
+            // BLR x3: its return address is the slot's.
+            const auto [a, p] = plan(0xD63F'0060U, k_near);
+            CHECK(word(p, 0) == 0xD63F'0060U);
+            CHECK(p.slot_pinned);
+            // BR x3 and RET are not calls.
+            CHECK_FALSE(plan(0xD61F'0060U, k_near).p.slot_pinned);
+            CHECK_FALSE(plan(0xD65F'03C0U, k_near).p.slot_pinned);
+        }
+    } // namespace a64
+} // namespace
+#endif

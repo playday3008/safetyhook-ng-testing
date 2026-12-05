@@ -23,7 +23,16 @@
 /// `in_tail` and resumes the thread at its landing. `in_tail` is therefore set exactly
 /// from the handler's tail until the thread itself, resumed by the system, has run the
 /// landing's first instruction.
+// The landing is x86 code: AArch64 has no store without a base register and no branch to an
+// address in memory, so a landing there would have to clobber a register.
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+// Selects code at preprocessing time.
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
+#    define SHNG_DETAIL_BP_LANDINGS 1
+#endif
+
 namespace shng::detail::bp {
+#ifdef SHNG_DETAIL_BP_LANDINGS
     /// The landing of one tracking entry.
     struct landing_view {
         /// Its first instruction, where the handler resumes the thread.
@@ -39,6 +48,7 @@ namespace shng::detail::bp {
     /// The landing of tracking entry `index`, which is below k_max_threads. Valid once
     /// ensure_handler() has succeeded.
     auto landing_of(std::size_t index) -> landing_view;
+#endif
 
     /// The handler's tail, after the callback of `r` and while `r` is still counted: marks the
     /// calling thread as leaving toward the slot of `r` and makes `native` resume at the
@@ -46,5 +56,9 @@ namespace shng::detail::bp {
     /// cannot be tracked, or that is itself between a handler and its landing (the trap came
     /// from code the system ran on the way back), is left to resume directly and `r` is
     /// marked untracked instead.
+    ///
+    /// ARM64 has no landing: the thread resumes at its destination directly, keeping only the
+    /// slot's return and branch traps for return_destination(), and `r` is marked untracked,
+    /// so its slot is leaked at reset instead of freed.
     void depart(record &r, native_context &native);
 } // namespace shng::detail::bp
