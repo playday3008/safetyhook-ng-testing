@@ -1,6 +1,7 @@
 #include <safetyhook-ng/config.hpp>
 
-#if defined(SHNG_OS_LINUX) && (defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64))
+#if (defined(SHNG_OS_LINUX) || defined(SHNG_OS_WINDOWS)) && \
+    (defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64))
 
 #    include <csignal>
 #    include <cstddef>
@@ -10,10 +11,16 @@
 #    include <atomic>
 #    include <chrono>
 #    include <memory>
-#    include <pthread.h>
-#    include <sys/syscall.h>
 #    include <thread>
-#    include <unistd.h>
+#    include <type_traits>
+
+#    ifdef SHNG_OS_WINDOWS
+#        include <windows.h>
+#    else
+#        include <pthread.h>
+#        include <sys/syscall.h>
+#        include <unistd.h>
+#    endif
 
 #    include <catch2/catch_test_macros.hpp>
 
@@ -24,16 +31,35 @@
 #    include <safetyhook-ng/policy/threads.hpp>
 
 #    include "engine/breakpoint_registry.hpp"
-#    include "os/posix/breakpoint_signal.hpp"
+#    ifdef SHNG_OS_WINDOWS
+#        include "os/windows/breakpoint_veh.hpp"
+#        include "os/windows/teb.hpp"
+#    else
+#        include "os/posix/breakpoint_signal.hpp"
+#    endif
 #    include "support/code_buffer.hpp"
 
 namespace {
     using namespace shng::detail;
 
     auto own_tid() -> std::uint32_t {
+#    ifdef SHNG_OS_WINDOWS
+        return static_cast<std::uint32_t>(GetCurrentThreadId());
+#    else
         return static_cast<std::uint32_t>(syscall(SYS_gettid));
+#    endif
     }
 
+    /// settle() with `timeout_ms` to answer in. The record's slot matters only to a thread
+    /// that is in it.
+    auto settle(const bp::record    &r,
+                std::uint32_t        timeout_ms,
+                const bp::slot_exit &slot   = {},
+                int                  offset = 0) -> bool {
+        return settle(r, slot, offset, shng::options {.freeze_timeout_ms = timeout_ms});
+    }
+
+#    ifndef SHNG_OS_WINDOWS
     /// Blocks every signal on the calling thread for its lifetime, as the trap handler does
     /// before it marks the thread.
     class all_signals_blocked {
@@ -104,15 +130,6 @@ namespace {
 
     using step = leaving_thread::step;
 
-    /// settle() with `timeout_ms` to answer in. The record's slot matters only to a thread
-    /// that is in it.
-    auto settle(const bp::record    &r,
-                std::uint32_t        timeout_ms,
-                const bp::slot_exit &slot   = {},
-                int                  offset = 0) -> bool {
-        return settle(r, slot, offset, shng::options {.freeze_timeout_ms = timeout_ms});
-    }
-
     /// How many real-time signals have an action other than SIG_DFL, and the lowest of them.
     struct claimed_signals {
         int count {};
@@ -132,6 +149,7 @@ namespace {
         }
         return c;
     }
+#    endif
 
     /// Waits for `done`, for a long time: a loaded machine must not fail the test, and a
     /// thread that never gets there must not hang it.
@@ -203,13 +221,15 @@ namespace {
             bp::retract(rec);
         }
 
-        /// Waits in the callback, with every signal blocked as in the handler's tail, so a
-        /// probe sent meanwhile is taken straight from the handler's return.
+        /// Waits in the callback. POSIX: with every signal blocked as in the handler's tail,
+        /// so a probe sent meanwhile is taken straight from the handler's return.
         static void SHNG_MID_CC callback(shng::context & /*ctx*/, void *user) {
-            auto    &self = *static_cast<trapped_thread *>(user);
+            auto &self = *static_cast<trapped_thread *>(user);
+#    ifndef SHNG_OS_WINDOWS
             sigset_t all;
             sigfillset(&all);
             pthread_sigmask(SIG_BLOCK, &all, nullptr);
+#    endif
             self.tid.store(own_tid());
             self.in_callback.store(true);
             while (!self.leave_callback.load()) {
@@ -254,6 +274,7 @@ namespace {
     }
 } // namespace
 
+#    ifndef SHNG_OS_WINDOWS
 TEST_CASE("settle waits for a thread that is leaving the handler", "[breakpoint]") {
     REQUIRE(bp::ensure_handler().has_value());
     bp::record     r {};
@@ -310,6 +331,8 @@ TEST_CASE("settle counts a thread that exited as gone", "[breakpoint]") {
     CHECK(bp::thread_gone(tid));
 }
 
+#    endif
+
 TEST_CASE("settle refuses a record with an untracked thread", "[breakpoint]") {
     REQUIRE(bp::ensure_handler().has_value());
     bp::record r {};
@@ -320,14 +343,17 @@ TEST_CASE("settle refuses a record with an untracked thread", "[breakpoint]") {
 
 TEST_CASE("settle never waits for the calling thread", "[breakpoint]") {
     REQUIRE(bp::ensure_handler().has_value());
-    bp::record                r {};
+    bp::record r {};
+#    ifndef SHNG_OS_WINDOWS
     const all_signals_blocked blocked;
+#    endif
     bp::begin_exit(r);
     const auto start = std::chrono::steady_clock::now();
     CHECK(settle(r, 2000));
     CHECK(elapsed_ms(start) < 1000);
 }
 
+#    ifndef SHNG_OS_WINDOWS
 TEST_CASE("a probe still pending when settle gives up is discarded", "[breakpoint]") {
     REQUIRE(bp::ensure_handler().has_value());
     const claimed_signals before = claimed();
@@ -464,6 +490,284 @@ TEST_CASE("a probe taken while another record settles leaves the mark alone", "[
     CHECK(wait_for(t.done));
     CHECK(t.result.load() == 7);
 }
+
+#    else
+namespace {
+    /// ret.
+    constexpr std::array<std::uint8_t, 1> k_ret {0xC3};
+    /// jmp $. Where a thread stays until somebody moves it.
+    constexpr std::array<std::uint8_t, 2> k_spin {0xEB, 0xFE};
+
+    auto ip_of(CONTEXT &ctx) -> auto & {
+#        ifdef SHNG_ARCH_X64
+        return ctx.Rip;
+#        else
+        return ctx.Eip;
+#        endif
+    }
+
+    void set_ip(CONTEXT &ctx, std::uintptr_t ip) {
+        ip_of(ctx) = static_cast<std::remove_reference_t<decltype(ip_of(ctx))>>(ip);
+    }
+
+    /// A thread that leaves the handler toward `dest` for `r`, the way the handler's tail
+    /// does, and then does what the test tells it: stay short of its landing, exit there, or
+    /// land, which runs the code at `dest`.
+    struct departing_thread {
+        enum class step : std::uint8_t { start, departed, landed, done };
+
+        departing_thread(bp::record &r, std::uintptr_t dest)
+            : thread {[this, &r, dest] {
+                  tid.store(own_tid());
+                  CONTEXT ctx {};
+                  set_ip(ctx, dest);
+                  bp::depart(r, ctx);
+                  landing.store(ip_of(ctx));
+                  index.store(bp::own_thread()->index);
+                  at.store(step::departed);
+                  // What the system does between the handler's return and the landing.
+                  while (want.load() == step::departed) {
+                  }
+                  if (want.load() == step::done) {
+                      return;
+                  }
+                  reinterpret_cast<void (*)()>(landing.load())();
+                  at.store(step::landed);
+                  while (want.load() != step::done) {
+                      std::this_thread::sleep_for(std::chrono::milliseconds {1});
+                  }
+              }} {
+            while (at.load() != step::departed) {
+                std::this_thread::yield();
+            }
+        }
+
+        void go(step next) {
+            want.store(next);
+            while (next != step::done && at.load() != next) {
+                std::this_thread::yield();
+            }
+        }
+
+        std::atomic<std::uint32_t>  tid {0};
+        std::atomic<std::uintptr_t> landing {0};
+        std::atomic<std::size_t>    index {0};
+        std::atomic<step>           want {step::departed};
+        std::atomic<step>           at {step::start};
+        std::thread                 thread;
+    };
+
+    using step = departing_thread::step;
+} // namespace
+
+TEST_CASE("settle waits for a thread between the handler and its landing", "[breakpoint]") {
+    REQUIRE(bp::ensure_handler().has_value());
+    auto ret = shng::test::make_code(k_ret);
+    REQUIRE(ret.address() != 0);
+    bp::record       r {};
+    departing_thread t {r, ret.address()};
+    // The handler pointed the thread at its landing instead of the destination.
+    CHECK(t.landing.load() == bp::landing_of(t.index.load()).entry);
+    CHECK(t.landing.load() != ret.address());
+
+    // Marked and not landed: it may be anywhere on the system's way back, so it counts as
+    // still to come, wherever its context says it is.
+    const auto start = std::chrono::steady_clock::now();
+    CHECK_FALSE(settle(r, 50));
+    CHECK(elapsed_ms(start) >= 50);
+    // The mark survives a failed settle, so the next one looks again.
+    CHECK_FALSE(settle(r, 1));
+
+    // Landed, and not in the slot: it has left.
+    t.go(step::landed);
+    CHECK(settle(r, 5000));
+
+    t.go(step::done);
+    t.thread.join();
+    CHECK(settle(r, 1));
+}
+
+TEST_CASE("settle counts a thread that exited as gone", "[breakpoint]") {
+    REQUIRE(bp::ensure_handler().has_value());
+    auto ret = shng::test::make_code(k_ret);
+    REQUIRE(ret.address() != 0);
+    bp::record    r {};
+    std::uint32_t tid = 0;
+    {
+        departing_thread t {r, ret.address()};
+        tid = t.tid.load();
+        // It never lands: it exits with its mark in place.
+        t.want.store(step::done);
+        t.thread.join();
+    }
+    CHECK(settle(r, 5000));
+    CHECK(bp::thread_gone(tid));
+}
+
+TEST_CASE("settle called between the handler and the landing fails at once", "[breakpoint]") {
+    REQUIRE(bp::ensure_handler().has_value());
+    auto ret = shng::test::make_code(k_ret);
+    REQUIRE(ret.address() != 0);
+    bp::record             r {};
+    std::atomic<bool>      early {true};
+    std::atomic<bool>      late {false};
+    std::atomic<long long> ms {0};
+    std::thread            thread {[&] {
+        CONTEXT ctx {};
+        set_ip(ctx, ret.address());
+        bp::depart(r, ctx);
+        // Code the system runs on the way back, such as a vectored continue handler, resets
+        // the hook: the thread is the caller and is still to land in the slot.
+        const auto start = std::chrono::steady_clock::now();
+        early.store(settle(r, 5000));
+        ms.store(elapsed_ms(start));
+        reinterpret_cast<void (*)()>(ip_of(ctx))();
+        late.store(settle(r, 5000));
+    }};
+    thread.join();
+    CHECK_FALSE(early.load());
+    CHECK(ms.load() < 2500);
+    CHECK(late.load());
+}
+
+TEST_CASE("settle moves a thread out of the slot before its mark clears", "[breakpoint]") {
+    trapped_thread t;
+    t.retire();
+    // The thread is on its way from the handler to the slot, or in it, where it stays.
+    // Either way it must be out of the slot when settle returns.
+    CHECK(settle(t.rec, 60000, t.exit()));
+    // What reset() does next.
+    t.free_slot();
+    CHECK(wait_for(t.done));
+    CHECK(t.result.load() == 7);
+}
+
+TEST_CASE("settle moves a thread that stands on its landing's jump into the slot", "[breakpoint]") {
+    REQUIRE(bp::ensure_handler().has_value());
+    auto spin = shng::test::make_code(k_spin);
+    auto slot = shng::test::make_code(k_slot);
+    REQUIRE(spin.address() != 0);
+    REQUIRE(slot.address() != 0);
+    bp::record                                 r {};
+    const std::array<shng::threads::ip_map, 1> maps {
+        {{.from = slot.address(), .to = slot.address() + k_slot_mapped}}};
+    const bp::slot_exit exit {.begin = slot.address(),
+                              .end   = slot.address() + k_slot_size,
+                              .maps  = maps};
+
+    std::atomic<std::size_t> index {0};
+    std::atomic<bool>        departed {false};
+    std::atomic<int>         result {0};
+    std::atomic<bool>        done {false};
+    std::thread              thread {[&] {
+        CONTEXT ctx {};
+        set_ip(ctx, slot.address());
+        bp::depart(r, ctx);
+        index.store(bp::own_thread()->index);
+        departed.store(true);
+        // Called, so that whatever the thread is moved to can return here.
+        result.store(spin.as<int()>()());
+        done.store(true);
+    }};
+    REQUIRE(wait_for(departed));
+
+    // Put the thread where the landing's first instruction leaves it: landed, and about to
+    // jump to its destination, the slot.
+    HANDLE  handle = thread.native_handle();
+    CONTEXT ctx {};
+    ctx.ContextFlags = CONTEXT_CONTROL;
+    for (;;) {
+        REQUIRE(SuspendThread(handle) != static_cast<DWORD>(-1));
+        REQUIRE(GetThreadContext(handle, &ctx) != 0);
+        if (ip_of(ctx) == spin.address()) {
+            break;
+        }
+        ResumeThread(handle);
+        std::this_thread::yield();
+    }
+    const bp::landing_view landing = bp::landing_of(index.load());
+    REQUIRE(*landing.dest == slot.address());
+    landing.in_tail->store(0);
+    set_ip(ctx, landing.jump);
+    REQUIRE(SetThreadContext(handle, &ctx) != 0);
+
+    // Its context is not in the slot, but its next instruction takes it there: settle has to
+    // move it as if it were.
+    CHECK(settle(r, 5000, exit));
+    // What freeing the slot amounts to for a thread that got into it after all.
+    poke(slot.address() + 1, 0x00);
+    ResumeThread(handle);
+    CHECK(wait_for(done));
+    thread.join();
+    CHECK(result.load() == 7);
+}
+
+TEST_CASE("a trap taken between the handler and the landing is left untracked", "[breakpoint]") {
+    REQUIRE(bp::ensure_handler().has_value());
+    auto ret    = shng::test::make_code(k_ret);
+    auto target = shng::test::make_code(k_target);
+    REQUIRE(ret.address() != 0);
+    REQUIRE(target.address() != 0);
+    bp::record outer {};
+    // A hook over the nop of k_target that resumes after it.
+    bp::record inner {};
+    inner.fn           = &no_callback;
+    inner.trap_address = target.address();
+    inner.slot_entry   = target.address() + 1;
+    REQUIRE(bp::publish(inner).has_value());
+    inner.trap_writes.fetch_add(1);
+    inner.armed.store(true);
+    poke(target.address(), k_int3);
+
+    std::atomic<int>         result {0};
+    std::atomic<std::size_t> index {0};
+    std::atomic<bool>        trapped {false};
+    std::atomic<bool>        land {false};
+    std::thread              thread {[&] {
+        CONTEXT ctx {};
+        set_ip(ctx, ret.address());
+        bp::depart(outer, ctx);
+        index.store(bp::own_thread()->index);
+        // Code that runs after the handler has returned, such as a vectored continue
+        // handler, hits another hook.
+        result.store(target.as<int()>()());
+        trapped.store(true);
+        while (!land.load()) {
+        }
+        reinterpret_cast<void (*)()>(ip_of(ctx))();
+    }};
+    REQUIRE(wait_for(trapped));
+    CHECK(result.load() == 1);
+
+    // The inner trap could not use the landing, which still holds the outer destination, so
+    // its hook can never be told that the thread has left its slot.
+    CHECK(inner.untracked.load());
+    CHECK(*bp::landing_of(index.load()).dest == ret.address());
+    // The outer one is as it was: marked and not landed.
+    CHECK_FALSE(settle(outer, 20));
+    land.store(true);
+    thread.join();
+    CHECK(settle(outer, 5000));
+
+    poke(target.address(), k_target[0]);
+    inner.armed.store(false);
+    inner.trap_writes.fetch_add(1);
+    bp::retract(inner);
+    bp::wait_idle(inner);
+}
+
+TEST_CASE("the TEB's thread id and last error are the system's", "[breakpoint]") {
+    CHECK(teb::thread_id() == GetCurrentThreadId());
+    SetLastError(0x1234);
+    CHECK(teb::last_error() == 0x1234);
+    teb::set_last_error(0x4321);
+    CHECK(GetLastError() == 0x4321);
+    bool        agrees = false;
+    std::thread other([&] { agrees = teb::thread_id() == GetCurrentThreadId(); });
+    other.join();
+    CHECK(agrees);
+}
+#    endif
 
 TEST_CASE("a hook's own trap in flight is retried and never passed on", "[breakpoint]") {
     auto code = shng::test::make_code(k_carry);

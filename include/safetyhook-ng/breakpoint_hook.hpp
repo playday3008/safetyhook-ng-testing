@@ -38,7 +38,8 @@ namespace shng {
     /// A software breakpoint overwrites the start of the target instruction with the
     /// architecture's trap (x86: the one-byte `INT3`), so, unlike a mid hook, it needs no
     /// branch reach, steals no neighbouring instruction and clobbers no register. The price is
-    /// a kernel round trip (a signal) per hit: microseconds, against nanoseconds for a mid hook.
+    /// a kernel round trip (a signal, or an exception on Windows) per hit: microseconds, against
+    /// nanoseconds for a mid hook.
     /// The instruction must be one the relocator can move; creation fails with its error
     /// otherwise.
     ///
@@ -58,6 +59,42 @@ namespace shng {
     ///   previous action: a foreign `INT3`, the two-byte `INT 3` (`CD 03`), the program's own
     ///   `INT3` under a hook that is disabled, and a trap that something else writes over the
     ///   address of a disabled or destroyed hook.
+    ///
+    /// On Windows the handler is a vectored exception handler, added first in the list
+    /// (AddVectoredExceptionHandler(1, ...)). It knows a hook's trap by the exception code
+    /// EXCEPTION_BREAKPOINT and the exception address, which for an `INT3` is the address of
+    /// the instruction on x86 and x64 alike; the context's instruction pointer, which differs
+    /// from it for some breakpoint exceptions raised by software, is not consulted. Every other
+    /// exception, and every breakpoint that is not a hook's (the cases listed for Linux, and
+    /// one raised with RaiseException), is answered with EXCEPTION_CONTINUE_SEARCH and so
+    /// reaches the vectored handlers after it, the frame-based handlers and the debugger
+    /// unchanged. Consequences:
+    /// - A vectored handler added first afterwards sees a hook's trap before the library and
+    ///   must pass it on.
+    /// - A debugger sees the trap first; whether the hook runs is the debugger's choice.
+    /// - A hooked thread resumes through a landing, a two-instruction stub of its own outside
+    ///   the slot that touches no register, flag or stack. The context a vectored continue
+    ///   handler sees has that stub as its instruction pointer.
+    /// - The system code that dispatches an exception to the handler (KiUserExceptionDispatcher,
+    ///   RtlDispatchException and ntdll's internal walk of the vectored handlers), the
+    ///   function that resumes the thread afterwards (NtContinue) and what these run on the
+    ///   way cannot be hooked this way: the trap would be taken on the way into or out of its
+    ///   own handling, without end.
+    /// - The handler reads the thread id and the last error in the thread environment block,
+    ///   not through GetCurrentThreadId, GetLastError or SetLastError, so those can be hooked.
+    ///   Before it knows a trap is a hook's it calls one export, and only for a breakpoint
+    ///   exception at an address no hook owns: VirtualQuery (and so NtQueryVirtualMemory, and
+    ///   GetLastError if the query fails), to see that the address can be read. A hook on one
+    ///   of those runs once more from inside the handler, as it would from anywhere else.
+    ///   Once the trap is a hook's the callback runs, and the first hit of a thread
+    ///   while all 1024 tracking entries are held reclaims a dead thread's entry with
+    ///   OpenThread, GetProcessIdOfThread, GetCurrentProcessId, WaitForSingleObject,
+    ///   CloseHandle and GetLastError: a breakpoint hook on one of those then recurses without
+    ///   end.
+    /// - A process that enforces shadow stacks with strict context checks may refuse to
+    ///   resume at the landing or the slot, as for any handler that redirects a thread.
+    /// - If the library is part of a DLL, the handler is removed when the DLL is unloaded; a
+    ///   hook still enabled then leaves a trap nobody handles.
     ///
     /// The callback runs on the trapping thread, inside the handler: on any thread,
     /// concurrently, and while that thread holds whatever locks the hooked code holds, as a
@@ -108,6 +145,29 @@ namespace shng {
     /// Not covered, as for every hook type: a thread that was interrupted in the slot by a
     /// signal handler of the application and is still inside that handler. Neither the probe
     /// nor a freeze sees the interrupted context.
+    ///
+    /// On Windows there is no probe. reset() suspends, one at a time, each thread that last
+    /// left the handler for this hook and reads its context: a thread that has not reached its
+    /// landing yet is resumed and looked at again, one in the slot (or about to jump into it
+    /// from its landing) is moved back to the target, and any other has left. The slot is
+    /// leaked in the cases above that do not involve the probe or its signal, and when
+    /// - a thread does not reach its landing within options::freeze_timeout_ms (it is
+    ///   suspended or starved between the handler and its resumption), which reset() waits
+    ///   out;
+    /// - the hook was hit by code that the system runs between the handler's return and the
+    ///   thread's resumption, such as a vectored continue handler: that thread's landing is
+    ///   in use, so it cannot be followed;
+    /// - a thread whose landing flag stays set for good: something after the handler (a
+    ///   vectored continue handler, a debugger) resumes it elsewhere than its landing, or it
+    ///   is terminated between the handler and its landing and its id is given to a new
+    ///   thread of the process, which inherits the tracking entry. Every hook that thread
+    ///   hits from then on is untracked and leaked at reset, and every reset of the hook it
+    ///   last left the handler for waits out options::freeze_timeout_ms and leaks.
+    /// Not covered there either: a thread whose exception or asynchronous procedure call
+    /// interrupted it in the slot and has not returned yet; and a thread between the handler
+    /// and its destination (its instruction pointer in the handler, in ntdll or on its
+    /// landing) whose destination lies in bytes another hook's install is patching, which no
+    /// freeze can remap.
     ///
     /// With threads::none the probe wait is the same but nothing moves a thread that was never
     /// in the handler's way out of the slot afterwards, so the caller must rule out that

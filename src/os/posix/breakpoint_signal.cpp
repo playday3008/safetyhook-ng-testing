@@ -151,29 +151,6 @@ namespace shng::detail::bp {
             release(r);
         }
 
-        /// Whether a trap byte seen between the lookups `first` and `second`, neither of
-        /// which found an armed hook, was certainly not written by a breakpoint hook;
-        /// `before` and `after` are publications() around the two lookups. Anything short of
-        /// certain is retried: the thread takes the trap again.
-        auto foreign_trap(const found  &first,
-                          const found  &second,
-                          std::uint32_t before,
-                          std::uint32_t after) -> bool {
-            if (before != after || (before & 1U) != 0) {
-                // A hook entered the registry meanwhile and may have written the trap.
-                return false;
-            }
-            if (second.state == lookup::unarmed) {
-                // The same hook both times, as none was published in between. Its trap was
-                // not in memory at either lookup, and was not written and removed in between.
-                return first.state == lookup::unarmed && first.trap_writes == second.trap_writes &&
-                       (second.trap_writes & 1U) == 0;
-            }
-            // No hook at the address now. If there was none before the byte was read either,
-            // none wrote it; one that was there then may have, before it was removed.
-            return first.state != lookup::unarmed;
-        }
-
         /// The process-wide trap handler. Async-signal-safe: it takes no lock and touches no
         /// heap (what the callback does is the callback's business).
         void on_trap(int sig, siginfo_t *info, void *context) {
@@ -191,40 +168,17 @@ namespace shng::detail::bp {
                 errno = saved_errno;
                 return;
             }
-            const std::uint32_t before = publications();
-            const found         first  = acquire(trap);
-            if (first.state == lookup::dispatch) {
-                run(*first.rec, uc);
-                errno = saved_errno;
-                return;
-            }
-            if (!is_trap(trap)) {
-                if (first.state == lookup::unknown) {
-                    // Not a trap instruction and never a hook's address: some other trap (x86:
-                    // the two-byte `INT 3`) that only looks like one from its siginfo.
-                    chain(sig, info, uc, trap);
-                } else {
-                    // Stale: the hook was disabled or removed after this thread trapped. The
-                    // instruction is back, so run it.
+            const resolution what = resolve(trap);
+            switch (what.what) {
+                case verdict::run:
+                    run(*what.rec, uc);
+                    break;
+                case verdict::resume:
                     freeze::set_ip(uc, trap);
-                }
-                errno = saved_errno;
-                return;
-            }
-            // A trap byte no armed hook owned at the first lookup. It may belong to a hook
-            // armed since, which the second lookup finds, because a hook is armed before its
-            // trap is written.
-            const found second = acquire(trap);
-            if (second.state == lookup::dispatch) {
-                run(*second.rec, uc);
-            } else if (foreign_trap(first, second, before, publications())) {
-                // A trap nobody here wrote, which includes the program's own trap instruction
-                // under a hook that is not armed, and one written over such a hook's address.
-                chain(sig, info, uc, trap);
-            } else {
-                // The trap of a hook that is being enabled, disabled or created as this runs,
-                // or may be. Take it again: by then it is dispatched, gone, or told apart.
-                freeze::set_ip(uc, trap);
+                    break;
+                case verdict::pass:
+                    chain(sig, info, uc, trap);
+                    break;
             }
             errno = saved_errno;
         }

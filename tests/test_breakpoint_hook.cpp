@@ -9,14 +9,9 @@
 #include <chrono>
 #include <expected>
 #include <optional>
-#include <pthread.h>
 #include <span>
-#include <sys/resource.h>
-#include <sys/wait.h>
 #include <thread>
 #include <type_traits>
-#include <ucontext.h>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -32,6 +27,16 @@
 #include <safetyhook-ng/policy/default_policies.hpp>
 #include <safetyhook-ng/policy/observer.hpp>
 
+#ifdef SHNG_OS_WINDOWS
+#    include <windows.h>
+#else
+#    include <pthread.h>
+#    include <sys/resource.h>
+#    include <sys/wait.h>
+#    include <ucontext.h>
+#    include <unistd.h>
+#endif
+
 #include "support/code_buffer.hpp"
 
 namespace {
@@ -42,11 +47,22 @@ namespace {
     // ---- Architecture-specific part: code buffers and register access. ----
 
 #if defined(SHNG_ARCH_X64)
+#    ifdef SHNG_OS_WINDOWS
+    /// mov eax, ecx; add eax, 1; ret
+    constexpr std::array<std::uint8_t, 8> k_plus1 {0x89, 0xC8, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3};
+    /// lea eax, [rcx + rdx]; ret
+    constexpr std::array<std::uint8_t, 4> k_sum {0x8D, 0x04, 0x11, 0xC3};
+    /// What k_call_out reserves: the callee's shadow space, and the stack kept aligned.
+    constexpr std::uint8_t k_call_frame = 0x28;
+#    else
     /// mov eax, edi; add eax, 1; ret
     constexpr std::array<std::uint8_t, 8> k_plus1 {0x89, 0xF8, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3};
-    constexpr std::size_t                 k_add_at = 2;
     /// lea eax, [rdi + rsi]; ret
     constexpr std::array<std::uint8_t, 4> k_sum {0x8D, 0x04, 0x37, 0xC3};
+    /// What k_call_out reserves: the stack kept aligned.
+    constexpr std::uint8_t k_call_frame = 0x08;
+#    endif
+    constexpr std::size_t k_add_at = 2;
     /// movss xmm0, xmm1; nop5; ret
     constexpr std::array<std::uint8_t, 10> k_float {
         0xF3, 0x0F, 0x10, 0xC1, 0x0F, 0x1F, 0x44, 0x00, 0x00, 0xC3};
@@ -56,14 +72,16 @@ namespace {
     constexpr std::array<std::uint8_t, 11> k_pc_relative_load {
         0x8B, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3, 0x78, 0x56, 0x34, 0x12};
 
-    /// sub rsp, 8; call helper; add eax, 1; add rsp, 8; ret; helper: mov rax, imm64; jmp rax.
-    /// The imm64 at k_call_out_imm is the function the helper tail-calls; the call is at
-    /// k_call_out_at.
-    constexpr std::array<std::uint8_t, 29> k_call_out {
-        0x48, 0x83, 0xEC, 0x08, 0xE8, 0x08, 0x00, 0x00, 0x00, 0x83, 0xC0, 0x01, 0x48, 0x83, 0xC4,
-        0x08, 0xC3, 0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xE0};
-    constexpr std::size_t k_call_out_at  = 4;
-    constexpr std::size_t k_call_out_imm = 19;
+    /// sub rsp, k_call_frame; call helper; add eax, 1; add rsp, k_call_frame; ret; helper:
+    /// mov rax, imm64; jmp rax. The imm64 at k_call_out_imm is the function the helper
+    /// tail-calls; the call is at k_call_out_at.
+    constexpr std::array<std::uint8_t, 29> k_call_out {0x48, 0x83, 0xEC, k_call_frame, 0xE8, 0x08,
+                                                       0x00, 0x00, 0x00, 0x83,         0xC0, 0x01,
+                                                       0x48, 0x83, 0xC4, k_call_frame, 0xC3, 0x48,
+                                                       0xB8, 0x00, 0x00, 0x00,         0x00, 0x00,
+                                                       0x00, 0x00, 0x00, 0xFF,         0xE0};
+    constexpr std::size_t                  k_call_out_at  = 4;
+    constexpr std::size_t                  k_call_out_imm = 19;
 
     /// Everything the breakpoint context carries, as the round-trip harness loads and stores
     /// it. `sp` is only stored.
@@ -76,12 +94,21 @@ namespace {
     };
     constexpr std::size_t k_xmm_count = 16;
 
+#    ifdef SHNG_OS_WINDOWS
+    auto arg0(const context &ctx) -> std::uintptr_t {
+        return ctx.rcx;
+    }
+    auto arg1(const context &ctx) -> std::uintptr_t {
+        return ctx.rdx;
+    }
+#    else
     auto arg0(const context &ctx) -> std::uintptr_t {
         return ctx.rdi;
     }
     auto arg1(const context &ctx) -> std::uintptr_t {
         return ctx.rsi;
     }
+#    endif
     void set_result(context &ctx, std::uintptr_t value) {
         ctx.rax = value;
     }
@@ -97,7 +124,6 @@ namespace {
     auto call_float(const test::code_buffer &code, float value) -> float {
         return code.as<float_fn>()(-1.0F, value);
     }
-    constexpr int k_ip_register = REG_RIP;
 #elif defined(SHNG_ARCH_X86)
     /// mov eax, [esp + 4]; add eax, 1; ret
     constexpr std::array<std::uint8_t, 10> k_plus1 {
@@ -162,7 +188,6 @@ namespace {
     auto call_float(const test::code_buffer &code, float value) -> float {
         return code.as<float_fn>()(value);
     }
-    constexpr int k_ip_register = REG_EIP;
 #endif
 
     /// ret. Redirect target that keeps whatever the callback left in the result register.
@@ -207,6 +232,87 @@ namespace {
         return reinterpret_cast<void *>(code.address() + offset);
     }
 
+#ifdef SHNG_OS_WINDOWS
+    /// The trap instruction a breakpoint exception was raised by, if any: `INT3`, or the
+    /// two-byte `INT 3`, whose exception address is its second byte.
+    auto trap_instruction_at(std::uintptr_t address) -> bool {
+        const auto *bytes = reinterpret_cast<const std::uint8_t *>(address);
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+        return bytes[0] == 0xCC || (bytes[0] == 0x03 && bytes[-1] == 0xCD);
+    }
+
+    auto ip_of(CONTEXT &ctx) -> auto & {
+#    ifdef SHNG_ARCH_X64
+        return ctx.Rip;
+#    else
+        return ctx.Eip;
+#    endif
+    }
+
+    /// A vectored handler after the library's, which every breakpoint exception that is not a
+    /// breakpoint hook's must reach. Registered before main, at the end of the list, so the
+    /// library's (registered first in the list, later) runs before it.
+    namespace previous {
+        std::atomic<int> calls {0};
+        /// Where a test planted an int3 that this handler removes when it is handed it, and
+        /// the byte it puts back; 0 if none.
+        std::atomic<std::uintptr_t> planted_at {0};
+        std::atomic<std::uint8_t>   planted_over {0};
+        /// Whether the handler only counts the exception and leaves it to the handlers after
+        /// it.
+        std::atomic<bool> pass_on {false};
+        /// Where the handler continues execution with the context otherwise as it is; 0 if it
+        /// does not.
+        std::atomic<std::uintptr_t> resume_at {0};
+        /// The exception address of the last breakpoint exception the handler was handed.
+        std::atomic<std::uintptr_t> last_address {0};
+        /// Access violations the handler was handed, which it always passes on.
+        std::atomic<int> faults {0};
+
+        auto CALLBACK on_exception(EXCEPTION_POINTERS *ep) -> LONG {
+            if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+                faults.fetch_add(1);
+            }
+            if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_BREAKPOINT) {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            calls.fetch_add(1);
+            last_address.store(
+                reinterpret_cast<std::uintptr_t>(ep->ExceptionRecord->ExceptionAddress));
+            if (pass_on.load()) {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            const auto address =
+                reinterpret_cast<std::uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
+            auto &ip      = ip_of(*ep->ContextRecord);
+            using ip_type = std::remove_reference_t<decltype(ip)>;
+            if (const auto to = resume_at.load(); to != 0) {
+                ip = static_cast<ip_type>(to);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            if (const auto planted = planted_at.load(); planted != 0 && address == planted) {
+                // As a debugger would: the instruction back, and the thread onto it.
+                *reinterpret_cast<volatile std::uint8_t *>(planted) = planted_over.load();
+                ip                                                  = static_cast<ip_type>(planted);
+            } else if (trap_instruction_at(address)) {
+                // The exception address is the trap's last byte: go on after it.
+                ip = static_cast<ip_type>(address + 1);
+            } else {
+                // Raised by software: the address is where the raising call returns to. The
+                // context's ip is that, or one less, as the system pleases.
+                ip = static_cast<ip_type>(address);
+            }
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+
+        const bool installed = AddVectoredExceptionHandler(0, &on_exception) != nullptr;
+    } // namespace previous
+
+    /// A breakpoint trap that no trap instruction raised.
+    void raise_software_trap() {
+        RaiseException(EXCEPTION_BREAKPOINT, 0, 0, nullptr);
+    }
+#else
     /// The SIGTRAP action in place before the library installs its own, which every trap that
     /// is not a breakpoint hook's must reach. Installed before main so it precedes the first
     /// hook whatever order the tests run in.
@@ -217,6 +323,12 @@ namespace {
         /// the byte it puts back; 0 if none.
         std::atomic<std::uintptr_t> planted_at {0};
         std::atomic<std::uint8_t>   planted_over {0};
+
+#    ifdef SHNG_ARCH_X64
+        constexpr int k_ip_register = REG_RIP;
+#    else
+        constexpr int k_ip_register = REG_EIP;
+#    endif
 
         void on_trap(int /*sig*/, siginfo_t *info, void *context) {
             last_code.store(info->si_code);
@@ -253,6 +365,12 @@ namespace {
 
         const bool installed = install();
     } // namespace previous
+
+    /// A breakpoint trap that no trap instruction raised.
+    void raise_software_trap() {
+        REQUIRE(raise(SIGTRAP) == 0);
+    }
+#endif
 
     std::atomic<int> g_hits {0};
 
@@ -314,6 +432,7 @@ namespace {
     /// The flags the round trip sets and reads: CF, PF, AF, ZF, SF and OF.
     constexpr std::uintptr_t k_flag_mask = 0x8D5;
 
+#ifndef SHNG_OS_WINDOWS
     /// Runs this test binary again with only `test_name` selected and `previous_action` in
     /// place of the SIGTRAP handler; returns its wait status.
     auto run_child(const char *test_name, const char *previous_action) -> int {
@@ -331,6 +450,7 @@ namespace {
         REQUIRE(waitpid(pid, &status, 0) == pid);
         return status;
     }
+#endif
 
     std::atomic<bool> g_callee_entered {false};
     std::atomic<bool> g_callee_release {false};
@@ -354,15 +474,63 @@ void shng_test_bp_roundtrip(const void *in, void *out);
 extern const char shng_test_bp_roundtrip_site[];
 }
 
-// The harness has to hold every register at once, which only assembly can do.
+// The harness has to hold every register at once, which only assembly can do. The object
+// formats differ in how a function is declared and, on 32-bit Windows, in the symbol's name.
+// NOLINTBEGIN(cppcoreguidelines-macro-usage)
+#ifdef SHNG_OS_WINDOWS
+#    ifdef SHNG_ARCH_X86
+#        define SHNG_TEST_SYMBOL(name) "_" name
+#    else
+#        define SHNG_TEST_SYMBOL(name) name
+#    endif
+// clang-cl assembles file-scope assembly as Intel syntax unless told otherwise.
+#    define SHNG_TEST_FUNCTION(name)                    \
+        ".att_syntax\n.text\n.globl " SHNG_TEST_SYMBOL( \
+            name) "\n"                                  \
+                  ".globl " SHNG_TEST_SYMBOL(name "_site") "\n" SHNG_TEST_SYMBOL(name) ":\n"
+#    define SHNG_TEST_FUNCTION_END(name) ".intel_syntax noprefix\n"
+#else
+#    define SHNG_TEST_SYMBOL(name) name
+#    define SHNG_TEST_FUNCTION(name)                                             \
+        ".pushsection .text\n.globl " name "\n.globl " name "_site\n.type " name \
+        ", @function\n" name ":\n"
+#    define SHNG_TEST_FUNCTION_END(name) ".size " name ", . - " name "\n.popsection\n"
+#endif
+#define SHNG_TEST_SITE(name) SHNG_TEST_SYMBOL(name "_site") ":\n"
+// NOLINTEND(cppcoreguidelines-macro-usage)
+
 #if defined(SHNG_ARCH_X64)
-// rdi = in, rsi = out. Offsets are those of register_image.
-asm(R"(
-    .pushsection .text
-    .globl shng_test_bp_roundtrip
-    .globl shng_test_bp_roundtrip_site
-    .type shng_test_bp_roundtrip, @function
-shng_test_bp_roundtrip:
+// The image pointer is in rdi and `out` on the stack from here on. Offsets are those of
+// register_image.
+__asm__(SHNG_TEST_FUNCTION("shng_test_bp_roundtrip")
+#    ifdef SHNG_OS_WINDOWS
+        // rcx = in, rdx = out; rdi, rsi and xmm6-xmm15 are the caller's as well.
+        R"(
+    push %rbx
+    push %rbp
+    push %rdi
+    push %rsi
+    push %r12
+    push %r13
+    push %r14
+    push %r15
+    sub $168, %rsp
+    movups %xmm6, 0(%rsp)
+    movups %xmm7, 16(%rsp)
+    movups %xmm8, 32(%rsp)
+    movups %xmm9, 48(%rsp)
+    movups %xmm10, 64(%rsp)
+    movups %xmm11, 80(%rsp)
+    movups %xmm12, 96(%rsp)
+    movups %xmm13, 112(%rsp)
+    movups %xmm14, 128(%rsp)
+    movups %xmm15, 144(%rsp)
+    push %rdx
+    mov %rcx, %rdi
+)"
+#    else
+        // rdi = in, rsi = out.
+        R"(
     push %rbx
     push %rbp
     push %r12
@@ -370,6 +538,9 @@ shng_test_bp_roundtrip:
     push %r14
     push %r15
     push %rsi
+)"
+#    endif
+        R"(
     pushq 128(%rdi)
     popfq
     movups 136(%rdi), %xmm0
@@ -403,7 +574,7 @@ shng_test_bp_roundtrip:
     mov 104(%rdi), %r14
     mov 112(%rdi), %r15
     mov 40(%rdi), %rdi
-shng_test_bp_roundtrip_site:
+)" SHNG_TEST_SITE("shng_test_bp_roundtrip") R"(
     nop
     xchg %rax, (%rsp)
     mov %rbx, 8(%rax)
@@ -441,6 +612,32 @@ shng_test_bp_roundtrip_site:
     movups %xmm15, 376(%rax)
     pop %rcx
     mov %rcx, 0(%rax)
+)"
+#    ifdef SHNG_OS_WINDOWS
+                                            R"(
+    movups 0(%rsp), %xmm6
+    movups 16(%rsp), %xmm7
+    movups 32(%rsp), %xmm8
+    movups 48(%rsp), %xmm9
+    movups 64(%rsp), %xmm10
+    movups 80(%rsp), %xmm11
+    movups 96(%rsp), %xmm12
+    movups 112(%rsp), %xmm13
+    movups 128(%rsp), %xmm14
+    movups 144(%rsp), %xmm15
+    add $168, %rsp
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %rsi
+    pop %rdi
+    pop %rbp
+    pop %rbx
+    ret
+)"
+#    else
+                                            R"(
     pop %r15
     pop %r14
     pop %r13
@@ -448,17 +645,12 @@ shng_test_bp_roundtrip_site:
     pop %rbp
     pop %rbx
     ret
-    .size shng_test_bp_roundtrip, . - shng_test_bp_roundtrip
-    .popsection
-)");
+)"
+#    endif
+        SHNG_TEST_FUNCTION_END("shng_test_bp_roundtrip"));
 #elif defined(SHNG_ARCH_X86)
 // cdecl: in at 4(%esp), out at 8(%esp). Offsets are those of register_image.
-asm(R"(
-    .pushsection .text
-    .globl shng_test_bp_roundtrip
-    .globl shng_test_bp_roundtrip_site
-    .type shng_test_bp_roundtrip, @function
-shng_test_bp_roundtrip:
+__asm__(SHNG_TEST_FUNCTION("shng_test_bp_roundtrip") R"(
     push %ebx
     push %ebp
     push %esi
@@ -482,7 +674,7 @@ shng_test_bp_roundtrip:
     mov 20(%eax), %edi
     mov 24(%eax), %ebp
     mov 0(%eax), %eax
-shng_test_bp_roundtrip_site:
+)" SHNG_TEST_SITE("shng_test_bp_roundtrip") R"(
     nop
     xchg %eax, (%esp)
     mov %ebx, 4(%eax)
@@ -509,9 +701,7 @@ shng_test_bp_roundtrip_site:
     pop %ebp
     pop %ebx
     ret
-    .size shng_test_bp_roundtrip, . - shng_test_bp_roundtrip
-    .popsection
-)");
+)" SHNG_TEST_FUNCTION_END("shng_test_bp_roundtrip"));
 #endif
 
 namespace {
@@ -764,22 +954,22 @@ TEST_CASE("callback reads arguments and changes the return path", "[breakpoint]"
     REQUIRE(code.address() != 0);
     REQUIRE(ret.address() != 0);
 
+    // A named function: MSVC's calling-convention keyword has no place in a lambda.
     struct seen {
         std::uintptr_t a {};
         std::uintptr_t b {};
         std::uintptr_t ret {};
-    } s {.ret = ret.address()};
 
-    auto h = breakpoint_hook<none_policies>::create(
-        at(code),
-        +[](context &ctx, void *user) SHNG_MID_CC {
+        static void SHNG_MID_CC record(context &ctx, void *user) {
             auto &u = *static_cast<seen *>(user);
             u.a     = arg0(ctx);
             u.b     = arg1(ctx);
             set_result(ctx, 1000);
             set_pc(ctx, u.ret);
-        },
-        &s);
+        }
+    } s {.ret = ret.address()};
+
+    auto h = breakpoint_hook<none_policies>::create(at(code), &seen::record, &s);
     REQUIRE(h.has_value());
     CHECK(code.as<int2_fn>()(30, 12) == 1000);
     CHECK(s.a == 30);
@@ -898,20 +1088,200 @@ TEST_CASE("foreign trap reaches the previous handler", "[breakpoint]") {
     REQUIRE(h.has_value());
 
     const int before = previous::calls.load();
-    REQUIRE(raise(SIGTRAP) == 0);
+    raise_software_trap();
     CHECK(previous::calls.load() == before + 1);
+#ifndef SHNG_OS_WINDOWS
     CHECK(previous::last_code.load() <= 0);
+#endif
 
     // The previous handler returns, so execution continues after the int3.
     CHECK(foreign.as<void_fn>()() == 7);
     CHECK(previous::calls.load() == before + 2);
+#ifndef SHNG_OS_WINDOWS
     CHECK(previous::last_code.load() > 0);
+#endif
 
     // Ours still works and is not passed on.
     CHECK(code.as<int_fn>()(1) == 2);
     CHECK(g_hits == 1);
     CHECK(previous::calls.load() == before + 2);
 }
+
+#ifdef SHNG_OS_WINDOWS
+namespace {
+    std::atomic<int> g_filter_calls {0};
+
+    auto count_breakpoint(const EXCEPTION_POINTERS *ep) -> int {
+        if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_BREAKPOINT) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        g_filter_calls.fetch_add(1);
+        return EXCEPTION_EXECUTE_HANDLER;
+    }
+
+    /// In a function of its own: clang guards only the calls inside a __try block.
+    [[gnu::noinline]] void debugbreak() {
+        __debugbreak();
+    }
+
+    /// 1 if the breakpoint went unnoticed, 2 if the frame's own handler got it.
+    auto debugbreak_in_try() -> int {
+        __try {
+            debugbreak();
+            return 1;
+        } __except (count_breakpoint(GetExceptionInformation())) {
+            return 2;
+        }
+    }
+} // namespace
+
+TEST_CASE("foreign breakpoint reaches a later VEH and SEH", "[breakpoint]") {
+    REQUIRE(previous::installed);
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+    auto h = breakpoint_hook<none_policies>::create(at(code, k_add_at), &count_hit);
+    REQUIRE(h.has_value());
+    // The library's handler is in place and has handled a trap of its own.
+    CHECK(code.as<int_fn>()(1) == 2);
+    CHECK(g_hits == 1);
+
+    const int before = previous::calls.load();
+    g_filter_calls   = 0;
+    previous::pass_on.store(true);
+    const int result = debugbreak_in_try();
+    previous::pass_on.store(false);
+    // No hook owns that breakpoint: the vectored handler after the library's saw it, and
+    // then the frame-based handler around it.
+    CHECK(previous::calls.load() == before + 1);
+    CHECK(g_filter_calls.load() == 1);
+    CHECK(result == 2);
+    CHECK(g_hits == 1);
+}
+
+TEST_CASE("the trapped code keeps its last error across the handler", "[breakpoint]") {
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    auto h = breakpoint_hook<none_policies>::create(at(code, k_add_at),
+                                                    [](context &) { SetLastError(5); });
+    REQUIRE(h.has_value());
+    SetLastError(1234);
+    const int   result = code.as<int_fn>()(1);
+    const DWORD error  = GetLastError();
+    CHECK(result == 2);
+    CHECK(error == 1234);
+}
+
+namespace {
+    /// Hits of the hook under test on the thread whose TEB this is. Compared by TEB rather
+    /// than by thread id: the hooked function may be GetCurrentThreadId itself.
+    std::atomic<const void *> g_hit_teb {nullptr};
+    std::atomic<int>          g_teb_hits {0};
+
+    void count_teb_hit(context & /*ctx*/) {
+        if (NtCurrentTeb() == g_hit_teb.load()) {
+            g_teb_hits.fetch_add(1);
+        }
+    }
+
+    using nt_raise_exception_fn = LONG(NTAPI *)(EXCEPTION_RECORD *, CONTEXT *, BOOLEAN);
+
+    /// Raises a breakpoint exception whose record says `address`, as a hand-built record
+    /// passed to NtRaiseException; RtlRaiseException would replace the address with its
+    /// caller's. A handler that continues execution at previous::resume_at, which this sets,
+    /// makes it return.
+    [[gnu::noinline]] void raise_breakpoint_at(std::uintptr_t address) {
+        const auto raise = reinterpret_cast<nt_raise_exception_fn>(
+            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtRaiseException"));
+        REQUIRE(raise != nullptr);
+        CONTEXT       ctx {};
+        volatile bool raised = false;
+        RtlCaptureContext(&ctx);
+        // A handler that continues execution resumes here, from the captured context.
+        if (raised) {
+            return;
+        }
+        raised = true;
+        previous::resume_at.store(ip_of(ctx));
+        EXCEPTION_RECORD rec = {};
+        rec.ExceptionCode    = EXCEPTION_BREAKPOINT;
+        rec.ExceptionAddress = reinterpret_cast<void *>(address);
+        static_cast<void>(raise(&rec, &ctx, TRUE));
+    }
+} // namespace
+
+TEST_CASE("a breakpoint hook on GetLastError (and SetLastError / GetCurrentThreadId) does not "
+          "recurse",
+          "[breakpoint]") {
+    g_hit_teb       = NtCurrentTeb();
+    const DWORD tid = GetCurrentThreadId();
+
+    SECTION("GetLastError") {
+        SetLastError(77);
+        auto h = breakpoint_hook<none_policies>::create(reinterpret_cast<void *>(&GetLastError),
+                                                        &count_teb_hit);
+        REQUIRE(h.has_value());
+        for (int i = 1; i <= 3; ++i) {
+            g_teb_hits        = 0;
+            const DWORD error = GetLastError();
+            CHECK(g_teb_hits.load() == 1);
+            CHECK(error == 77);
+        }
+    }
+    SECTION("SetLastError") {
+        auto h = breakpoint_hook<none_policies>::create(reinterpret_cast<void *>(&SetLastError),
+                                                        &count_teb_hit);
+        REQUIRE(h.has_value());
+        for (DWORD i = 1; i <= 3; ++i) {
+            g_teb_hits = 0;
+            SetLastError(40 + i);
+            CHECK(g_teb_hits.load() == 1);
+            CHECK(GetLastError() == 40 + i);
+        }
+    }
+    SECTION("GetCurrentThreadId") {
+        auto h =
+            breakpoint_hook<none_policies>::create(reinterpret_cast<void *>(&GetCurrentThreadId),
+                                                   &count_teb_hit);
+        REQUIRE(h.has_value());
+        for (int i = 1; i <= 3; ++i) {
+            g_teb_hits     = 0;
+            const DWORD id = GetCurrentThreadId();
+            CHECK(g_teb_hits.load() == 1);
+            CHECK(id == tid);
+        }
+    }
+    g_hit_teb = nullptr;
+}
+
+TEST_CASE("a raised breakpoint with an unmapped address reaches a later handler", "[breakpoint]") {
+    REQUIRE(previous::installed);
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+    auto h = breakpoint_hook<none_policies>::create(at(code, k_add_at), &count_hit);
+    REQUIRE(h.has_value());
+    CHECK(code.as<int_fn>()(1) == 2);
+    CHECK(g_hits == 1);
+
+    // An address that was mapped a moment ago and is not any more.
+    void *page = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    REQUIRE(page != nullptr);
+    REQUIRE(VirtualFree(page, 0, MEM_RELEASE) != 0);
+    const auto unmapped = reinterpret_cast<std::uintptr_t>(page);
+
+    const int before = previous::calls.load();
+    const int faults = previous::faults.load();
+    raise_breakpoint_at(unmapped);
+    previous::resume_at.store(0);
+    // The library's handler did not read the address. A fault there would be fatal on
+    // Windows; under Wine a debugger started for it may let it continue.
+    CHECK(previous::faults.load() == faults);
+    CHECK(previous::calls.load() == before + 1);
+    CHECK(previous::last_address.load() == unmapped);
+    CHECK(g_hits == 1);
+}
+#endif
 
 TEST_CASE("stale trap retries the restored instruction", "[breakpoint]") {
     auto code = test::make_code(k_plus1);
@@ -1139,6 +1509,7 @@ TEST_CASE("a two-byte int 3 reaches the previous handler", "[breakpoint]") {
     CHECK(g_hits == 0);
 }
 
+#ifndef SHNG_OS_WINDOWS
 // Run only in a child process, by name, with SIG_DFL or SIG_IGN as the previous action.
 TEST_CASE("child: a foreign trap takes the previous default action", "[.breakpoint_child]") {
     auto code    = test::make_code(k_plus1);
@@ -1176,6 +1547,7 @@ TEST_CASE("a foreign trap with SIG_DFL or SIG_IGN before the hook kills the proc
         }
     }
 }
+#endif
 
 TEST_CASE("reset while a thread is inside the callee of a hooked call", "[breakpoint]") {
     using P                     = with_alloc<default_policies, counting_alloc>;
@@ -1334,6 +1706,7 @@ TEST_CASE("an int3 planted over a disabled hook reaches the previous handler", "
     CHECK(std::memcmp(at(code), k_plus1.data(), k_plus1.size()) == 0);
 }
 
+#ifndef SHNG_OS_WINDOWS
 TEST_CASE("reset takes its probe signal from the thread policy's range and gives it back",
           "[breakpoint]") {
     // Leaves the freeze one or two signals at the top of the range, whichever the C library
@@ -1385,7 +1758,78 @@ TEST_CASE("reset takes its probe signal from the thread policy's range and gives
     CHECK(code.as<int_fn>()(1) == 2);
     CHECK(g_hits == 4);
 }
+#endif
 
+namespace {
+    auto reset_ms(auto &hook) -> long long {
+        const auto start = std::chrono::steady_clock::now();
+        hook.reset();
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - start)
+            .count();
+    }
+} // namespace
+
+#ifdef SHNG_OS_WINDOWS
+TEST_CASE("reset does not wait for a thread that hit the hook and went on", "[breakpoint]") {
+    using P                     = with_alloc<none_policies, counting_alloc>;
+    counting_alloc::outstanding = 0;
+    auto code                   = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+    auto h = breakpoint_hook<P>::create(at(code, k_add_at),
+                                        &count_hit,
+                                        options {.freeze_timeout_ms = 5000});
+    REQUIRE(h.has_value());
+
+    // Each hits the hook once and lives on: running, asleep, and suspended by somebody else.
+    // None of them is in the handler or in the slot, which reset() sees for itself.
+    struct lingering {
+        lingering(int_fn *fn, bool spin)
+            : thread {[this, fn, spin] {
+                  result.store(fn(1));
+                  ready.store(true);
+                  while (!stop.load()) {
+                      if (!spin) {
+                          std::this_thread::sleep_for(std::chrono::milliseconds {1});
+                      }
+                  }
+              }} {
+            while (!ready.load()) {
+                std::this_thread::yield();
+            }
+        }
+        lingering(const lingering &)                     = delete;
+        auto operator=(const lingering &) -> lingering & = delete;
+        lingering(lingering &&)                          = delete;
+        auto operator=(lingering &&) -> lingering &      = delete;
+        ~lingering() {
+            stop.store(true);
+            thread.join();
+        }
+
+        std::atomic<int>  result {0};
+        std::atomic<bool> ready {false};
+        std::atomic<bool> stop {false};
+        std::thread       thread;
+    };
+    lingering running {code.as<int_fn>(), true};
+    lingering asleep {code.as<int_fn>(), false};
+    lingering suspended {code.as<int_fn>(), true};
+    REQUIRE(SuspendThread(suspended.thread.native_handle()) != static_cast<DWORD>(-1));
+    // The resetting thread has hit it as well.
+    CHECK(code.as<int_fn>()(1) == 2);
+
+    const auto ms = reset_ms(*h);
+    ResumeThread(suspended.thread.native_handle());
+    CHECK(ms < 2500);
+    CHECK(counting_alloc::outstanding.load() == 0);
+    CHECK(running.result.load() == 2);
+    CHECK(asleep.result.load() == 2);
+    CHECK(suspended.result.load() == 2);
+    CHECK(g_hits == 4);
+}
+#else
 namespace {
     /// Hits `fn` once, then stays alive with `blocked` blocked: spinning if `spin`, asleep
     /// otherwise.
@@ -1419,14 +1863,6 @@ namespace {
         std::atomic<bool> stop {false};
         std::thread       thread;
     };
-
-    auto reset_ms(auto &hook) -> long long {
-        const auto start = std::chrono::steady_clock::now();
-        hook.reset();
-        return std::chrono::duration_cast<std::chrono::milliseconds>(
-                   std::chrono::steady_clock::now() - start)
-            .count();
-    }
 } // namespace
 
 TEST_CASE("reset does not wait for a thread that can take the probe", "[breakpoint]") {
@@ -1488,51 +1924,66 @@ TEST_CASE("reset leaks the slot when a thread cannot be shown to have left the h
     CHECK(counting_alloc::outstanding.load() == 1);
     CHECK(std::memcmp(at(code), k_plus1.data(), k_plus1.size()) == 0);
 }
+#endif
 
+namespace {
+    /// Threads trap on a hook that is disabled and enabled under them.
+    void toggle_under_load() {
+        constexpr int k_threads = 4;
+        constexpr int k_toggles = 300;
+        auto          code      = test::make_code(k_plus1);
+        REQUIRE(code.address() != 0);
+        g_hits = 0;
+
+        std::atomic<bool>          stop {false};
+        std::atomic<int>           running {0};
+        std::atomic<std::uint64_t> wrong {0};
+        std::vector<std::thread>   workers;
+        workers.reserve(k_threads);
+        for (int t = 0; t < k_threads; ++t) {
+            workers.emplace_back([&, t] {
+                const auto fn = code.as<int_fn>();
+                int        x  = t;
+                running.fetch_add(1);
+                while (!stop.load(std::memory_order_relaxed)) {
+                    if (fn(x) != x + 1) {
+                        wrong.fetch_add(1);
+                    }
+                    x = (x + 1) & 0xFFFF;
+                }
+            });
+        }
+        while (running.load() != k_threads) {
+            std::this_thread::yield();
+        }
+        {
+            auto h = breakpoint_hook<>::create(at(code, k_add_at), &count_hit);
+            REQUIRE(h.has_value());
+            for (int i = 0; i < k_toggles; ++i) {
+                REQUIRE(h->disable().has_value());
+                REQUIRE(h->enable().has_value());
+            }
+        }
+        stop.store(true);
+        for (auto &w : workers) {
+            w.join();
+        }
+        CHECK(wrong.load() == 0);
+        CHECK(g_hits.load() > 0);
+    }
+} // namespace
+
+#ifdef SHNG_OS_WINDOWS
+TEST_CASE("a toggled hook's own trap never reaches a later handler", "[breakpoint]") {
+    const int before = previous::calls.load();
+    toggle_under_load();
+    CHECK(previous::calls.load() == before);
+}
+#else
 // Run only in a child process, by name, with SIG_DFL as the previous action: any trap of the
 // hook that was passed on as foreign would kill it.
 TEST_CASE("child: a toggled hook never passes its own trap on", "[.breakpoint_child]") {
-    constexpr int k_threads = 4;
-    constexpr int k_toggles = 300;
-    auto          code      = test::make_code(k_plus1);
-    REQUIRE(code.address() != 0);
-    g_hits = 0;
-
-    std::atomic<bool>          stop {false};
-    std::atomic<int>           running {0};
-    std::atomic<std::uint64_t> wrong {0};
-    std::vector<std::thread>   workers;
-    workers.reserve(k_threads);
-    for (int t = 0; t < k_threads; ++t) {
-        workers.emplace_back([&, t] {
-            const auto fn = code.as<int_fn>();
-            int        x  = t;
-            running.fetch_add(1);
-            while (!stop.load(std::memory_order_relaxed)) {
-                if (fn(x) != x + 1) {
-                    wrong.fetch_add(1);
-                }
-                x = (x + 1) & 0xFFFF;
-            }
-        });
-    }
-    while (running.load() != k_threads) {
-        std::this_thread::yield();
-    }
-    {
-        auto h = breakpoint_hook<>::create(at(code, k_add_at), &count_hit);
-        REQUIRE(h.has_value());
-        for (int i = 0; i < k_toggles; ++i) {
-            REQUIRE(h->disable().has_value());
-            REQUIRE(h->enable().has_value());
-        }
-    }
-    stop.store(true);
-    for (auto &w : workers) {
-        w.join();
-    }
-    CHECK(wrong.load() == 0);
-    CHECK(g_hits.load() > 0);
+    toggle_under_load();
 }
 
 TEST_CASE("a toggled hook's own trap never reaches a previous SIG_DFL", "[breakpoint]") {
@@ -1542,3 +1993,4 @@ TEST_CASE("a toggled hook's own trap never reaches a previous SIG_DFL", "[breakp
         CHECK(WEXITSTATUS(status) == 0);
     }
 }
+#endif

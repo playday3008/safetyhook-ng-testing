@@ -59,7 +59,8 @@ namespace {
         return {.a = *a, .p = *p};
     }
 
-    constexpr std::uintptr_t k_gib = std::uintptr_t {1} << 30;
+    // Only the x64 cases reach that far.
+    [[maybe_unused]] constexpr std::uintptr_t k_gib = std::uintptr_t {1} << 30;
 
 #    ifdef SHNG_ARCH_X64
     constexpr std::array<std::uint8_t, 8> k_plain {0x48, 0x89, 0xE5, 0x90, 0x90, 0x90, 0x90, 0x90};

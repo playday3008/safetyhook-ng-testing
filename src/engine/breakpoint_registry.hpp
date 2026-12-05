@@ -1,18 +1,27 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+
+#include <optional>
 
 #include <safetyhook-ng/config.hpp>
 #include <safetyhook-ng/context.hpp>
 #include <safetyhook-ng/detail/breakpoint.hpp>
 #include <safetyhook-ng/detail/function_ref.hpp>
+#include <safetyhook-ng/options.hpp>
 
 // Whether this OS and architecture have a trap handler and a context conversion.
-#if defined(SHNG_OS_LINUX) && (defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64))
+#if (defined(SHNG_OS_LINUX) || defined(SHNG_OS_WINDOWS)) && \
+    (defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64))
 // Selects code at preprocessing time.
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #    define SHNG_DETAIL_BP_HANDLER 1
-#    include <ucontext.h>
+#    ifdef SHNG_OS_WINDOWS
+#        include <windows.h>
+#    else
+#        include <ucontext.h>
+#    endif
 #endif
 
 /// The handler's side of the breakpoint registry. Everything here is async-signal-safe: it
@@ -53,11 +62,37 @@ namespace shng::detail::bp {
     void release(record &r);
 
     /// Records that the calling thread is about to leave the handler toward the slot of `r`,
-    /// for settle(). Called while `r` is still counted and with every signal blocked, so the
-    /// mark is never visible on a thread that could still take a signal before it has left.
-    /// The mark stays until answer_probe() clears it or the thread's next callback.
+    /// for settle(). Called while `r` is still counted. POSIX: with every signal blocked, so
+    /// the mark is never visible on a thread that could still take a signal before it has
+    /// left; the mark stays until answer_probe() clears it or the thread's next callback.
+    /// Windows: the mark stays until settle() clears it or the thread's next begin_exit().
     void begin_exit(record &r);
 
+    /// What the trap handler does with a trap.
+    enum class verdict : std::uint8_t {
+        /// An armed hook owns it: run its callback. `rec` is held as by acquire().
+        run,
+        /// A breakpoint hook's own trap that is stale (the instruction is back) or cannot be
+        /// told from one while the hook is enabled, disabled, created or removed under the
+        /// handler: resume at the trap address. The thread runs the restored instruction, or
+        /// takes the trap again and is judged afresh.
+        resume,
+        /// Certainly not a breakpoint hook's: pass it to whoever handled traps before.
+        pass,
+    };
+
+    struct resolution {
+        verdict what {verdict::pass};
+        record *rec {};
+    };
+
+    /// Decides what a trap taken at `trap_address`, which must be readable, is. Looks the
+    /// address up twice around reading the instruction there, since a hook is armed before
+    /// its trap is written; a trap byte no armed hook owned at either look is passed on only
+    /// if nothing changed in the registry or in the hook at that address meanwhile.
+    auto resolve(std::uintptr_t trap_address) -> resolution;
+
+#ifndef SHNG_OS_WINDOWS
     /// The probe handler's work, on the thread that took the probe; `ip` is where the context
     /// it interrupted resumes. If the thread is marked for the record that is settling: when
     /// `ip` is outside that record's slot the mark is cleared; when it is at a boundary the
@@ -75,12 +110,49 @@ namespace shng::detail::bp {
         failed,
     };
 
+#endif
+
     /// Whether the bytes at `address` are this architecture's breakpoint trap.
     auto is_trap(std::uintptr_t address) -> bool;
 
+    /// Threads that can be tracked at once: each thread that takes a breakpoint trap keeps
+    /// one tracking entry. One beyond that runs its callback untracked: inside_own_callback()
+    /// does not see it, and the slot of a hook it resumes into is leaked rather than freed.
+    inline constexpr std::size_t k_max_threads = 1024;
+
 #ifdef SHNG_DETAIL_BP_HANDLER
     /// The register state the OS saved for the trapped thread.
+#    ifdef SHNG_OS_WINDOWS
+    using native_context = CONTEXT;
+#    else
     using native_context = ucontext_t;
+#    endif
+
+    /// The calling thread's tracking entry.
+    struct tracked {
+        /// Below k_max_threads; the thread keeps it for its lifetime.
+        std::size_t index {};
+        /// Whether this call claimed the entry, so whatever is kept per index elsewhere is a
+        /// dead thread's, or nothing.
+        bool fresh {};
+    };
+
+    /// The calling thread's tracking entry, claimed if it has none; empty if every entry
+    /// belongs to a live thread.
+    auto own_thread() -> std::optional<tracked>;
+
+    /// The id of the thread that owns tracking entry `index` if it is marked as leaving
+    /// toward `r`, else 0.
+    auto marked_thread(std::size_t index, const record &r) -> std::uint32_t;
+
+    /// Clears the mark of tracking entry `index` if it is still `r`.
+    void clear_mark(std::size_t index, const record &r);
+
+    /// settle()'s work once some thread other than the caller is marked for `r`, with the
+    /// freeze lock held: true once no marked thread can still return into the slot. Defined
+    /// per mechanism: the probe signal on POSIX, suspension on Windows.
+    auto settle_marked(const record &r, const slot_exit &slot, int signal_offset, const options &o)
+        -> bool;
 
     /// Fills `ctx` from `native` for the callback: every field the mid-hook context documents,
     /// with pc (x86: rip/eip) set to `slot_entry` and, on x86, trampoline_rsp/trampoline_esp
@@ -95,6 +167,7 @@ namespace shng::detail::bp {
     /// Sets the stack pointer `native` resumes with. Defined per OS and architecture.
     void set_sp(native_context &native, std::uintptr_t sp);
 
+#    ifndef SHNG_OS_WINDOWS
     /// Claims the probe signal for one settle() and installs the handler that calls
     /// answer_probe() on it; false if no signal is free. The caller holds the freeze lock from
     /// before this until after close_probe(). Defined per OS.
@@ -107,6 +180,8 @@ namespace shng::detail::bp {
     /// Queues the probe to thread `tid`; `failed` unless a probe signal is claimed. Defined
     /// per OS.
     auto send_exit_probe(std::uint32_t tid) -> probe_result;
+
+#    endif
 
     /// Whether thread `tid` no longer exists. Defined per OS.
     auto thread_gone(std::uint32_t tid) -> bool;

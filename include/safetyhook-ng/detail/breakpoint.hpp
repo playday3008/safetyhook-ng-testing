@@ -92,9 +92,9 @@ namespace shng::detail::bp {
     /// within `o.freeze_timeout_ms`, or cannot be at all (`r.untracked`, no free signal, the
     /// freeze lock not taken within `o.lock_timeout_ms`).
     ///
-    /// A thread on its way out has every signal blocked until the kernel restores its context
-    /// and mask in one step, and it marked itself before it dropped out of `r.active`. If any
-    /// thread but the caller is marked, settle(), holding the freeze lock:
+    /// POSIX. A thread on its way out has every signal blocked until the kernel restores its
+    /// context and mask in one step, and it marked itself before it dropped out of `r.active`. If
+    /// any thread but the caller is marked, settle(), holding the freeze lock:
     /// 1. claims a probe signal by the freeze's rule (first real-time signal in
     ///    [SIGRTMIN + signal_offset, SIGRTMAX] whose action is SIG_DFL) and installs the
     ///    probe handler on it;
@@ -114,6 +114,25 @@ namespace shng::detail::bp {
     /// and does nothing. Nothing is inferred from what the OS reports about the thread. A
     /// marked thread that keeps the probe signal blocked, or is stopped or frozen, never
     /// answers, and costs the timeout and the slot. The calling thread is never waited for.
+    ///
+    /// Windows. The handler returns to the system, which resumes the thread later, after
+    /// code of its own; where the thread's context is meanwhile says nothing. So the handler
+    /// resumes a thread not at its destination but at the thread's landing, two instructions
+    /// that clear the thread's in-tail flag and jump to the destination, and it marked the
+    /// thread and set that flag before it dropped out of `r.active`. settle(), holding the
+    /// freeze lock, suspends each marked thread but the caller in turn and reads its context,
+    /// which is exact for a thread that is stopped:
+    /// - the flag is set: the thread has not landed and may still come; it is resumed and
+    ///   looked at again;
+    /// - it stands on its landing's jump: it is where the jump leads, for what follows;
+    /// - it is in the slot at an address `slot.maps` covers: it is moved through the map and
+    ///   the mark cleared; at one they do not cover, it is resumed and looked at again;
+    /// - anywhere else, or the thread no longer exists, or it has been marked for another
+    ///   record since (it took that trap outside the slot): the mark is cleared.
+    /// A thread that does not land in time costs the timeout and the slot. The calling thread
+    /// is not suspended: it has left, unless its flag is set (the call comes from code the
+    /// system ran on its way back from the handler), which fails at once. `signal_offset` is
+    /// not used.
     SHNG_API auto
         settle(const record &r, const slot_exit &slot, int signal_offset, const options &o) -> bool;
 
@@ -124,7 +143,9 @@ namespace shng::detail::bp {
     /// Installs the process-wide trap handler, once; later calls only report the first
     /// result's success. POSIX: sigaction(SIGTRAP) with SA_SIGINFO | SA_ONSTACK | SA_NODEFER,
     /// chaining to the action it replaced for every trap that is not a breakpoint hook's.
-    /// Fails with errc::not_supported where there is no handler for this OS
-    /// and architecture, or with the errno in os_code if the action cannot be installed.
+    /// Windows: AddVectoredExceptionHandler(1, ...), answering EXCEPTION_CONTINUE_SEARCH to
+    /// every exception that is not a breakpoint hook's trap, and the memory for the threads'
+    /// landings. Fails with errc::not_supported where there is no handler for this OS and
+    /// architecture, or with the OS error in os_code if the handler cannot be installed.
     SHNG_API auto ensure_handler() -> std::expected<void, error>;
 } // namespace shng::detail::bp

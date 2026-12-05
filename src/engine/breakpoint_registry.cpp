@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <expected>
+#include <optional>
 #include <thread>
 
 #include <safetyhook-ng/config.hpp>
@@ -20,6 +21,10 @@
 
 #ifdef SHNG_OS_WINDOWS
 #    include <windows.h>
+#    ifdef SHNG_DETAIL_BP_HANDLER
+#        include "engine/readable.hpp"
+#        include "os/windows/teb.hpp"
+#    endif
 #else
 #    include "policy/posix/signal_freeze.hpp"
 #endif
@@ -75,7 +80,10 @@ namespace shng::detail::bp {
 
         /// The calling thread's id; never 0.
         auto thread_id() -> std::uint32_t {
-#ifdef SHNG_OS_WINDOWS
+#if defined(SHNG_OS_WINDOWS) && defined(SHNG_DETAIL_BP_HANDLER)
+            // Not GetCurrentThreadId, which the handler would trap on if it were hooked.
+            return teb::thread_id();
+#elifdef SHNG_OS_WINDOWS
             return static_cast<std::uint32_t>(GetCurrentThreadId());
 #else
             return static_cast<std::uint32_t>(freeze::self());
@@ -102,11 +110,6 @@ namespace shng::detail::bp {
             std::atomic<const record *> leaving {nullptr};
         };
 
-        /// Threads that can be tracked at once. One beyond that runs its callback untracked:
-        /// inside_own_callback() does not see it, and the slot of a hook it resumes into is
-        /// leaked rather than freed.
-        constexpr std::size_t k_max_threads = 1024;
-
         constinit std::array<thread_state, k_max_threads> g_threads {};
 
         /// The calling thread's entry, or null if it has none.
@@ -122,7 +125,7 @@ namespace shng::detail::bp {
             return nullptr;
         }
 
-#ifdef SHNG_DETAIL_BP_HANDLER
+#if defined(SHNG_DETAIL_BP_HANDLER) && !defined(SHNG_OS_WINDOWS)
         /// The record settle() is settling and its slot, for the probe handler. At most one:
         /// settle() holds the freeze lock while it is set. `slot` is written only while `rec`
         /// is null and read only after a non-null `rec`.
@@ -137,7 +140,9 @@ namespace shng::detail::bp {
         /// Probe handlers that may be reading g_settling. A handler stores this and then loads
         /// `rec`; settle() stores `rec` and then loads this, so one of them sees the other.
         constinit std::atomic<std::uint32_t> g_probe_users {0};
+#endif
 
+#ifdef SHNG_DETAIL_BP_HANDLER
         /// Claims an entry for the calling thread: a free one, else one whose thread is gone.
         auto claim_state(std::uint32_t tid) -> thread_state * {
             for (std::size_t i = 0; i < k_max_threads; ++i) {
@@ -176,8 +181,12 @@ namespace shng::detail::bp {
                 : frame_ {.rec = &r, .prev = nullptr},
                   state_(own_or_claim_state()) {
                 if (state_ != nullptr) {
+#    ifndef SHNG_OS_WINDOWS
                     // Back in the handler, so the thread has left whatever it last left for.
+                    // Not so on Windows, where code that is not the handler's runs between its
+                    // return and the thread's resumption, and may trap in turn.
                     state_->leaving.store(nullptr);
+#    endif
                     frame_.prev = state_->top;
                     state_->top = &frame_;
                 }
@@ -289,6 +298,7 @@ namespace shng::detail::bp {
             t.leaving.compare_exchange_strong(expected, nullptr);
         }
 
+#    ifndef SHNG_OS_WINDOWS
         /// Probes every thread marked for `r` and waits for the marks to go. False at the
         /// deadline.
         auto ask_marked(const record &r, std::chrono::steady_clock::time_point deadline) -> bool {
@@ -329,7 +339,35 @@ namespace shng::detail::bp {
             }
             return true;
         }
+#    endif
     } // namespace
+
+#    ifndef SHNG_OS_WINDOWS
+    auto settle_marked(const record &r, const slot_exit &slot, int signal_offset, const options &o)
+        -> bool {
+        // One settling record and one probe signal at a time, under the freeze lock, and no
+        // freeze meanwhile, which would find its only free signal taken.
+        if (!open_probe(signal_offset)) {
+            return false;
+        }
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds {o.freeze_timeout_ms};
+        // The slot before the record: a probe handler that finds the record finds its slot.
+        g_settling.slot = slot;
+        g_settling.rec.store(&r);
+        const bool settled = ask_marked(r, deadline);
+        // No probe handler acts on `r` or reads `slot` after this: one that loaded the
+        // record before the store is still counted, and is waited for.
+        g_settling.rec.store(nullptr);
+        while (g_probe_users.load() != 0) {
+            std::this_thread::yield();
+        }
+        // Only now the signal: every probe was queued above, so discarding what is
+        // pending leaves none that could reach whatever takes the signal next.
+        close_probe();
+        return settled;
+    }
+#    endif
 #endif
 
     auto settle(const record                     &r,
@@ -340,45 +378,32 @@ namespace shng::detail::bp {
             return false;
         }
 #ifdef SHNG_DETAIL_BP_HANDLER
-        const std::uint32_t self   = thread_id();
-        bool                marked = false;
+        bool marked = false;
+        // Written on POSIX only.
+        // NOLINTNEXTLINE(misc-const-correctness)
         for (thread_state &t : g_threads) {
             if (t.leaving.load() != &r) {
                 continue;
             }
-            if (t.tid.load() == self) {
-                // The caller is here, not on its way out of a handler.
+#    ifndef SHNG_OS_WINDOWS
+            if (t.tid.load() == thread_id()) {
+                // The caller is here, not on its way out of a handler. On Windows it can be
+                // both, called by code the system runs on that way, which settle_marked()
+                // tells apart.
                 clear_mark(t, r);
-            } else {
-                marked = true;
+                continue;
             }
+#    endif
+            marked = true;
         }
         if (!marked) {
             return true;
         }
-        // One settling record and one probe signal at a time, and no freeze meanwhile, which
-        // would find its only free signal taken.
+        // One settle at a time, and none during a freeze.
         if (!freeze_lock_try_acquire(o.lock_timeout_ms)) {
             return false;
         }
-        bool settled = open_probe(signal_offset);
-        if (settled) {
-            const auto deadline =
-                std::chrono::steady_clock::now() + std::chrono::milliseconds {o.freeze_timeout_ms};
-            // The slot before the record: a probe handler that finds the record finds its slot.
-            g_settling.slot = slot;
-            g_settling.rec.store(&r);
-            settled = ask_marked(r, deadline);
-            // No probe handler acts on `r` or reads `slot` after this: one that loaded the
-            // record before the store is still counted, and is waited for.
-            g_settling.rec.store(nullptr);
-            while (g_probe_users.load() != 0) {
-                std::this_thread::yield();
-            }
-            // Only now the signal: every probe was queued above, so discarding what is
-            // pending leaves none that could reach whatever takes the signal next.
-            close_probe();
-        }
+        const bool settled = settle_marked(r, slot, signal_offset, o);
         freeze_lock_release();
         return settled;
 #else
@@ -439,7 +464,7 @@ namespace shng::detail::bp {
         r.active.fetch_sub(1);
     }
 
-#ifdef SHNG_DETAIL_BP_HANDLER
+#if defined(SHNG_DETAIL_BP_HANDLER) && !defined(SHNG_OS_WINDOWS)
     void answer_probe(std::uintptr_t ip, function_ref<void(std::uintptr_t)> move) {
         g_probe_users.fetch_add(1);
         const record *r = g_settling.rec.load();
@@ -465,6 +490,93 @@ namespace shng::detail::bp {
             }
         }
         g_probe_users.fetch_sub(1);
+    }
+#endif
+
+#ifdef SHNG_DETAIL_BP_HANDLER
+    auto own_thread() -> std::optional<tracked> {
+        const auto          tid   = thread_id();
+        const thread_state *t     = own_state(tid);
+        const bool          fresh = t == nullptr;
+        if (fresh) {
+            t = claim_state(tid);
+        }
+        if (t == nullptr) {
+            return std::nullopt;
+        }
+        return tracked {.index = static_cast<std::size_t>(t - g_threads.data()), .fresh = fresh};
+    }
+
+    auto marked_thread(std::size_t index, const record &r) -> std::uint32_t {
+        // Index is below k_max_threads, as own_thread() hands it out.
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+        const thread_state &t = g_threads[index];
+        return t.leaving.load() == &r ? t.tid.load() : 0;
+    }
+
+    void clear_mark(std::size_t index, const record &r) {
+        // Index is below k_max_threads, as own_thread() hands it out.
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+        clear_mark(g_threads[index], r);
+    }
+
+    namespace {
+        /// Whether a trap byte seen between the lookups `first` and `second`, neither of
+        /// which found an armed hook, was certainly not written by a breakpoint hook;
+        /// `before` and `after` are publications() around the two lookups. Anything short of
+        /// certain is retried: the thread takes the trap again.
+        auto foreign_trap(const found  &first,
+                          const found  &second,
+                          std::uint32_t before,
+                          std::uint32_t after) -> bool {
+            if (before != after || (before & 1U) != 0) {
+                // A hook entered the registry meanwhile and may have written the trap.
+                return false;
+            }
+            if (second.state == lookup::unarmed) {
+                // The same hook both times, as none was published in between. Its trap was
+                // not in memory at either lookup, and was not written and removed in between.
+                return first.state == lookup::unarmed && first.trap_writes == second.trap_writes &&
+                       (second.trap_writes & 1U) == 0;
+            }
+            // No hook at the address now. If there was none before the byte was read either,
+            // none wrote it; one that was there then may have, before it was removed.
+            return first.state != lookup::unarmed;
+        }
+    } // namespace
+
+    auto resolve(std::uintptr_t trap_address) -> resolution {
+        const std::uint32_t before = publications();
+        const found         first  = acquire(trap_address);
+        if (first.state == lookup::dispatch) {
+            return {.what = verdict::run, .rec = first.rec};
+        }
+#    ifdef SHNG_OS_WINDOWS
+        if (readable(trap_address, 1) == 0) {
+            // A breakpoint exception raised by software can carry any address, and reading an
+            // unmapped one would fault in here. No thread can resume at it either.
+            return {.what = verdict::pass};
+        }
+#    endif
+        if (!is_trap(trap_address)) {
+            // Never a hook's address: some other trap that only looks like a breakpoint from
+            // what the OS reports (x86: the two-byte `INT 3`). Otherwise stale: the hook was
+            // disabled or removed after this thread trapped, and the instruction is back.
+            return {.what = first.state == lookup::unknown ? verdict::pass : verdict::resume};
+        }
+        // A trap byte no armed hook owned at the first lookup. It may belong to a hook armed
+        // since, which the second lookup finds, because a hook is armed before its trap is
+        // written.
+        const found second = acquire(trap_address);
+        if (second.state == lookup::dispatch) {
+            return {.what = verdict::run, .rec = second.rec};
+        }
+        // Foreign: a trap nobody here wrote, which includes the program's own trap
+        // instruction under a hook that is not armed, and one written over such a hook's
+        // address. Otherwise the trap of a hook that is being enabled, disabled or created as
+        // this runs, or may be: taken again, by then it is dispatched, gone, or told apart.
+        const bool foreign = foreign_trap(first, second, before, publications());
+        return {.what = foreign ? verdict::pass : verdict::resume};
     }
 
     void begin_exit(record &r) {
