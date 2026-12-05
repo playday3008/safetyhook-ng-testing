@@ -14,6 +14,7 @@ namespace shng {
         import_slot,
         export_slot,
         call_site,
+        breakpoint,
     };
 
     namespace observer {

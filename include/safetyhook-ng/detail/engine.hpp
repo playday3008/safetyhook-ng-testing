@@ -140,6 +140,62 @@ namespace shng::detail {
                               const alloc::allocation &trampoline)
         -> std::expected<inline_plan, error>;
 
+    /// What a breakpoint hook needs at `target`, found by decoding alone, before anything is
+    /// allocated.
+    struct breakpoint_analysis {
+        std::uintptr_t target {};
+        /// The one instruction at `target`, which runs out of line in the slot.
+        decode::insn insn {};
+        /// Bytes of the trap written over the start of the instruction.
+        std::size_t trap_size {};
+        /// Where the slot must live so every pc-relative field in the copy reaches.
+        alloc::near_range slot_range {};
+        /// Upper bound on the slot, whatever address it ends up at.
+        std::size_t slot_size {};
+    };
+
+    /// Everything needed to write, enable and disable one software breakpoint, and to run the
+    /// hooked instruction out of line.
+    struct breakpoint_plan {
+        std::uintptr_t                trap_address {};
+        std::size_t                   trap_size {};
+        std::array<std::uint8_t, 4>   trap {};
+        std::array<std::uint8_t, 4>   original {};
+        std::array<std::uint8_t, 128> slot {};
+        std::size_t                   slot_size {};
+        /// Where a resumed thread enters the slot; bit 0 is set for a Thumb target.
+        std::uintptr_t slot_entry {};
+        /// `target + length`, where the slot's way back continues.
+        std::uintptr_t resume {};
+        /// Address of the trap that ends the slot when no branch reaches `resume`, 0 when the
+        /// slot ends in a branch.
+        std::uintptr_t return_trap {};
+        /// Every instruction boundary in the slot -> the original address a thread stopped there
+        /// resumes at: the target for the copy, `resume` for the way back.
+        std::array<threads::ip_map, 16> back_maps {};
+        std::uint8_t                    back_count {};
+        /// The instruction leaves an address inside the slot behind (x86: a call that is not
+        /// relative, whose return address is the slot's), so the slot must outlive the hook.
+        bool slot_pinned {};
+    };
+
+    /// Decodes the instruction at `target`. Fails with errc::invalid_argument for a null target,
+    /// errc::failed_to_query if it is unreadable, the decoder's error, and
+    /// errc::ip_relative_out_of_range on x64 when no address is in reach of a rip-relative
+    /// operand. Architectures without a breakpoint planner fail with errc::not_supported.
+    SHNG_API auto analyze_breakpoint(std::uintptr_t target)
+        -> std::expected<breakpoint_analysis, error>;
+
+    /// Lays out the slot at `slot.exec`: the instruction relocated alone, then the way back to
+    /// `target + length`. x86/x64: `JMP rel32`, else on x64 the 14-byte `FF 25` form; the trap is
+    /// `INT3` over the first byte. A relative call is not copied: the slot pushes
+    /// `target + length` and jumps to the callee (x86 `PUSH imm32`, x64 `PUSH [rip + literal]`,
+    /// then `JMP`), so the callee returns to the original code and no slot address is ever on
+    /// a stack. Reads the original bytes at the target; writes nothing.
+    /// Fails with the relocator's errors, and errc::not_enough_space if the slot is too small.
+    SHNG_API auto plan_breakpoint(const breakpoint_analysis &a, const alloc::allocation &slot)
+        -> std::expected<breakpoint_plan, error>;
+
     /// Makes `e` the reported error of `total` and appends one attempt for `form`; attempts past
     /// the fourth are dropped but still replace the reported error.
     inline void record_attempt(error &total, jump_form form, const error &e) {

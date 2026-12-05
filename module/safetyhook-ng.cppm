@@ -38,6 +38,8 @@ export namespace shng {
 } // namespace shng
 
 export namespace shng {
+    using shng::breakpoint_hook;
+    using shng::breakpoint_kind;
     using shng::context;
     using shng::hook_mid;
     using shng::mid_fn;

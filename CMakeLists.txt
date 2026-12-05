@@ -64,6 +64,7 @@ set(SHNG_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/decode/capstone.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/alloc.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/block_heap.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/breakpoint_engine.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/call_site_engine.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/error.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/freeze_lock.cpp"
@@ -75,6 +76,7 @@ set(SHNG_SOURCES
 )
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$")
     list(APPEND SHNG_SOURCES
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/x86/breakpoint.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/x86/jumps.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/x86/relocate.cpp"
     )

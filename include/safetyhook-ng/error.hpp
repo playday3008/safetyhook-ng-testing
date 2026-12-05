@@ -24,6 +24,8 @@ namespace shng {
         invalid_argument,
         not_enabled,
         already_enabled,
+        /// The OS or CPU cannot provide what was asked for, such as a hardware breakpoint.
+        not_supported,
     };
 
     /// Defined in policy/patch.hpp.

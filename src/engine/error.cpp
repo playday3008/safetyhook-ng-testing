@@ -34,6 +34,8 @@ namespace shng {
                 return "not_enabled";
             case errc::already_enabled:
                 return "already_enabled";
+            case errc::not_supported:
+                return "not_supported";
         }
         return "unknown";
     }
