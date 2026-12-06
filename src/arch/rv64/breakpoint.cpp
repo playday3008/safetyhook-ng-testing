@@ -222,8 +222,11 @@ namespace shng::detail::rv64 {
     auto plan_breakpoint(const breakpoint_analysis &a, const alloc::allocation &slot)
         -> std::expected<breakpoint_plan, error> {
         const decode::insn &i = a.insn;
+        // A 32-bit instruction's slot is all 32-bit code, which a core without the C extension
+        // runs only 4-byte aligned; a compressed copy proves the extension is there.
+        const std::size_t align = i.length == k_insn_size ? k_insn_size : k_c_insn_size;
         if (a.target == 0 || (i.length != k_insn_size && i.length != k_c_insn_size) ||
-            slot.exec == 0 || slot.exec % k_c_insn_size != 0) {
+            slot.exec == 0 || slot.exec % align != 0) {
             return make_error(errc::invalid_argument, a.target);
         }
         if (slot.size < k_slot_max) {

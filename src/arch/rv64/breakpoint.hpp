@@ -65,7 +65,8 @@ namespace shng::detail::rv64 {
         -> std::expected<breakpoint_analysis, error>;
 
     /// Lays out the slot at `slot.exec` (see detail::plan_breakpoint). Reads nothing: the
-    /// original bytes are the analysis' instruction.
+    /// original bytes are the analysis' instruction. Fails with errc::invalid_argument for a slot
+    /// that is not 4-byte aligned under a 32-bit instruction (2-byte under a compressed one).
     auto plan_breakpoint(const breakpoint_analysis &a, const alloc::allocation &slot)
         -> std::expected<breakpoint_plan, error>;
 } // namespace shng::detail::rv64

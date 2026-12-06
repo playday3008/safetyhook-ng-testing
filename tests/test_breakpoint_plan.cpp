@@ -631,6 +631,7 @@ namespace {
 
 #    include <array>
 #    include <span>
+#    include <utility>
 
 #    include <catch2/catch_test_macros.hpp>
 
@@ -665,6 +666,11 @@ namespace {
         constexpr std::uint32_t k_addi_16    = 0x0105'0513U; // addi a0, a0, 0x10
         constexpr std::uint32_t k_beq_800    = 0x00B5'00E3U; // beq a0, a1, .+0x800
         constexpr std::uint32_t k_c_beqz_40  = 0xC121U;      // c.beqz a0, .+0x40
+        constexpr std::uint32_t k_c_bnez_40  = 0xE121U;      // c.bnez a0, .+0x40
+        constexpr std::uint32_t k_blt_800    = 0x00B5'40E3U; // blt a0, a1, .+0x800
+        constexpr std::uint32_t k_bge_800    = 0x00B5'50E3U; // bge a0, a1, .+0x800
+        constexpr std::uint32_t k_bltu_800   = 0x00B5'60E3U; // bltu a0, a1, .+0x800
+        constexpr std::uint32_t k_bgeu_800   = 0x00B5'70E3U; // bgeu a0, a1, .+0x800
         constexpr std::uint32_t k_jal_ra_800 = 0x0010'00EFU; // jal ra, .+0x800
         constexpr std::uint32_t k_jal_t0_800 = 0x0010'02EFU; // jal t0, .+0x800
         constexpr std::uint32_t k_j_800      = 0x0010'006FU; // jal zero, .+0x800
@@ -789,6 +795,28 @@ namespace {
             odd.address += 1;
             CHECK(rv64::analyze_breakpoint(odd, nullptr).error().code ==
                   shng::errc::invalid_argument);
+        }
+
+        TEST_CASE("rv64 slot for a 32-bit instruction must be 4-byte aligned", "[breakpoint]") {
+            // Its padding and way back are 32-bit, which a core without the C extension
+            // cannot run at 2 mod 4.
+            const decode::insn following = decode_word(k_nop, k_src + 4);
+            const auto a = rv64::analyze_breakpoint(decode_word(k_addiw, k_src), &following);
+            REQUIRE(a.has_value());
+            const auto at = k_far + 2;
+            const auto p  = rv64::plan_breakpoint(
+                *a,
+                shng::alloc::allocation {.exec = at, .write = at, .size = a->slot_size});
+            REQUIRE_FALSE(p.has_value());
+            CHECK(p.error().code == shng::errc::invalid_argument);
+            // A compressed instruction's copy may start there.
+            const decode::insn next = decode_word(k_nop, k_src + 2);
+            const auto         c    = rv64::analyze_breakpoint(decode_word(k_c_addi, k_src), &next);
+            REQUIRE(c.has_value());
+            CHECK(rv64::plan_breakpoint(
+                      *c,
+                      shng::alloc::allocation {.exec = at, .write = at, .size = c->slot_size})
+                      .has_value());
         }
 
         TEST_CASE("rv64 trap is C.EBREAK over a compressed instruction", "[breakpoint]") {
@@ -952,6 +980,29 @@ namespace {
                     CHECK(((w >> 20) & 0x1FU) == 0U);
                     CHECK(slot_insn(p, 4).target == k_src + 0x40);
                     CHECK(slot_insn(p, 8).target == k_src + 2);
+                }
+                {
+                    // c.bnez a0 is widened to bne a0, zero; inverted to beq.
+                    const auto [a, p]     = plan(k_c_bnez_40, k_mid);
+                    const std::uint32_t w = word(p, 0);
+                    CHECK(((w >> 12) & 7U) == 0U);
+                    CHECK(((w >> 15) & 0x1FU) == 10U);
+                    CHECK(((w >> 20) & 0x1FU) == 0U);
+                    CHECK(slot_insn(p, 4).target == k_src + 0x40);
+                    CHECK(slot_insn(p, 8).target == k_src + 2);
+                }
+                // BLT <-> BGE and BLTU <-> BGEU, over the JAL and over the trap.
+                for (const auto &[w, inverse] : {std::pair {k_blt_800, 5U},
+                                                 std::pair {k_bge_800, 4U},
+                                                 std::pair {k_bltu_800, 7U},
+                                                 std::pair {k_bgeu_800, 6U}}) {
+                    for (const std::uintptr_t slot_at : {k_mid, k_far}) {
+                        const auto [a, p]     = plan(w, slot_at);
+                        const std::uint32_t c = word(p, 0);
+                        CHECK(((c >> 12) & 7U) == inverse);
+                        CHECK(((c >> 15) & 0x1FU) == 10U);
+                        CHECK(((c >> 20) & 0x1FU) == 11U);
+                    }
                 }
             }
             SECTION("JAL with a link: the link from a literal, then the callee") {
