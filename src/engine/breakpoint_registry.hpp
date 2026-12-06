@@ -144,7 +144,8 @@ namespace shng::detail::bp {
     ///
     /// Decided from the calling thread's own tracking entry first, which begin_exit() filled
     /// from the record whose slot it left the handler for: a thread gets into a slot only that
-    /// way, and this reads neither the record nor the slot. Neither may still exist: once the
+    /// way, and this reads neither the record nor the slot. Taking one clears both, which the
+    /// thread's next way into a slot fills again. Neither may still exist: once the
     /// thread is in this handler, a probe it answers here finds it outside the slot, and the
     /// slot may be freed under the handler. Only for a thread with no entry (more than
     /// k_max_threads tracked; the record is then marked untracked and its slot never freed)

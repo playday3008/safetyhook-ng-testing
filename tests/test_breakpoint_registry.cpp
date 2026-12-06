@@ -1192,6 +1192,31 @@ TEST_CASE("a return trap's destination is read only for a thread with no entry",
     CHECK(seen == 0x1234'5678);
 }
 
+TEST_CASE("a thread's exit traps are forgotten once one is taken", "[breakpoint]") {
+    // Plain code at both addresses, so return_literal() finds nothing there either.
+    auto code = shng::test::make_code(k_target);
+    REQUIRE(code.address() != 0);
+    bp::record rec {};
+    rec.resume        = 0x1000;
+    rec.return_trap   = code.address();
+    rec.branch_target = 0x2000;
+    rec.branch_trap   = code.address() + 4;
+    std::uintptr_t first  = 0;
+    std::uintptr_t again  = 0;
+    std::uintptr_t branch = 0;
+    std::thread    t {[&] {
+        REQUIRE(bp::keep_exit_traps(rec));
+        first  = bp::return_destination(rec.return_trap);
+        again  = bp::return_destination(rec.return_trap);
+        branch = bp::return_destination(rec.branch_trap);
+    }};
+    t.join();
+    CHECK(first == 0x1000);
+    // A foreign trap at a freed slot's address later is not redirected.
+    CHECK(again == 0);
+    CHECK(branch == 0);
+}
+
 TEST_CASE("a return trap resumes from the thread's own entry, not the slot", "[breakpoint]") {
     auto target = shng::test::make_code(k_target);
     REQUIRE(target.address() != 0);

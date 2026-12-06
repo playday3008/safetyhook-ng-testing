@@ -731,10 +731,18 @@ namespace shng::detail::bp {
     }
 
     auto return_destination(std::uintptr_t trap) -> std::uintptr_t {
-        if (const thread_state *t = own_state(thread_id()); t != nullptr) {
+        if (thread_state *t = own_state(thread_id()); t != nullptr) {
             for (const auto &x : t->exits) {
                 if (x.at.load() == trap) {
-                    return x.to.load();
+                    const std::uintptr_t to = x.to.load();
+                    // A pass through a slot leaves by one exit, and begin_exit() refills both
+                    // for the next; kept, they could redirect a foreign trap written later
+                    // where the freed slot was.
+                    for (auto &y : t->exits) {
+                        y.at.store(0);
+                        y.to.store(0);
+                    }
+                    return to;
                 }
             }
         }
