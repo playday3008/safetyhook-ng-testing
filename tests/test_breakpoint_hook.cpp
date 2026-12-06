@@ -62,6 +62,7 @@
 #endif
 #include "support/arm32_harness.hpp"
 #include "support/code_buffer.hpp"
+#include "support/counting_heap.hpp"
 
 namespace {
     using namespace shng;
@@ -2699,6 +2700,78 @@ TEST_CASE("reset from inside the callback leaks instead of deadlocking", "[break
     REQUIRE(again.has_value());
     CHECK(entry<int_fn>(code)(7) == 8);
     CHECK(g_hits == 1);
+}
+
+namespace {
+    /// reset() from inside the hook's own callback under default_policies, which freezes, with
+    /// another thread calling the target meanwhile: the call that resets returns, the other
+    /// thread keeps running the restored code, and only the slot the resetting thread resumed
+    /// through is leaked.
+    void reset_from_callback_while_another_runs(breakpoint_kind kind) {
+        using P                     = with_alloc<default_policies, counting_alloc>;
+        counting_alloc::outstanding = 0;
+        auto code                   = test::make_code(k_plus1);
+        REQUIRE(code.address() != 0);
+
+        std::optional<breakpoint_hook<P>> hook;
+        std::atomic<bool>                 reset_now {false};
+        std::atomic<int>                  calls {0};
+        auto h = breakpoint_hook<P>::create(at(code, k_add_at),
+                                            [&](context &) {
+                                                calls.fetch_add(1);
+                                                if (reset_now.exchange(false)) {
+                                                    hook->reset();
+                                                }
+                                            },
+                                            {},
+                                            kind);
+        REQUIRE(h.has_value());
+        hook.emplace(std::move(*h));
+
+        std::atomic<bool> stop {false};
+        std::atomic<bool> wrong {false};
+        std::thread       spinner {[&] {
+            for (int i = 0; !stop.load(); ++i) {
+                if (entry<int_fn>(code)(i) != i + 1) {
+                    wrong.store(true);
+                }
+            }
+        }};
+        while (calls.load() == 0) {
+            std::this_thread::yield();
+        }
+        reset_now.store(true);
+        CHECK(entry<int_fn>(code)(1) == 2);
+        while (static_cast<bool>(*hook)) {
+            std::this_thread::yield();
+        }
+        const int after = calls.load();
+        std::this_thread::sleep_for(std::chrono::milliseconds {20});
+        stop.store(true);
+        spinner.join();
+        CHECK_FALSE(wrong.load());
+        CHECK(calls.load() == after);
+        CHECK(std::memcmp(code_at(code), k_plus1.data(), k_plus1.size()) == 0);
+        // The slot of the thread that reset from its callback is leaked, not freed under it.
+        CHECK(counting_alloc::outstanding.load() == 1);
+    }
+} // namespace
+
+TEST_CASE("reset from the callback with default policies while another thread calls the target",
+          "[breakpoint]") {
+    reset_from_callback_while_another_runs(breakpoint_kind::software);
+}
+
+TEST_CASE("reset from a hardware callback with default policies while another thread calls the "
+          "target",
+          "[breakpoint][hardware]") {
+    require_hardware();
+#ifdef SHNG_OS_WINDOWS
+    // The freeze in disable() meets the other thread inside Wine's handling of a hit, where it
+    // never answers Get/SetThreadContext: the documented Wine hang.
+    SKIP("a hardware disable while another thread hits the hook hangs under Wine");
+#endif
+    reset_from_callback_while_another_runs(breakpoint_kind::hardware);
 }
 
 TEST_CASE("observer sees the trap bytes with patch_kind::breakpoint", "[breakpoint]") {
@@ -5486,3 +5559,41 @@ TEST_CASE("a toggled hardware hook's own trap never reaches a later handler",
     CHECK(previous::single_steps.load() == steps);
 }
 #endif
+
+TEST_CASE("breakpoint hooks free their record and callable box", "[.isolated_bp]") {
+    using test::counting_heap;
+    REQUIRE(set_heap(counting_heap::make()).has_value());
+    const auto outstanding = [] {
+        return counting_heap::allocations.load() - counting_heap::deallocations.load();
+    };
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    // The first hook installs the handler, which may keep what it allocates for good.
+    {
+        auto h = breakpoint_hook<none_policies>::create(at(code, k_add_at), &count_hit);
+        REQUIRE(h.has_value());
+    }
+    const auto baseline = outstanding();
+
+    int count = 0;
+    for (int round = 0; round < 3; ++round) {
+        {
+            auto h = breakpoint_hook<none_policies>::create(at(code, k_add_at), &count_hit);
+            REQUIRE(h.has_value());
+            CHECK(outstanding() == baseline + 1);
+            CHECK(entry<int_fn>(code)(1) == 2);
+        }
+        CHECK(outstanding() == baseline);
+        {
+            auto h = breakpoint_hook<none_policies>::create(at(code, k_add_at),
+                                                            [&count](context &) { ++count; });
+            REQUIRE(h.has_value());
+            CHECK(outstanding() == baseline + 2);
+            CHECK(entry<int_fn>(code)(1) == 2);
+            h->reset();
+            CHECK(outstanding() == baseline);
+        }
+    }
+    CHECK(count == 3);
+    CHECK(outstanding() == baseline);
+}

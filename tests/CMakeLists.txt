@@ -59,6 +59,8 @@ if((CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64
     # Every breakpoint hook test in one process, sharing one trap handler and registry, so
     # `ctest -R breakpoint` selects all of them.
     add_test(NAME breakpoint.hooks COMMAND safetyhook-ng.tests "[breakpoint]")
+    # set_heap is once-only per process.
+    add_test(NAME isolated.breakpoint_hook_box COMMAND safetyhook-ng.tests "[isolated_bp]")
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|armv[0-9]+[a-z]*)$")
         # The same with every hooked code buffer in Thumb state; without the variable they are
         # A32.
@@ -172,7 +174,7 @@ foreach(shng_test IN ITEMS
     breakpoint.hooks breakpoint.hooks.thumb threads.linux threads.freebsd
     got.full_relro
     isolated.set_heap isolated.set_heap_after_use isolated.alloc_free_no_heap
-    isolated.decoder_heap isolated.vtable_block isolated.mid_hook_box
+    isolated.decoder_heap isolated.vtable_block isolated.mid_hook_box isolated.breakpoint_hook_box
     shared.isolated.alloc_free_no_heap shared.isolated.vtable_block shared.isolated.mid_hook_box
     noexcept_consumer module_consumer shared_consumer)
     if(TEST ${shng_test})
