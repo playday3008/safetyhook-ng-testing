@@ -110,7 +110,14 @@ set_target_properties(safetyhook-ng.tests PROPERTIES
 # not executed during the build.
 list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")
 include(Catch)
-catch_discover_tests(safetyhook-ng.tests DISCOVERY_MODE PRE_TEST)
+# A hung test fails after its TIMEOUT instead of stalling the run. The limits are an order of
+# magnitude above the slowest emulated runs (qemu-user, TCG VMs), so slow emulation alone never
+# trips them; the multi-case aggregates below get the larger one.
+set(SHNG_TEST_TIMEOUT 600)
+set(SHNG_AGGREGATE_TEST_TIMEOUT 1200)
+catch_discover_tests(safetyhook-ng.tests DISCOVERY_MODE PRE_TEST
+    PROPERTIES TIMEOUT ${SHNG_TEST_TIMEOUT}
+)
 
 # set_heap is once-only per process, so each of these runs in a fresh process.
 add_test(NAME isolated.set_heap COMMAND safetyhook-ng.tests "[isolated]")
@@ -158,3 +165,21 @@ if(SHNG_BUILD_MODULE)
     )
     add_test(NAME module_consumer COMMAND safetyhook-ng.module-consumer)
 endif()
+
+# Every add_test above and in the per-OS files: the aggregates that run a whole tag in one
+# process get the long limit, the rest of them the per-case one.
+foreach(shng_test IN ITEMS
+    breakpoint.hooks breakpoint.hooks.thumb threads.linux threads.freebsd
+    got.full_relro
+    isolated.set_heap isolated.set_heap_after_use isolated.alloc_free_no_heap
+    isolated.decoder_heap isolated.vtable_block isolated.mid_hook_box
+    shared.isolated.alloc_free_no_heap shared.isolated.vtable_block shared.isolated.mid_hook_box
+    noexcept_consumer module_consumer shared_consumer)
+    if(TEST ${shng_test})
+        if(shng_test MATCHES "^(breakpoint|threads)")
+            set_tests_properties(${shng_test} PROPERTIES TIMEOUT ${SHNG_AGGREGATE_TEST_TIMEOUT})
+        else()
+            set_tests_properties(${shng_test} PROPERTIES TIMEOUT ${SHNG_TEST_TIMEOUT})
+        endif()
+    endif()
+endforeach()

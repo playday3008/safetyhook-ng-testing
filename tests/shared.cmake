@@ -27,7 +27,9 @@ if(WIN32)
         add_dependencies(safetyhook-ng.tests-shared safetyhook-ng.trap_unload)
     endif()
 endif()
-catch_discover_tests(safetyhook-ng.tests-shared DISCOVERY_MODE PRE_TEST TEST_PREFIX "shared.")
+catch_discover_tests(safetyhook-ng.tests-shared DISCOVERY_MODE PRE_TEST TEST_PREFIX "shared."
+    PROPERTIES TIMEOUT ${SHNG_TEST_TIMEOUT}
+)
 
 add_test(NAME shared.isolated.alloc_free_no_heap COMMAND safetyhook-ng.tests-shared "[isolated_alloc]")
 add_test(NAME shared.isolated.vtable_block COMMAND safetyhook-ng.tests-shared "[isolated_vmt]")
