@@ -121,15 +121,6 @@ namespace {
         }
     };
 
-    struct counting_destination {
-        static inline int reached = 0;
-
-        static auto fn() -> int {
-            ++reached;
-            return 7;
-        }
-    };
-
     struct recording_observer {
         static inline int                       patches {};
         static inline int                       unpatches {};
@@ -271,6 +262,17 @@ TEST_CASE("enable failure is reported once and not as a form attempt", "[inline]
 }
 
 #if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+namespace {
+    struct counting_destination {
+        static inline int reached = 0;
+
+        static auto fn() -> int {
+            ++reached;
+            return 7;
+        }
+    };
+} // namespace
+
 TEST_CASE("hot patch over CC padding", "[inline]") {
     using hook_t = inline_hook<int(), patched<patch::hot_patch_first>>;
     constexpr std::array<std::uint8_t, 12>
