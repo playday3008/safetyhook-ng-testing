@@ -120,9 +120,14 @@ namespace shng::detail::bp {
         /// Frees slot `n` from `address`, which it remembers first, so that no hit of a thread
         /// that still has it goes unrecognised in between.
         void retire(unsigned n, std::uintptr_t address) {
-            dr_slot          &slot = g_slots.at(n);
-            const std::size_t at   = slot.retired_next.fetch_add(1) % k_retired;
-            slot.retired.at(at).store(address);
+            dr_slot &slot = g_slots.at(n);
+            // Already remembered: taking another entry would evict another owner's address.
+            if (std::ranges::none_of(slot.retired, [address](const auto &r) -> bool {
+                    return r.load() == address;
+                })) {
+                const std::size_t at = slot.retired_next.fetch_add(1) % k_retired;
+                slot.retired.at(at).store(address);
+            }
             slot.address.store(0);
         }
 

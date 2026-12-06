@@ -1040,6 +1040,38 @@ TEST_CASE("a debug register hit is the library's only in its own register at its
     CHECK(bp::is_own_dr_hit(address, dr_context(n, address, hit)));
 }
 
+TEST_CASE("a hook toggled many times through a register keeps an earlier owner's left-over",
+          "[breakpoint][hardware]") {
+    // Addresses of its own: a slot's freed addresses are process-wide and outlive the test, and
+    // the other cases take g_never_run's for somebody else's.
+    alignas(16) static const std::array<std::uint8_t, 32> never_run {};
+    const auto address = reinterpret_cast<std::uintptr_t>(never_run.data());
+    const auto other   = reinterpret_cast<std::uintptr_t>(&never_run.back());
+    unsigned   n       = 4;
+    {
+        armed_record a {address};
+        if (!a.armed) {
+            SKIP("hardware breakpoints cannot be armed here");
+        }
+        n = a.slot();
+        REQUIRE(n < 4);
+    }
+    // More toggles than the register remembers addresses.
+    armed_record b {other};
+    REQUIRE(b.armed);
+    if (b.slot() != n) {
+        SKIP("the second hook was given another debug register");
+    }
+    for (int i = 0; i < 10; ++i) {
+        b.disarm();
+        b.armed = bp::hw_arm(b.rec, {}).has_value();
+        REQUIRE(b.armed);
+        b.rec.armed.store(true);
+        REQUIRE(b.slot() == n);
+    }
+    CHECK(bp::is_own_dr_hit(address, dr_context(n, address, dr_reg {1} << n)));
+}
+
 TEST_CASE("the handler's debug register sync leaves somebody else's registers alone",
           "[breakpoint][hardware]") {
     const auto   address = reinterpret_cast<std::uintptr_t>(g_never_run.data());
