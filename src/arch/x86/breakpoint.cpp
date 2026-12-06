@@ -253,11 +253,16 @@ namespace shng::detail::x86 {
         p.slot_size   = off;
         p.slot_pinned = call == call_form::other;
 
+        // The relocator's maps plus the jump back's.
+        if (rel->back_count + std::size_t {1} > p.back_maps.size()) {
+            return make_error(errc::not_enough_space, slot.exec);
+        }
         for (const auto &m : std::span {rel->back_maps}.first(rel->back_count)) {
-            // Index bounded by the capacity guard below.
+            // Index bounded by the capacity guard above.
             // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             p.back_maps[p.back_count++] = m;
         }
+        // Index bounded by the capacity guard above.
         // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
         p.back_maps[p.back_count++] = threads::ip_map {.from = jump_back, .to = p.resume};
         return p;
