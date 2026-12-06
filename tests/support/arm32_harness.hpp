@@ -286,8 +286,12 @@ namespace shng::test::arm32_harness {
         static inline bool          stub_d32 {};
         static inline std::uint32_t seen_sp {};
         static inline std::uint32_t seen_pc {};
+        static inline std::uint32_t seen_fpscr {};
         /// Assigned to ctx.pc when nonzero.
         static inline std::uint32_t redirect {};
+        /// The bits of fpscr the context carries in; the rest are not compared. All of them
+        /// unless a test that knows its kernel loses some says otherwise after reset().
+        static inline std::uint32_t fpscr_in_mask {~std::uint32_t {0}};
 
         static void mismatch(int field) {
             if (mismatches++ == 0) {
@@ -324,14 +328,15 @@ namespace shng::test::arm32_harness {
             if (((ctx.cpsr & k_t_bit) != 0) != thumb) {
                 mismatch(50);
             }
-            if (ctx.fpscr != in.fpscr) {
+            if ((ctx.fpscr & fpscr_in_mask) != (in.fpscr & fpscr_in_mask)) {
                 mismatch(51);
             }
             if (ctx.ip != ctx.r12 || ctx.sp != ctx.r13 || ctx.lr != ctx.r14 || ctx.pc != ctx.r15) {
                 mismatch(52);
             }
-            seen_sp = ctx.sp;
-            seen_pc = ctx.pc;
+            seen_sp    = ctx.sp;
+            seen_pc    = ctx.pc;
+            seen_fpscr = ctx.fpscr;
 
             for (std::size_t n = 0; n < 16; ++n) {
                 if (loaded(n)) {
@@ -372,7 +377,9 @@ namespace shng::test::arm32_harness {
             stub_d32       = d32;
             seen_sp        = 0;
             seen_pc        = 0;
+            seen_fpscr     = 0;
             redirect       = to;
+            fpscr_in_mask  = ~std::uint32_t {0};
         }
     };
 

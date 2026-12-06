@@ -5,6 +5,8 @@
 
 #include <ucontext.h>
 
+#include <safetyhook-ng/config.hpp>
+
 /// What the POSIX trap handler needs from each OS and architecture.
 namespace shng::detail::bp {
     /// The address of the trap instruction if the signal `info` describes can be a software
@@ -13,4 +15,18 @@ namespace shng::detail::bp {
     /// registry to say. On ARM32 bit 0 is set when the trap was taken in Thumb state
     /// (trap_code() clears it).
     auto trap_address(const siginfo_t &info, const ucontext_t &uc) -> std::uintptr_t;
+
+#if defined(SHNG_OS_FREEBSD) && defined(SHNG_ARCH_ARM32)
+    /// Whether this 32-bit process runs under an arm64 kernel's freebsd32 layer rather than a
+    /// native arm kernel. Read from the system on the first call; async-signal-safe after it.
+    auto under_freebsd32() -> bool;
+#endif
+
+#if defined(SHNG_OS_FREEBSD) && (defined(SHNG_ARCH_ARM32) || defined(SHNG_ARCH_RV64))
+    /// Makes the live registers that FreeBSD's sigreturn takes from the thread rather than from
+    /// the frame match `uc`, the context the handler returns: under freebsd32 the APSR flags,
+    /// which set_mcontext32 compares with the frame's; on RV64 the FP registers, which sigreturn
+    /// does not load. The last thing a handler that may return a changed context does.
+    void sync_live_registers(const ucontext_t &uc);
+#endif
 } // namespace shng::detail::bp

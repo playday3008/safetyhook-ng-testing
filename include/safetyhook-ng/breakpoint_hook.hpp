@@ -77,13 +77,19 @@ namespace shng {
     ///   the kernel delivers as SIGTRAP with TRAP_BRKPT (SI_KERNEL while the process has
     ///   uprobes) and the pc on the trap; the same rules apply to every EBREAK and C.EBREAK
     ///   (`__builtin_trap` is one) as to `INT3` above.
+    /// - On FreeBSD the traps are the same instructions, and the same rules apply. The kernel
+    ///   delivers `INT3`, `BRK` and `EBREAK` as SIGTRAP with TRAP_BRKPT (x86 with the address
+    ///   after the `INT3`, ARM64 and RV64 with the pc on the trap) and a `UDF` as SIGILL with the
+    ///   pc on it, with ILL_ILLOPC from an arm kernel and ILL_ILLTRP from an arm64 kernel running
+    ///   the process through freebsd32. A process cannot queue itself a signal with these codes
+    ///   (sigqueue always reports SI_QUEUE).
     ///
     /// ARM64 slots. The slot is allocated within `B` reach of the target (and of a hooked
     /// branch's target) if the allocation policy finds memory there, and anywhere otherwise
     /// (an S/D/Q literal load only within reach of its literal). Within reach it ends in
     /// `B target + 4`; beyond reach it ends in a return trap, a second `BRK` (`#0x5349` on
-    /// Linux) whose handler sets pc to target + 4, at the cost of a second kernel round trip
-    /// per hit. Nothing is clobbered either way. A hooked branch is re-encoded to its target:
+    /// Linux and FreeBSD) whose handler sets pc to target + 4, at the cost of a second kernel round
+    /// trip per hit. Nothing is clobbered either way. A hooked branch is re-encoded to its target:
     /// directly, as its inverse over a `B`, or beyond reach as a trap of the same kind; a
     /// hooked `BL` is not copied but emulated (x30 is loaded with target + 4 and the callee is
     /// branched or trapped to), so the callee returns to the original code and no slot address
@@ -177,8 +183,8 @@ namespace shng {
     /// mid-hook callback does. It may itself run code that holds a breakpoint hook. On x86 it
     /// sees the general-purpose registers, flags and xmm0-xmm15 (xmm0-xmm7 on x86); the rest of
     /// the FPU state is whatever the callback leaves, restored by the kernel on return. On ARM64
-    /// it sees x0-x30, sp (not written back), nzcv, fpsr, fpcr and q0-q31; on Linux the SVE
-    /// bits above 128 of each Z register come back as they were. On ARM32 it sees r0-r12, sp
+    /// it sees x0-x30, sp (not written back), nzcv, fpsr, fpcr and q0-q31; on Linux and FreeBSD the
+    /// SVE bits above 128 of each Z register come back as they were. On ARM32 it sees r0-r12, sp
     /// (not written back), lr, pc, cpsr (N, Z, C, V, Q, GE and T), fpscr and d0-d31, d16-d31
     /// only on a CPU with 32 D registers. On RV64 it sees x1-x31 (sp
     /// not written back; gp and tp written back like the rest), f0-f31 as 64-bit values and
@@ -186,6 +192,26 @@ namespace shng {
     /// branch trap) traps again with the gp and tp the callback left, and the handler needs the
     /// thread's own (its thread-local data hangs off tp), so a callback that changes them must
     /// also set pc away from the slot.
+    ///
+    /// On FreeBSD the kernel's sigreturn narrows what a callback can change:
+    /// - x86: only the flags a process may set (PSL_USERCHANGE: the arithmetic flags, TF, DF,
+    ///   NT, RF, AC and ID) are written back; the kernel would refuse any other change.
+    /// - RV64: tp is never restored, so a write to it has no effect. f0-f31 and fcsr of a thread
+    ///   that has not used the FPU yet read as zero; what the callback leaves in them is the
+    ///   thread's from then on, and its FPU counts as started. FreeBSD's sigreturn does not load
+    ///   the FP registers from the frame, so the handler loads them itself just before it
+    ///   returns.
+    /// - ARM32 in a 32-bit process under an arm64 kernel (freebsd32): a thread resumes in Thumb
+    ///   state through a one-instruction A32 stub that pops its pc from just below its sp, as for
+    ///   threads::freebsd_signal_stop, and the handler sets the live APSR flags to the ones it
+    ///   resumes with before it returns, because sigreturn compares the two. The kernel's own
+    ///   fpscr conversion is broken (releng/15.1): the callback sees only the control bits of
+    ///   fpscr (N, Z, C, V, QC and the cumulative exception flags do not hold the thread's
+    ///   status: they read as zero, or as AArch64-only FPCR bits the kernel left there), and on
+    ///   resume AHP, DN, FZ and RMode are cleared whatever the callback left. So every hit resets
+    ///   the thread's rounding mode and flush-to-zero, and a hook between a `VCMP` and the
+    ///   `VMRS APSR_nzcv, FPSCR` that reads its result changes that result. A native arm kernel
+    ///   has none of these limits.
     ///
     /// At most one breakpoint hook exists per target address, enabled or not, and at most 256
     /// software breakpoint hooks per process.
@@ -202,14 +228,15 @@ namespace shng {
     /// The probe signal is taken for the duration of that wait only, and only when some other
     /// thread has to be asked, by the rule of the freezing thread policies: the first
     /// real-time signal in [SIGRTMIN + Offset, SIGRTMAX] whose action is SIG_DFL, with Offset
-    /// that of `Policies::threads` if it is threads::linux_signal_stop<Offset> (or declares a
-    /// `signal_offset`), else 0. Its handler runs with SA_RESTART. Before the previous action
-    /// is restored, every probe still pending is discarded, so none arrives later; the freeze
-    /// lock is held meanwhile, so no freeze competes for the signal. What
-    /// threads::linux_signal_stop documents for its stop signal holds for the probe as well:
-    /// an application that uses a real-time signal with the action SIG_DFL, blocking it and
-    /// reading it with sigwaitinfo or a signalfd, can have that signal taken and instances of
-    /// it consumed or discarded; give such signals a lower number than SIGRTMIN + Offset.
+    /// that of `Policies::threads` if it is threads::linux_signal_stop<Offset> or
+    /// threads::freebsd_signal_stop<Offset> (or declares a `signal_offset`), else 0. Its handler
+    /// runs with SA_RESTART. Before the previous action is restored, every probe still pending is
+    /// discarded, so none arrives later; the freeze lock is held meanwhile, so no freeze competes
+    /// for the signal. What threads::linux_signal_stop (threads::freebsd_signal_stop) documents for
+    /// its stop signal holds for the probe as well: an application that uses a real-time signal
+    /// with the action SIG_DFL, blocking it and reading it with sigwaitinfo or a signalfd, can have
+    /// that signal taken and instances of it consumed or discarded; give such signals a lower
+    /// number than SIGRTMIN + Offset.
     ///
     /// The slot is leaked instead of freed whenever that cannot be established:
     /// - reset() called from inside the hook's own callback, where the wait would never end

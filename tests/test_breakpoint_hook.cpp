@@ -11,6 +11,7 @@
 #include <expected>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -24,6 +25,7 @@
 #include <safetyhook-ng/context.hpp>
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/options.hpp>
+#include <safetyhook-ng/os.hpp>
 #include <safetyhook-ng/policy/alloc.hpp>
 #include <safetyhook-ng/policy/default_policies.hpp>
 #include <safetyhook-ng/policy/observer.hpp>
@@ -36,6 +38,10 @@
 #    include <sys/wait.h>
 #    include <ucontext.h>
 #    include <unistd.h>
+#endif
+#ifdef SHNG_OS_FREEBSD
+#    include <sys/auxv.h>
+#    include <sys/sysctl.h>
 #endif
 
 #ifdef SHNG_ARCH_ARM32
@@ -583,8 +589,8 @@ namespace {
         } else {
             *reinterpret_cast<volatile std::uint32_t *>(address) = bytes;
         }
-        __builtin___clear_cache(reinterpret_cast<char *>(address),
-                                reinterpret_cast<char *>(address + k_trap.size()));
+        // Not __builtin___clear_cache: compiler-rt's __clear_cache aborts on FreeBSD RV64.
+        os::flush_icache(address, k_trap.size());
 #endif
     }
 
@@ -738,7 +744,27 @@ namespace {
         std::atomic<std::uintptr_t> planted_at {0};
         std::atomic<std::uint32_t>  planted_over {0};
 
-#    ifdef SHNG_ARCH_X64
+#    if defined(SHNG_OS_FREEBSD) && defined(SHNG_ARCH_X64)
+        auto ip_of(ucontext_t &uc) -> __register_t & {
+            return uc.uc_mcontext.mc_rip;
+        }
+#    elif defined(SHNG_OS_FREEBSD) && defined(SHNG_ARCH_X86)
+        auto ip_of(ucontext_t &uc) -> __register_t & {
+            return uc.uc_mcontext.mc_eip;
+        }
+#    elif defined(SHNG_OS_FREEBSD) && (defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64))
+        auto ip_of(ucontext_t &uc) -> __register_t & {
+#        ifdef SHNG_ARCH_ARM64
+            return uc.uc_mcontext.mc_gpregs.gp_elr;
+#        else
+            return uc.uc_mcontext.mc_gpregs.gp_sepc;
+#        endif
+        }
+#    elif defined(SHNG_OS_FREEBSD) && defined(SHNG_ARCH_ARM32)
+        auto ip_of(ucontext_t &uc) -> __greg_t & {
+            return uc.uc_mcontext.__gregs[_REG_PC];
+        }
+#    elifdef SHNG_ARCH_X64
         auto ip_of(ucontext_t &uc) -> greg_t & {
             return uc.uc_mcontext.gregs[REG_RIP];
         }
@@ -760,6 +786,28 @@ namespace {
         }
 #    endif
 
+#    ifdef SHNG_ARCH_ARM32
+        /// Whether the context was interrupted in Thumb state.
+        auto thumb_of(const ucontext_t &uc) -> bool {
+#        ifdef SHNG_OS_FREEBSD
+            return (uc.uc_mcontext.__gregs[_REG_CPSR] & 0x20U) != 0;
+#        else
+            return (uc.uc_mcontext.arm_cpsr & 0x20U) != 0;
+#        endif
+        }
+#    endif
+
+        /// Whether si_code `code` says the kernel raised the signal for an instruction the
+        /// thread executed, rather than a process sending it. FreeBSD numbers the sender codes
+        /// from SI_USER (0x10001) up and the fault codes from 1.
+        auto from_kernel(int code) -> bool {
+#    ifdef SHNG_OS_FREEBSD
+            return code > 0 && code < SI_USER;
+#    else
+            return code > 0;
+#    endif
+        }
+
         void on_trap(int /*sig*/, siginfo_t *info, void *context) {
             last_code.store(info->si_code);
             auto      &ip = ip_of(*static_cast<ucontext_t *>(context));
@@ -770,20 +818,20 @@ namespace {
                 ip = static_cast<std::remove_reference_t<decltype(ip)>>(planted);
             }
 #    ifdef SHNG_ARCH_ARM64
-            else if (info->si_code > 0 && is_brk_at(at)) {
+            else if (from_kernel(info->si_code) && is_brk_at(at)) {
                 // The pc is on the BRK; go on after it, as after an int3.
                 ip += 4;
             }
 #    elifdef SHNG_ARCH_RV64
-            else if (const std::size_t n = ebreak_length(at); info->si_code > 0 && n != 0) {
+            else if (const std::size_t n = ebreak_length(at);
+                     from_kernel(info->si_code) && n != 0) {
                 // The pc is on the EBREAK; go on after it, as after an int3.
                 ip += n;
             }
 #    elifdef SHNG_ARCH_ARM32
-            else if (const std::size_t n = udf_length(
-                         at,
-                         (static_cast<ucontext_t *>(context)->uc_mcontext.arm_cpsr & 0x20U) != 0);
-                     info->si_code > 0 && n != 0) {
+            else if (const std::size_t n =
+                         udf_length(at, thumb_of(*static_cast<ucontext_t *>(context)));
+                     from_kernel(info->si_code) && n != 0) {
                 // The pc is on the UDF; go on after it, as after an int3.
                 ip += n;
             }
@@ -932,6 +980,13 @@ namespace {
     /// Runs this test binary again with only `test_name` selected and `previous_action` in
     /// place of the SIGTRAP handler; returns its wait status.
     auto run_child(const char *test_name, const char *previous_action) -> int {
+#    ifdef SHNG_OS_FREEBSD
+        // procfs is not mounted by default; the kernel passes the path in the auxiliary vector.
+        std::array<char, 1024> exe {};
+        REQUIRE(elf_aux_info(AT_EXECPATH, exe.data(), static_cast<int>(exe.size())) == 0);
+#    else
+        const std::array<char, 15> exe {"/proc/self/exe"};
+#    endif
         const pid_t pid = fork();
         REQUIRE(pid >= 0);
         if (pid == 0) {
@@ -939,7 +994,7 @@ namespace {
             const rlimit none {};
             setrlimit(RLIMIT_CORE, &none);
             setenv(previous::k_action_variable, previous_action, 1);
-            execl("/proc/self/exe", "safetyhook-ng.tests", test_name, static_cast<char *>(nullptr));
+            execl(exe.data(), "safetyhook-ng.tests", test_name, static_cast<char *>(nullptr));
             _exit(127);
         }
         int status = 0;
@@ -1817,8 +1872,14 @@ TEST_CASE("every register round-trips through the breakpoint context", "[breakpo
 
     CHECK(inputs_ok);
     CHECK((seen_flags & k_flag_mask) == in.flags);
+    register_image expected = want;
+#    if defined(SHNG_OS_FREEBSD) && defined(SHNG_ARCH_RV64)
+    // FreeBSD's sigreturn does not restore tp (set_mcontext in sys/riscv/riscv/exec_machdep.c),
+    // so the thread keeps its own whatever the callback wrote.
+    expected.x[4] = in.x[4];
+#    endif
     const auto out_gprs  = gprs(out);
-    const auto want_gprs = gprs(want);
+    const auto want_gprs = gprs(expected);
     for (std::size_t i = 0; i < out_gprs.size(); ++i) {
         INFO("general-purpose register " << i);
         CHECK(*out_gprs[i] == *want_gprs[i]);
@@ -2059,14 +2120,14 @@ TEST_CASE("foreign trap reaches the previous handler", "[breakpoint]") {
     raise_software_trap();
     CHECK(previous::calls.load() == before + 1);
 #ifndef SHNG_OS_WINDOWS
-    CHECK(previous::last_code.load() <= 0);
+    CHECK_FALSE(previous::from_kernel(previous::last_code.load()));
 #endif
 
     // The previous handler returns, so execution continues after the int3.
     CHECK(entry<void_fn>(foreign)() == 7);
     CHECK(previous::calls.load() == before + 2);
 #ifndef SHNG_OS_WINDOWS
-    CHECK(previous::last_code.load() > 0);
+    CHECK(previous::from_kernel(previous::last_code.load()));
 #endif
 
     // Ours still works and is not passed on.
@@ -2937,7 +2998,11 @@ namespace {
     /// before the freeze.
     template<int Offset>
     void probe_in_range() {
-        using narrow       = threads::linux_signal_stop<Offset>;
+#    ifdef SHNG_OS_FREEBSD
+        using narrow = threads::freebsd_signal_stop<Offset>;
+#    else
+        using narrow = threads::linux_signal_stop<Offset>;
+#    endif
         using P            = with_alloc<with_threads<default_policies, narrow>, counting_alloc>;
         const auto actions = [] {
             int count = 0;
@@ -2991,6 +3056,11 @@ TEST_CASE("reset takes its probe signal from the thread policy's range and gives
     // Leaves the freeze one or two signals at the top of the range, whichever the C library
     // has there. qemu-user cannot queue the guest's top four (61-64 under 11.1: no host
     // signal is left for them), so there the range starts four lower.
+#    ifdef SHNG_OS_FREEBSD
+    // FreeBSD's real-time signals are 65-126, the C library's none of them.
+    static_assert(SIGRTMAX - SIGRTMIN == 61);
+    probe_in_range<60>();
+#    else
     // NOLINTNEXTLINE(concurrency-mt-unsafe)
     const char *qemu = std::getenv("SHNG_TEST_UNDER_QEMU");
     if (qemu != nullptr && qemu[0] == '1') {
@@ -2998,6 +3068,7 @@ TEST_CASE("reset takes its probe signal from the thread policy's range and gives
     } else {
         probe_in_range<29>();
     }
+#    endif
 }
 #endif
 
@@ -3239,6 +3310,48 @@ TEST_CASE("a toggled hook's own trap never reaches a previous SIG_DFL", "[breakp
 #ifdef SHNG_ARCH_ARM32
 namespace {
     namespace ah = test::arm32_harness;
+
+    /// Whether this 32-bit process runs under an arm64 kernel's freebsd32 layer: such a kernel
+    /// lists aarch64 among the architectures it runs (kern.supported_archs), a 32-bit one never.
+    auto under_freebsd32() -> bool {
+#    ifdef SHNG_OS_FREEBSD
+        std::array<char, 64> archs {};
+        std::size_t          len = archs.size() - 1;
+        if (sysctlbyname("kern.supported_archs", archs.data(), &len, nullptr, 0) != 0) {
+            return false;
+        }
+        return std::string_view {archs.data()}.contains("aarch64");
+#    else
+        return false;
+#    endif
+    }
+
+    // What freebsd32 (releng/15.1, sys/arm64/arm64/freebsd32_machdep.c) does to the round trip,
+    // and nothing else: get_fpcontext32 reports FPCR alone as fpscr, so the positions of N, Z,
+    // C, V, QC and the cumulative exception flags hold FPCR's bits there (zero, or FIZ, AH and
+    // NEP on a CPU with FEAT_AFP once set_fpcontext32 has written them) instead of the status;
+    // set_fpcontext32 writes fpscr without AHP, DN, FZ and RMode to both FPSR and FPCR, so those
+    // come back clear.
+    constexpr std::uint32_t k_fpscr_status = 0xF800'009FU;
+    constexpr std::uint32_t k_fpcr_lost    = 0x07C0'0000U;
+
+    /// After round_trip::reset(): what the callback can see of fpscr on this kernel.
+    void expect_kernel_limits() {
+        if (under_freebsd32()) {
+            ah::round_trip::fpscr_in_mask = ~k_fpscr_status;
+        }
+    }
+
+    /// The fpscr the harness finds after the callback wrote round_trip::want's.
+    auto expected_fpscr() -> std::uint32_t {
+        const std::uint32_t want = ah::round_trip::want.fpscr;
+        return under_freebsd32() ? want & ~k_fpcr_lost : want;
+    }
+
+    /// The APSR flags the harness finds after the callback wrote round_trip::want's.
+    auto expected_apsr() -> std::uint32_t {
+        return ah::round_trip::want.apsr & ah::k_apsr_flags;
+    }
 } // namespace
 
 // Catch2's assertion macros count as branches.
@@ -3255,6 +3368,7 @@ TEST_CASE("ARM32 every register round-trips through the breakpoint context", "[b
         // Redirected: skipping the hooked nop resumes the harness right after it, in the same
         // state.
         ah::round_trip::reset(redirected ? hook + 4 : 0, thumb, d32);
+        expect_kernel_limits();
         auto h = breakpoint_hook<none_policies>::create(c.target(), &ah::round_trip::callback);
         REQUIRE(h.has_value());
         // A Thumb target holds the 16-bit trap; the nop.w's second halfword stays.
@@ -3265,7 +3379,7 @@ TEST_CASE("ARM32 every register round-trips through the breakpoint context", "[b
             CHECK(ah::u32_at(c.hook()) == 0xE7F5'34F8U);
         }
         const ah::reg_image out = ah::run_harness(c);
-        CAPTURE(ah::round_trip::first_mismatch);
+        CAPTURE(ah::round_trip::first_mismatch, ah::round_trip::seen_fpscr);
         CHECK(ah::round_trip::mismatches == 0);
         // ctx.pc starts at the copy of the nop in the slot, bit 0 clear.
         REQUIRE(ah::round_trip::seen_pc != 0);
@@ -3280,8 +3394,8 @@ TEST_CASE("ARM32 every register round-trips through the breakpoint context", "[b
         }
         // The harness stored the sp the callback saw, not the one it wrote.
         CHECK(ah::round_trip::seen_sp == out.r.at(13));
-        CHECK((out.apsr & ah::k_apsr_flags) == (ah::round_trip::want.apsr & ah::k_apsr_flags));
-        CHECK(out.fpscr == ah::round_trip::want.fpscr);
+        CHECK((out.apsr & ah::k_apsr_flags) == expected_apsr());
+        CHECK(out.fpscr == expected_fpscr());
         for (std::size_t n = 0; n < (d32 ? 32U : 16U); ++n) {
             CAPTURE(n);
             CHECK(out.d.at(n) == ah::round_trip::want.d.at(n));
@@ -3297,6 +3411,7 @@ TEST_CASE("ARM32 breakpoint with the D32 flag forced clear leaves d16-d31 alone"
         CAPTURE(thumb);
         const auto c = ah::harness_code(thumb);
         ah::round_trip::reset(0, thumb, false);
+        expect_kernel_limits();
         ah::reg_image out {};
         {
             auto h = breakpoint_hook<none_policies>::create(c.target(), &ah::round_trip::callback);
@@ -3306,7 +3421,7 @@ TEST_CASE("ARM32 breakpoint with the D32 flag forced clear leaves d16-d31 alone"
             out = ah::run_harness(c);
         }
         // The callback saw d16-d31 as zero, and its writes to them had no effect.
-        CAPTURE(ah::round_trip::first_mismatch);
+        CAPTURE(ah::round_trip::first_mismatch, ah::round_trip::seen_fpscr);
         CHECK(ah::round_trip::mismatches == 0);
         for (std::size_t n = 0; n < 16; ++n) {
             CAPTURE(n);
@@ -3343,6 +3458,104 @@ TEST_CASE("ARM32 breakpoint redirects into the other state by flipping cpsr bit 
         CHECK(((cpsr & ah::k_t_bit) != 0) == thumb);
         h->reset();
         CHECK(c.as<int(int)>()(5) == 6);
+    }
+}
+
+namespace {
+    /// Spins in Thumb code until `*stop`: the builtin load is inline at any optimisation level,
+    /// where std::atomic's member would be a call into code of the default state.
+    [[gnu::target("thumb")]] SHNG_TEST_NOINLINE void spin_in_thumb(const bool *stop) {
+        while (!__atomic_load_n(stop, __ATOMIC_ACQUIRE)) {
+        }
+    }
+} // namespace
+
+// An arm64 kernel cannot return a 32-bit process to Thumb code from a signal handler: the
+// process exits with status 0 instead (freebsd32_sigreturn and set_mcontext32 in
+// sys/arm64/arm64/freebsd32_machdep.c). Every Thumb hit resumes through the trap handler's
+// return, and reset() probes the worker while it runs Thumb code, so both handlers must resume
+// Thumb code the way the stop signal does. Elsewhere the same holds trivially.
+// Catch2's assertion macros count as branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("Thumb breakpoint resumes under freebsd32", "[breakpoint]") {
+    using P                     = with_alloc<default_policies, counting_alloc>;
+    counting_alloc::outstanding = 0;
+    g_hits                      = 0;
+    auto h                      = breakpoint_hook<P>::create(
+        reinterpret_cast<void *>(reinterpret_cast<std::uintptr_t>(&compiled_target_t32)),
+        &count_hit);
+    REQUIRE(h.has_value());
+
+    constexpr int     k_calls = 100;
+    std::atomic<int>  right {0};
+    std::atomic<bool> called {false};
+    bool              stop = false;
+    std::thread       worker {[&] {
+        for (int i = 0; i < k_calls; ++i) {
+            if (compiled_target_t32(i, 1) == (i * 3) + 1) {
+                right.fetch_add(1);
+            }
+        }
+        called.store(true);
+        spin_in_thumb(&stop);
+    }};
+    while (!called.load()) {
+        std::this_thread::yield();
+    }
+    CHECK(g_hits == k_calls);
+    CHECK(right == k_calls);
+    // The worker left the handler toward the slot last, so reset() probes it, in Thumb code.
+    h->reset();
+    CHECK(counting_alloc::outstanding.load() == 0);
+    __atomic_store_n(&stop, true, __ATOMIC_RELEASE);
+    worker.join();
+    CHECK(compiled_target_t32(2, 1) == 7);
+    CHECK(g_hits == k_calls);
+}
+
+namespace {
+    constexpr std::uint32_t k_q_bit  = 1U << 27;
+    constexpr std::uint32_t k_ge_set = 0xFU << 16;
+
+    /// nop; mrs r0, apsr; bx lr: the APSR the thread resumes with after the hooked nop.
+    auto apsr_code(bool thumb) -> ah::state_code {
+        if (thumb) {
+            return ah::make_state_code(ah::le({0xBF00, 0xF3EF, 0x8000, 0x4770}, true), true, 0);
+        }
+        return ah::make_state_code(ah::le({0xE320'F000, 0xE10F'0000, 0xE12F'FF1E}, false),
+                                   false,
+                                   0);
+    }
+
+    /// Sets the live Q flag with a saturating add and all four GE flags with a byte add that
+    /// carries out of every byte, as a callback's own code may.
+    void dirty_q_and_ge() {
+        std::uint32_t r = 0;
+        __asm__ volatile("qadd %0, %1, %1\n\tuadd8 %0, %2, %2"
+                         : "=&r"(r)
+                         : "r"(0x7FFF'FFFFU), "r"(0xFFFF'FFFFU)
+                         : "cc");
+    }
+} // namespace
+
+// Under freebsd32 sigreturn refuses a context whose Q or GE differ from the live ones at the
+// sigreturn call, and the process then exits with status 0 (set_mcontext32 and
+// freebsd32_sigreturn in sys/arm64/arm64/freebsd32_machdep.c); the handler's own code, such as
+// a callback that saturates, sets those live bits. Elsewhere the same holds trivially.
+TEST_CASE("ARM32 a callback that saturates or sets GE resumes with the Q and GE it wrote",
+          "[breakpoint]") {
+    for (const bool thumb : {false, true}) {
+        for (const std::uint32_t wanted : {k_q_bit | (0x5U << 16), 0xAU << 16, 0U}) {
+            CAPTURE(thumb, wanted);
+            const auto c = apsr_code(thumb);
+            auto h = breakpoint_hook<none_policies>::create(c.target(), [wanted](context &ctx) {
+                dirty_q_and_ge();
+                ctx.cpsr = (ctx.cpsr & ~(k_q_bit | k_ge_set)) | wanted;
+            });
+            REQUIRE(h.has_value());
+            const std::uint32_t apsr = c.as<std::uint32_t()>()();
+            CHECK((apsr & (k_q_bit | k_ge_set)) == wanted);
+        }
     }
 }
 
@@ -3494,11 +3707,13 @@ TEST_CASE("ARM32 a conditional branch or call through a far slot never runs into
         ah::round_trip::reset(0, thumb, d32);
         // The callback leaves these flags, under which the hooked branch is not taken.
         ah::round_trip::want.apsr = (nzcv << 28U) | (ah::round_trip::want.apsr & 0x0FFF'FFFFU);
+        expect_kernel_limits();
         far_alloc::near_to.store(c.buf.address());
         auto h = breakpoint_hook<P>::create(c.target(), &ah::round_trip::callback);
         REQUIRE(h.has_value());
         REQUIRE(out_of_b_reach(far_alloc::last.load(), to));
         const ah::reg_image out = ah::run_harness(c);
+        CAPTURE(ah::round_trip::first_mismatch, ah::round_trip::seen_fpscr);
         CHECK(ah::round_trip::mismatches == 0);
         for (std::size_t n = 0; n < 16; ++n) {
             CAPTURE(n);
@@ -3506,7 +3721,7 @@ TEST_CASE("ARM32 a conditional branch or call through a far slot never runs into
                 CHECK(out.r.at(n) == ah::round_trip::want.r.at(n));
             }
         }
-        CHECK((out.apsr & ah::k_apsr_flags) == (ah::round_trip::want.apsr & ah::k_apsr_flags));
+        CHECK((out.apsr & ah::k_apsr_flags) == expected_apsr());
     }
 }
 

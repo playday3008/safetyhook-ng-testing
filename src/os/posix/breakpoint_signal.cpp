@@ -68,6 +68,10 @@ namespace shng::detail::bp {
 #ifdef SHNG_OS_LINUX
             // SI_USER, SI_TKILL, SI_QUEUE and the other sender codes are all <= 0.
             return info.si_code > 0;
+#elifdef SHNG_OS_FREEBSD
+            // The sender codes are SI_USER (0x10001) and up, SI_KERNEL among them; the codes of
+            // a fault or trap start at 1 (sys/sys/signal.h).
+            return info.si_code > 0 && info.si_code < SI_USER;
 #else
 #    error "safetyhook-ng: no sender test for this OS"
 #endif
@@ -159,28 +163,17 @@ namespace shng::detail::bp {
             release(r);
         }
 
-        /// The process-wide trap handler. Async-signal-safe: it takes no lock and touches no
-        /// heap (what the callback does is the callback's business).
-        void on_trap(int sig, siginfo_t *info, void *context) {
-            const int saved_errno = errno;
-            auto     &uc          = *static_cast<ucontext_t *>(context);
-            // A trap on another thread can arrive while the installer is still saving the
-            // previous action.
-            while (g_state.load(std::memory_order_acquire) == install_state::installing) {
-                sched_yield();
-            }
-
+        /// What the trap handler does with a trap, given the context where it was taken.
+        void handle_trap(int sig, siginfo_t *info, ucontext_t &uc) {
             const std::uintptr_t trap = trap_address(*info, uc);
             if (trap == 0) {
                 chain(sig, info, uc, trap);
-                errno = saved_errno;
                 return;
             }
 #ifdef SHNG_DETAIL_BP_RETURN_TRAPS
             // A slot's own way out, which no hook's record is needed for.
             if (const std::uintptr_t to = return_destination(trap); to != 0) {
                 freeze::set_ip(uc, to);
-                errno = saved_errno;
                 return;
             }
 #endif
@@ -196,21 +189,49 @@ namespace shng::detail::bp {
                     chain(sig, info, uc, trap);
                     break;
             }
+        }
+
+        /// The process-wide trap handler. Async-signal-safe: it takes no lock and touches no
+        /// heap (what the callback does is the callback's business). Like the stop signal's
+        /// handler, it sees the context through freeze::unwind_return() and hands it back
+        /// through freeze::prepare_return(), so that on FreeBSD ARM32 a thread resumes in
+        /// Thumb code at all; on FreeBSD ARM32 and RV64 it then ends with
+        /// sync_live_registers(), after which it runs nothing but its epilogue.
+        void on_trap(int sig, siginfo_t *info, void *context) {
+            const int saved_errno = errno;
+            auto     &uc          = *static_cast<ucontext_t *>(context);
+            // A trap on another thread can arrive while the installer is still saving the
+            // previous action.
+            while (g_state.load(std::memory_order_acquire) == install_state::installing) {
+                sched_yield();
+            }
+            freeze::unwind_return(uc);
+            handle_trap(sig, info, uc);
+            freeze::prepare_return(uc);
             errno = saved_errno;
+#if defined(SHNG_OS_FREEBSD) && (defined(SHNG_ARCH_ARM32) || defined(SHNG_ARCH_RV64))
+            sync_live_registers(uc);
+#endif
         }
 
         /// The probe signal's handler; see answer_probe(). The signal can also be one somebody
-        /// else sent, which is none of its business.
+        /// else sent, which is none of its business. As on_trap(), it sees and hands back the
+        /// context through freeze::unwind_return() and freeze::prepare_return(): the probe
+        /// interrupts a thread wherever it runs, in Thumb code or on the stub that resumes it.
         void on_probe(int /*sig*/, siginfo_t *info, void *context) {
-            if (info->si_code != SI_QUEUE || info->si_pid != posix::self_pid() ||
-                info->si_value.sival_ptr != probe_token()) {
-                return;
-            }
             const int saved_errno = errno;
             auto     &uc          = *static_cast<ucontext_t *>(context);
-            answer_probe(freeze::ip(uc),
-                         [&uc](std::uintptr_t to) -> void { freeze::set_ip(uc, to); });
+            freeze::unwind_return(uc);
+            if (info->si_code == SI_QUEUE && info->si_pid == posix::self_pid() &&
+                info->si_value.sival_ptr == probe_token()) {
+                answer_probe(freeze::ip(uc),
+                             [&uc](std::uintptr_t to) -> void { freeze::set_ip(uc, to); });
+            }
+            freeze::prepare_return(uc);
             errno = saved_errno;
+#if defined(SHNG_OS_FREEBSD) && (defined(SHNG_ARCH_ARM32) || defined(SHNG_ARCH_RV64))
+            sync_live_registers(uc);
+#endif
         }
     } // namespace
 
@@ -279,6 +300,10 @@ namespace shng::detail::bp {
 #ifdef SHNG_ARCH_ARM32
         // Read once here, so the handler's conversion never reads the auxiliary vector.
         static_cast<void>(arm32::vfp_d32());
+#    ifdef SHNG_OS_FREEBSD
+        // Likewise for the kernel the conversion writes back to.
+        static_cast<void>(under_freebsd32());
+#    endif
 #endif
         struct sigaction ours {};
         ours.sa_sigaction = &on_trap;

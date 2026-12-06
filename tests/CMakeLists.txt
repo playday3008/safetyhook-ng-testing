@@ -46,12 +46,12 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)
         test_x86_stubs.cpp
     )
 endif()
-# Where software breakpoint hooks have a trap handler to test: Linux and Windows on x86 and
-# x64, Linux on ARM64, RV64 and ARM32 (Windows ARM64 is built, not run).
+# Where software breakpoint hooks have a trap handler to test: Linux, FreeBSD and Windows on x86
+# and x64, Linux and FreeBSD on ARM64, RV64 and ARM32 (Windows ARM64 is built, not run).
 if((CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$" AND
-    (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR WIN32)) OR
+    (CMAKE_SYSTEM_NAME MATCHES "^(Linux|FreeBSD)$" OR WIN32)) OR
    (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|AARCH64|arm64|ARM64|riscv64|RISCV64|arm|armv[0-9]+[a-z]*)$" AND
-    CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    CMAKE_SYSTEM_NAME MATCHES "^(Linux|FreeBSD)$"))
     target_sources(safetyhook-ng.tests PRIVATE
         test_breakpoint_hook.cpp
         test_breakpoint_registry.cpp

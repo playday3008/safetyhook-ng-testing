@@ -26,6 +26,8 @@ namespace shng::detail::arm64 {
     //   matched only for EL1 traps, and #0x005 is avoided anyway. Compilers use #0 (debuggers),
     //   #1 (clang's __builtin_trap), #0x3e8 (GCC's __builtin_trap) and #0xF000
     //   (__builtin_debugtrap). 0x5348 and 0x5349 ("SH", "SI") are none of these.
+    // - FreeBSD (sys/arm64/arm64/trap.c do_el0_sync, releng/15.1): an EL0 BRK (EXCP_BRK) is
+    //   sent as SIGTRAP with TRAP_BRKPT and the saved pc on the BRK, whatever its immediate.
     // - Windows ARM64: only BRK #0xF000 (__debugbreak) raises EXCEPTION_BREAKPOINT, with the
     //   context's Pc and the exception address on the BRK; #0xF001, #0xF003 (__fastfail, which
     //   no handler sees) and #0xF004 raise other codes, and every other immediate, per Wine's

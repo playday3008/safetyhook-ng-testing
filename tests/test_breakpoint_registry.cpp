@@ -1,13 +1,15 @@
 #include <safetyhook-ng/config.hpp>
 
-#if ((defined(SHNG_OS_LINUX) || defined(SHNG_OS_WINDOWS)) && \
-     (defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64))) ||  \
-    (defined(SHNG_OS_LINUX) &&                               \
+#if ((defined(SHNG_OS_LINUX) || defined(SHNG_OS_FREEBSD) || defined(SHNG_OS_WINDOWS)) && \
+     (defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64))) ||                              \
+    ((defined(SHNG_OS_LINUX) || defined(SHNG_OS_FREEBSD)) &&                             \
      (defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64) || defined(SHNG_ARCH_ARM32)))
 
 #    include <csignal>
 #    include <cstddef>
 #    include <cstdint>
+#    include <cstdio>
+#    include <cstdlib>
 
 #    include <algorithm>
 #    include <array>
@@ -19,6 +21,12 @@
 
 #    ifdef SHNG_OS_WINDOWS
 #        include <windows.h>
+#    elifdef SHNG_OS_FREEBSD
+#        include <pthread.h>
+#        include <sys/types.h>
+// sys/types.h first: sys/thr.h needs its types.
+#        include <sys/thr.h>
+#        include <unistd.h>
 #    else
 #        include <pthread.h>
 #        include <sys/syscall.h>
@@ -31,6 +39,8 @@
 #    include <safetyhook-ng/detail/breakpoint.hpp>
 #    include <safetyhook-ng/mid_hook.hpp>
 #    include <safetyhook-ng/options.hpp>
+#    include <safetyhook-ng/os.hpp>
+#    include <safetyhook-ng/policy/default_policies.hpp>
 #    include <safetyhook-ng/policy/threads.hpp>
 
 #    include "engine/breakpoint_registry.hpp"
@@ -48,6 +58,10 @@ namespace {
     auto own_tid() -> std::uint32_t {
 #    ifdef SHNG_OS_WINDOWS
         return static_cast<std::uint32_t>(GetCurrentThreadId());
+#    elifdef SHNG_OS_FREEBSD
+        long id = 0; // NOLINT(google-runtime-int): thr_self takes a long.
+        thr_self(&id);
+        return static_cast<std::uint32_t>(id);
 #    else
         return static_cast<std::uint32_t>(syscall(SYS_gettid));
 #    endif
@@ -156,8 +170,9 @@ namespace {
 
     /// Waits for `done`, for a long time: a loaded machine must not fail the test, and a
     /// thread that never gets there must not hang it.
-    auto wait_for(const std::atomic<bool> &done) -> bool {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {20};
+    auto wait_for(const std::atomic<bool> &done,
+                  std::chrono::seconds     limit = std::chrono::seconds {20}) -> bool {
+        const auto deadline = std::chrono::steady_clock::now() + limit;
         while (!done.load()) {
             if (std::chrono::steady_clock::now() >= deadline) {
                 return false;
@@ -279,8 +294,8 @@ namespace {
     void poke(std::uintptr_t address, std::uint32_t code) {
 #    if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64) || defined(SHNG_ARCH_ARM32)
         *reinterpret_cast<volatile std::uint32_t *>(address) = code;
-        __builtin___clear_cache(reinterpret_cast<char *>(address),
-                                reinterpret_cast<char *>(address + sizeof(code)));
+        // Not __builtin___clear_cache: compiler-rt's __clear_cache aborts on FreeBSD RV64.
+        shng::os::flush_icache(address, sizeof(code));
 #    else
         *reinterpret_cast<volatile std::uint8_t *>(address) = static_cast<std::uint8_t>(code);
 #    endif
@@ -1117,7 +1132,30 @@ TEST_CASE("a hook's own trap in flight is retried and never passed on", "[breakp
     // The disable completes: the instruction is back, then the count.
     poke(trap, code_at(k_carry, k_carry_at));
     r.trap_writes.fetch_add(1);
-    CHECK(wait_for(done));
+    bool finished = wait_for(done);
+    // qemu-system TCG (aarch64 guests, with ARM64 and ARM32 processes) can go on running its
+    // stale translation of the trap after the word is back: the worker keeps trapping at an
+    // instruction memory no longer holds, and a write from the kernel frees it. A write-protect
+    // cycle on the page before writing the word again makes the emulator see the store; a worker
+    // still stuck ends the run here rather than hang it in join().
+    for (int attempt = 0; attempt < 3 && !finished; ++attempt) {
+        WARN("the worker still traps at the restored instruction; writing it again");
+        using M         = shng::default_policies::memory;
+        const auto page = trap & ~(shng::os::info().page_size - 1);
+        if (auto token = M::protect(page, 1, shng::os::access::read | shng::os::access::execute)) {
+            M::restore(*token);
+        }
+        poke(trap, code_at(k_carry, k_carry_at));
+        finished = wait_for(done, std::chrono::seconds {5});
+    }
+    if (!finished) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+        std::fprintf(stderr,
+                     "a hook's own trap in flight: the worker never got past the restored "
+                     "instruction; ending the run instead of waiting for it forever\n");
+        std::_Exit(EXIT_FAILURE);
+    }
+    CHECK(finished);
     worker.join();
     // The instruction under the trap ran.
     CHECK(result.load() == 1);
