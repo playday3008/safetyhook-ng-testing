@@ -4208,6 +4208,28 @@ TEST_CASE("hardware breakpoint is created, or refused with errc::not_supported",
 #endif
 }
 
+TEST_CASE("a software and a hardware breakpoint hook on one target refuse each other",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+    for (const auto &[first, second] :
+         {std::pair {breakpoint_kind::software, breakpoint_kind::hardware},
+          std::pair {breakpoint_kind::hardware, breakpoint_kind::software}}) {
+        auto a = breakpoint_hook<none_policies>::create(at(code, k_add_at), &count_hit, {}, first);
+        REQUIRE(a.has_value());
+        auto b = breakpoint_hook<none_policies>::create(at(code, k_add_at), &count_hit, {}, second);
+        REQUIRE_FALSE(b.has_value());
+        CHECK(b.error().code == errc::invalid_argument);
+        // Only the first one fires, once.
+        const int before = g_hits.load();
+        CHECK(entry<int_fn>(code)(1) == 2);
+        CHECK(g_hits.load() == before + 1);
+    }
+    CHECK(std::memcmp(code_at(code), k_plus1.data(), k_plus1.size()) == 0);
+}
+
 TEST_CASE("hardware breakpoint runs the callback without writing code", "[breakpoint][hardware]") {
     require_hardware();
     auto code = test::make_code(k_plus1);
