@@ -60,10 +60,13 @@ namespace shng::detail::bp {
     /// between them saw at one address is one record, or none.
     auto publications() -> std::uint32_t;
 
-    /// Looks `trap_address` up. For lookup::dispatch the record is counted in its `active`, so
-    /// the hook cannot free it, and the caller calls release() once it is done with the record
-    /// and the thread's context; otherwise `rec` is null.
-    auto acquire(std::uintptr_t trap_address) -> found;
+    /// Looks `trap_address` up among the hooks of `kind`; a hook of the other kind there is not
+    /// seen. For lookup::dispatch the record is counted in its `active`, so the hook cannot free
+    /// it, and the caller calls release() once it is done with the record and the thread's
+    /// context; otherwise `rec` is null. Only a software hook leaves the address behind when it
+    /// is retracted (lookup::retired).
+    auto acquire(std::uintptr_t trap_address, breakpoint_kind kind = breakpoint_kind::software)
+        -> found;
 
     /// Ends what acquire() began. The last thing the handler does with `r`.
     void release(record &r);

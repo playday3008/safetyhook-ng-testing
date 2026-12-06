@@ -3,6 +3,7 @@
 #include <csignal>
 #include <cstdint>
 
+#include <optional>
 #include <ucontext.h>
 
 #include <safetyhook-ng/config.hpp>
@@ -15,6 +16,22 @@ namespace shng::detail::bp {
     /// registry to say. On ARM32 bit 0 is set when the trap was taken in Thumb state
     /// (trap_code() clears it).
     auto trap_address(const siginfo_t &info, const ucontext_t &uc) -> std::uintptr_t;
+
+#ifdef SHNG_OS_LINUX
+    /// A hardware breakpoint hook's trap, as the kernel reports it.
+    struct perf_hit {
+        /// Where the breakpoint is: the hook's trap address.
+        std::uintptr_t address {};
+        /// Delivered after the thread unblocked SIGTRAP, which it had blocked at the hit (Linux
+        /// 5.19 and later), so the context is not where the hit was.
+        bool late {};
+    };
+
+    /// The hit `info` reports if it is the trap of a hardware breakpoint hook, of this process,
+    /// at any time: SIGTRAP with TRAP_PERF from a breakpoint event that carries the sig_data
+    /// hw_arm() gives the address it reports. Nothing for any other signal. Async-signal-safe.
+    auto perf_hit_of(const siginfo_t &info) -> std::optional<perf_hit>;
+#endif
 
 #if defined(SHNG_OS_FREEBSD) && defined(SHNG_ARCH_ARM32)
     /// Whether this 32-bit process runs under an arm64 kernel's freebsd32 layer rather than a

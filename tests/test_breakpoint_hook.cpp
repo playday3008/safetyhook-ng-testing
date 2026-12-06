@@ -1,3 +1,4 @@
+#include <cerrno>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
@@ -33,11 +34,18 @@
 #ifdef SHNG_OS_WINDOWS
 #    include <windows.h>
 #else
+#    include <dirent.h>
 #    include <pthread.h>
 #    include <sys/resource.h>
+#    include <sys/utsname.h>
 #    include <sys/wait.h>
 #    include <ucontext.h>
 #    include <unistd.h>
+#endif
+#ifdef SHNG_OS_LINUX
+#    include <linux/hw_breakpoint.h>
+#    include <linux/perf_event.h>
+#    include <sys/syscall.h>
 #endif
 #ifdef SHNG_OS_FREEBSD
 #    include <sys/auxv.h>
@@ -876,6 +884,33 @@ namespace {
     void count_hit(context & /*ctx*/) {
         g_hits.fetch_add(1);
     }
+
+#ifndef SHNG_OS_WINDOWS
+    /// Skips the running test unless this process can arm a hardware breakpoint. Linux refuses
+    /// one with the errno of perf_event_open (a kernel before 5.13, perf_event_paranoid, a CPU
+    /// or an emulator without perf execute breakpoints); FreeBSD has none at all.
+    void require_hardware() {
+        auto code = test::make_code(k_plus1);
+        REQUIRE(code.address() != 0);
+        auto h = breakpoint_hook<none_policies>::create(at(code, k_add_at),
+                                                        &count_hit,
+                                                        {},
+                                                        breakpoint_kind::hardware);
+        if (h.has_value()) {
+            return;
+        }
+        REQUIRE(h.error().code == errc::not_supported);
+#    ifdef SHNG_OS_FREEBSD
+        CHECK(h.error().os_code == 0);
+        SKIP("FreeBSD has no hardware breakpoints a process can arm on its own threads");
+#    else
+        REQUIRE(h.error().os_code != 0);
+        SKIP("perf_event_open refused the hardware breakpoint: errno "
+             << h.error().os_code << " (" << std::strerror(static_cast<int>(h.error().os_code))
+             << ")");
+#    endif
+    }
+#endif
 
 #ifdef SHNG_ARCH_ARM32
     // Compiled in each state, whatever the compiler defaults to. GCC can otherwise see through
@@ -1792,119 +1827,140 @@ namespace {
     }
 } // namespace
 
-TEST_CASE("every register round-trips through the breakpoint context", "[breakpoint]") {
+namespace {
+    /// Hooks the round-trip harness with a breakpoint of `kind` and checks that every register
+    /// reaches the callback as the harness loaded it and leaves it as the callback wrote it.
+    void round_trip(breakpoint_kind kind) {
 #    ifdef SHNG_ARCH_ARM64
-    // Z and C in; N and V out. FPSR: IOC and IDC in, IXC and QC out. FPCR: DN in, FZ and
-    // rounding towards minus infinity out (the harness only moves values under them).
-    register_image in   = make_image(0x10, 0x6000'0000);
-    register_image want = make_image(0x60, 0x9000'0000);
-    in.fpsr             = 0x81;
-    want.fpsr           = 0x0800'0010;
-    in.fpcr             = 0x0200'0000;
-    want.fpcr           = 0x0180'0000;
+        // Z and C in; N and V out. FPSR: IOC and IDC in, IXC and QC out. FPCR: DN in, FZ and
+        // rounding towards minus infinity out (the harness only moves values under them).
+        register_image in   = make_image(0x10, 0x6000'0000);
+        register_image want = make_image(0x60, 0x9000'0000);
+        in.fpsr             = 0x81;
+        want.fpsr           = 0x0800'0010;
+        in.fpcr             = 0x0200'0000;
+        want.fpcr           = 0x0180'0000;
 #    elifdef SHNG_ARCH_RV64
-    // fcsr: round towards zero with NX and OF in; round down with UF and DZ out.
-    register_image in   = make_image(0x10, 0x25);
-    register_image want = make_image(0x60, 0x4A);
-    // The handler runs with the thread's gp and tp, so those go in as they are; what the
-    // callback writes to them (want's) comes out.
-    in.x[3] = own_gp();
-    in.x[4] = own_tp();
+        // fcsr: round towards zero with NX and OF in; round down with UF and DZ out.
+        register_image in   = make_image(0x10, 0x25);
+        register_image want = make_image(0x60, 0x4A);
+        // The handler runs with the thread's gp and tp, so those go in as they are; what the
+        // callback writes to them (want's) comes out.
+        in.x[3] = own_gp();
+        in.x[4] = own_tp();
 #    else
-    // CF, ZF and OF in; PF, AF and SF out.
-    register_image in   = make_image(0x10, 0x841);
-    register_image want = make_image(0x60, 0x094);
+        // CF, ZF and OF in; PF, AF and SF out.
+        register_image in   = make_image(0x10, 0x841);
+        register_image want = make_image(0x60, 0x094);
 #    endif
-    register_image out        = {};
-    std::uintptr_t seen_sp    = 0;
-    std::uintptr_t seen_flags = 0;
-    bool           inputs_ok  = true;
+        register_image out        = {};
+        std::uintptr_t seen_sp    = 0;
+        std::uintptr_t seen_flags = 0;
+        bool           inputs_ok  = true;
 
-    const auto symbol = reinterpret_cast<std::uintptr_t>(&shng_test_bp_roundtrip_site[0]);
+        const auto symbol = reinterpret_cast<std::uintptr_t>(&shng_test_bp_roundtrip_site[0]);
 #    ifdef SHNG_ARCH_RV64
-    // A copy away from the test binary, whose text and data span far more than JAL reach, so
-    // that the slot can be within it: a return trap would take a second trap after the
-    // callback, with the callback's gp and tp, which the handler cannot run on.
-    const auto start = reinterpret_cast<std::uintptr_t>(&shng_test_bp_roundtrip);
-    const auto end   = reinterpret_cast<std::uintptr_t>(&shng_test_bp_roundtrip_end[0]);
-    const auto copy =
-        test::make_code(std::span {reinterpret_cast<const std::uint8_t *>(start), end - start});
-    REQUIRE(copy.address() != 0);
-    const auto site      = copy.address() + (symbol - start);
-    const auto roundtrip = copy.as<void(const void *, void *)>();
+        // A copy away from the test binary, whose text and data span far more than JAL reach, so
+        // that the slot can be within it: a return trap would take a second trap after the
+        // callback, with the callback's gp and tp, which the handler cannot run on.
+        const auto start = reinterpret_cast<std::uintptr_t>(&shng_test_bp_roundtrip);
+        const auto end   = reinterpret_cast<std::uintptr_t>(&shng_test_bp_roundtrip_end[0]);
+        const auto copy =
+            test::make_code(std::span {reinterpret_cast<const std::uint8_t *>(start), end - start});
+        REQUIRE(copy.address() != 0);
+        const auto site      = copy.address() + (symbol - start);
+        const auto roundtrip = copy.as<void(const void *, void *)>();
 #    else
-    const auto site      = symbol;
-    const auto roundtrip = &shng_test_bp_roundtrip;
+        const auto site      = symbol;
+        const auto roundtrip = &shng_test_bp_roundtrip;
 #    endif
-    using P = with_alloc<none_policies, counting_alloc>;
-    auto h  = breakpoint_hook<P>::create(reinterpret_cast<void *>(site), [&](context &ctx) {
-        // Every field arrives as the harness loaded it...
-        const auto ctx_gprs = gprs(ctx);
-        const auto in_gprs  = gprs(in);
-        const auto new_gprs = gprs(want);
-        for (std::size_t i = 0; i < ctx_gprs.size(); ++i) {
-            inputs_ok    = inputs_ok && *ctx_gprs[i] == *in_gprs[i];
-            *ctx_gprs[i] = *new_gprs[i];
-        }
-        const auto ctx_xmms = xmms(ctx);
-        for (std::size_t i = 0; i < ctx_xmms.size(); ++i) {
-            inputs_ok = inputs_ok && std::memcmp(ctx_xmms[i], in.xmm[i].data(), k_xmm_bytes) == 0;
-            std::memcpy(ctx_xmms[i], want.xmm[i].data(), k_xmm_bytes);
-        }
+        using P = with_alloc<none_policies, counting_alloc>;
+        auto h  = breakpoint_hook<P>::create(
+            reinterpret_cast<void *>(site),
+            [&](context &ctx) {
+                // Every field arrives as the harness loaded it...
+                const auto ctx_gprs = gprs(ctx);
+                const auto in_gprs  = gprs(in);
+                const auto new_gprs = gprs(want);
+                for (std::size_t i = 0; i < ctx_gprs.size(); ++i) {
+                    inputs_ok    = inputs_ok && *ctx_gprs[i] == *in_gprs[i];
+                    *ctx_gprs[i] = *new_gprs[i];
+                }
+                const auto ctx_xmms = xmms(ctx);
+                for (std::size_t i = 0; i < ctx_xmms.size(); ++i) {
+                    inputs_ok = inputs_ok &&
+                                std::memcmp(ctx_xmms[i], in.xmm[i].data(), k_xmm_bytes) == 0;
+                    std::memcpy(ctx_xmms[i], want.xmm[i].data(), k_xmm_bytes);
+                }
 #    ifdef SHNG_ARCH_ARM64
-        inputs_ok = inputs_ok && ctx.fpsr == in.fpsr && ctx.fpcr == in.fpcr;
-        ctx.fpsr  = want.fpsr;
-        ctx.fpcr  = want.fpcr;
+                inputs_ok = inputs_ok && ctx.fpsr == in.fpsr && ctx.fpcr == in.fpcr;
+                ctx.fpsr  = want.fpsr;
+                ctx.fpcr  = want.fpcr;
 #    endif
-        seen_flags = flags_of(ctx);
-        seen_sp    = sp_of(ctx);
-        // ...and every field written is restored, except the stack pointer.
-        flags_of(ctx) = (flags_of(ctx) & ~k_flag_mask) | want.flags;
-        sp_of(ctx)    = 0x1000;
-    });
-    REQUIRE(h.has_value());
+                seen_flags = flags_of(ctx);
+                seen_sp    = sp_of(ctx);
+                // ...and every field written is restored, except the stack pointer.
+                flags_of(ctx) = (flags_of(ctx) & ~k_flag_mask) | want.flags;
+                sp_of(ctx)    = 0x1000;
+            },
+            {},
+            kind);
+        REQUIRE(h.has_value());
 #    ifdef SHNG_ARCH_RV64
-    const std::uintptr_t slot = counting_alloc::last.load();
-    REQUIRE((slot > site ? slot - site : site - slot) < (std::uintptr_t {1} << 20) - 64);
+        const std::uintptr_t slot = counting_alloc::last.load();
+        REQUIRE((slot > site ? slot - site : site - slot) < (std::uintptr_t {1} << 20) - 64);
 #    endif
 
-    roundtrip(&in, &out);
+        roundtrip(&in, &out);
 
-    CHECK(inputs_ok);
-    CHECK((seen_flags & k_flag_mask) == in.flags);
-    register_image expected = want;
+        CHECK(inputs_ok);
+        CHECK((seen_flags & k_flag_mask) == in.flags);
+        register_image expected = want;
 #    if defined(SHNG_OS_FREEBSD) && defined(SHNG_ARCH_RV64)
-    // FreeBSD's sigreturn does not restore tp (set_mcontext in sys/riscv/riscv/exec_machdep.c),
-    // so the thread keeps its own whatever the callback wrote.
-    expected.x[4] = in.x[4];
+        // FreeBSD's sigreturn does not restore tp (set_mcontext in sys/riscv/riscv/exec_machdep.c),
+        // so the thread keeps its own whatever the callback wrote.
+        expected.x[4] = in.x[4];
 #    endif
-    const auto out_gprs  = gprs(out);
-    const auto want_gprs = gprs(expected);
-    for (std::size_t i = 0; i < out_gprs.size(); ++i) {
-        INFO("general-purpose register " << i);
-        CHECK(*out_gprs[i] == *want_gprs[i]);
-    }
-    for (std::size_t i = 0; i < k_xmm_count; ++i) {
-        INFO("xmm" << i);
-        CHECK(out.xmm[i] == want.xmm[i]);
-    }
-    CHECK((out.flags & k_flag_mask) == want.flags);
+        const auto out_gprs  = gprs(out);
+        const auto want_gprs = gprs(expected);
+        for (std::size_t i = 0; i < out_gprs.size(); ++i) {
+            INFO("general-purpose register " << i);
+            CHECK(*out_gprs[i] == *want_gprs[i]);
+        }
+        for (std::size_t i = 0; i < k_xmm_count; ++i) {
+            INFO("xmm" << i);
+            CHECK(out.xmm[i] == want.xmm[i]);
+        }
+        CHECK((out.flags & k_flag_mask) == want.flags);
 #    ifdef SHNG_ARCH_ARM64
-    CHECK(out.fpsr == want.fpsr);
-    CHECK(out.fpcr == want.fpcr);
+        CHECK(out.fpsr == want.fpsr);
+        CHECK(out.fpcr == want.fpcr);
 #    endif
-    // The harness stored the stack pointer the callback saw, not the one it wrote.
-    CHECK(seen_sp != 0);
-    CHECK(out.sp == seen_sp);
+        // The harness stored the stack pointer the callback saw, not the one it wrote.
+        CHECK(seen_sp != 0);
+        CHECK(out.sp == seen_sp);
 
-    // Without the hook the harness is the identity, which is what the checks above rely on.
-    h->reset();
-    out = {};
-    roundtrip(&in, &out);
-    CHECK(*gprs(out)[0] == *gprs(in)[0]);
-    CHECK(out.xmm[k_xmm_count - 1] == in.xmm[k_xmm_count - 1]);
-    CHECK((out.flags & k_flag_mask) == in.flags);
+        // Without the hook the harness is the identity, which is what the checks above rely on.
+        h->reset();
+        out = {};
+        roundtrip(&in, &out);
+        CHECK(*gprs(out)[0] == *gprs(in)[0]);
+        CHECK(out.xmm[k_xmm_count - 1] == in.xmm[k_xmm_count - 1]);
+        CHECK((out.flags & k_flag_mask) == in.flags);
+    }
+} // namespace
+
+TEST_CASE("every register round-trips through the breakpoint context", "[breakpoint]") {
+    round_trip(breakpoint_kind::software);
 }
+
+#    ifndef SHNG_OS_WINDOWS
+TEST_CASE("every register round-trips through a hardware breakpoint context",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    round_trip(breakpoint_kind::hardware);
+}
+#    endif
 #endif
 
 TEST_CASE("breakpoint callback runs and the function still returns its value", "[breakpoint]") {
@@ -3779,4 +3835,851 @@ TEST_CASE("an undefined instruction under a disabled or destroyed hook reaches t
     calls_reach_previous();
     CHECK(g_hits == 1);
 }
+#endif
+
+#ifndef SHNG_OS_WINDOWS
+namespace {
+    /// Creates a hardware breakpoint hook with the test policies.
+    template<class F>
+    auto hardware_hook(void *target, F &&fn, const options &o = {}) {
+        return breakpoint_hook<none_policies>::create(target,
+                                                      std::forward<F>(fn),
+                                                      o,
+                                                      breakpoint_kind::hardware);
+    }
+
+#    ifdef SHNG_OS_LINUX
+    /// The number of file descriptors the process has open.
+    auto open_fds() -> std::size_t {
+        DIR *dir = opendir("/proc/self/fd");
+        REQUIRE(dir != nullptr);
+        std::size_t n = 0;
+        while (const dirent *e = readdir(dir)) {
+            n += e->d_name[0] != '.' ? 1 : 0;
+        }
+        closedir(dir);
+        // The directory stream's own descriptor.
+        return n - 1;
+    }
+
+    /// Opens a perf hardware breakpoint of `type` and `len` on `address` for thread `tid`, with
+    /// a SIGTRAP carrying `sig_data` when `sigtrap`; returns the descriptor or -1.
+    auto open_raw_breakpoint(pid_t          tid,
+                             std::uintptr_t address,
+                             std::uint32_t  type,
+                             std::uint64_t  len,
+                             bool           sigtrap,
+                             std::uint64_t  sig_data = 0) -> int {
+        perf_event_attr attr {};
+        attr.type           = PERF_TYPE_BREAKPOINT;
+        attr.size           = sizeof(attr);
+        attr.bp_type        = type;
+        attr.bp_addr        = address;
+        attr.bp_len         = len;
+        attr.exclude_kernel = 1;
+        attr.exclude_hv     = 1;
+        if (sigtrap) {
+            attr.sample_period  = 1;
+            attr.sigtrap        = 1;
+            attr.remove_on_exec = 1;
+            attr.sig_data       = sig_data;
+        }
+        return static_cast<int>(
+            syscall(SYS_perf_event_open, &attr, tid, -1, -1, PERF_FLAG_FD_CLOEXEC));
+    }
+
+    /// TRAP_PERF, which neither musl nor glibc before 2.43 defines.
+    constexpr int k_trap_perf = 6;
+#    endif
+} // namespace
+
+TEST_CASE("hardware breakpoint is created, or refused with errc::not_supported",
+          "[breakpoint][hardware]") {
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+    auto h = hardware_hook(at(code, k_add_at), &count_hit);
+#    ifdef SHNG_OS_FREEBSD
+    REQUIRE_FALSE(h.has_value());
+    CHECK(h.error().code == errc::not_supported);
+    CHECK(h.error().os_code == 0);
+    // Refused at creation, not only when it is enabled.
+    auto disabled = hardware_hook(at(code, k_add_at), &count_hit, options {.start_disabled = true});
+    REQUIRE_FALSE(disabled.has_value());
+    CHECK(disabled.error().code == errc::not_supported);
+    CHECK(entry<int_fn>(code)(1) == 2);
+    CHECK(g_hits == 0);
+#    else
+    if (h.has_value()) {
+        CHECK(h->kind() == breakpoint_kind::hardware);
+        CHECK(h->enabled());
+        CHECK(entry<int_fn>(code)(1) == 2);
+        CHECK(g_hits == 1);
+        return;
+    }
+    CHECK(h.error().code == errc::not_supported);
+    CHECK(h.error().os_code != 0);
+    WARN("hardware breakpoints refused: errno "
+         << h.error().os_code << " (" << std::strerror(static_cast<int>(h.error().os_code)) << ")");
+    // Nothing is left behind: the target is free for another hook, and runs unhooked.
+    CHECK(entry<int_fn>(code)(1) == 2);
+    CHECK(g_hits == 0);
+    auto software = breakpoint_hook<none_policies>::create(at(code, k_add_at), &count_hit);
+    REQUIRE(software.has_value());
+    CHECK(entry<int_fn>(code)(1) == 2);
+    CHECK(g_hits == 1);
+#    endif
+}
+
+TEST_CASE("hardware breakpoint runs the callback without writing code", "[breakpoint][hardware]") {
+    require_hardware();
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+    auto h = hardware_hook(at(code, k_add_at), &count_hit);
+    REQUIRE(h.has_value());
+    CHECK(h->kind() == breakpoint_kind::hardware);
+    CHECK(h->original_bytes().empty());
+    CHECK(h->refresh().has_value());
+    CHECK(std::memcmp(code_at(code), k_plus1.data(), k_plus1.size()) == 0);
+    CHECK(entry<int_fn>(code)(1) == 2);
+    CHECK(g_hits == 1);
+    // Every pass traps exactly once: nothing refires after the resume, nothing is missed.
+    for (int i = 0; i < 100; ++i) {
+        CHECK(entry<int_fn>(code)(i) == i + 1);
+    }
+    CHECK(g_hits == 101);
+    CHECK(std::memcmp(code_at(code), k_plus1.data(), k_plus1.size()) == 0);
+
+    // A compiled function, entered through its own first instruction.
+    int (*volatile target)(int, int) = compiled_target();
+    const auto fn                    = target;
+    auto       f                     = hardware_hook(reinterpret_cast<void *>(fn), &count_hit);
+    REQUIRE(f.has_value());
+    CHECK(fn(5, 4) == 19);
+    CHECK(g_hits == 102);
+
+    h->reset();
+    f->reset();
+    CHECK(entry<int_fn>(code)(1) == 2);
+    CHECK(fn(5, 4) == 19);
+    CHECK(g_hits == 102);
+}
+
+TEST_CASE("hardware breakpoint fires on a thread created after the hook",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+    auto h = hardware_hook(at(code, k_add_at), &count_hit);
+    REQUIRE(h.has_value());
+    int         outer = 0;
+    int         inner = 0;
+    std::thread t {[&] {
+        outer = entry<int_fn>(code)(1);
+        // A thread created by a thread that inherited the breakpoint inherits it too.
+        std::thread nested {[&] { inner = entry<int_fn>(code)(2); }};
+        nested.join();
+    }};
+    t.join();
+    CHECK(outer == 2);
+    CHECK(inner == 3);
+    CHECK(g_hits == 2);
+}
+
+TEST_CASE("hardware breakpoint on a thread that existed before the hook",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+    std::atomic<int> phase {0};
+    std::atomic<int> result {0};
+    std::thread      t {[&] {
+        for (int want = 1; want <= 2; ++want) {
+            while (phase.load() != want) {
+                std::this_thread::yield();
+            }
+            result.store(entry<int_fn>(code)(want));
+            phase.store(want + 10);
+        }
+    }};
+    auto             h = hardware_hook(at(code, k_add_at), &count_hit);
+    REQUIRE(h.has_value());
+    phase.store(1);
+    while (phase.load() != 11) {
+        std::this_thread::yield();
+    }
+    CHECK(result.load() == 2);
+    CHECK(g_hits == 1);
+    // Disarmed on that thread as well.
+    REQUIRE(h->disable().has_value());
+    phase.store(2);
+    t.join();
+    CHECK(result.load() == 3);
+    CHECK(g_hits == 1);
+}
+
+TEST_CASE("disable stops the hardware breakpoint; enable restarts it", "[breakpoint][hardware]") {
+    require_hardware();
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+#    ifdef SHNG_OS_LINUX
+    const std::size_t fds = open_fds();
+#    endif
+    auto h = hardware_hook(at(code, k_add_at), &count_hit, options {.start_disabled = true});
+    REQUIRE(h.has_value());
+    CHECK_FALSE(h->enabled());
+    CHECK(h->disable().error().code == errc::not_enabled);
+    CHECK(entry<int_fn>(code)(1) == 2);
+    CHECK(g_hits == 0);
+#    ifdef SHNG_OS_LINUX
+    CHECK(open_fds() == fds);
+#    endif
+
+    REQUIRE(h->enable().has_value());
+    CHECK(h->enable().error().code == errc::already_enabled);
+#    ifdef SHNG_OS_LINUX
+    // One event per thread, at least this one.
+    CHECK(open_fds() > fds);
+#    endif
+    CHECK(entry<int_fn>(code)(1) == 2);
+    CHECK(g_hits == 1);
+
+    REQUIRE(h->disable().has_value());
+#    ifdef SHNG_OS_LINUX
+    // Every event is closed.
+    CHECK(open_fds() == fds);
+#    endif
+    CHECK(entry<int_fn>(code)(1) == 2);
+    CHECK(g_hits == 1);
+    CHECK(std::memcmp(code_at(code), k_plus1.data(), k_plus1.size()) == 0);
+
+    REQUIRE(h->enable().has_value());
+    breakpoint_hook<none_policies> moved {std::move(*h)};
+    CHECK(entry<int_fn>(code)(2) == 3);
+    CHECK(g_hits == 2);
+    moved.reset();
+#    ifdef SHNG_OS_LINUX
+    CHECK(open_fds() == fds);
+#    endif
+    CHECK(entry<int_fn>(code)(2) == 3);
+    CHECK(g_hits == 2);
+}
+
+TEST_CASE("hardware breakpoint callback reads arguments and changes the return path",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    auto code = test::make_code(k_sum);
+    auto ret  = test::make_code(k_ret);
+    REQUIRE(code.address() != 0);
+    REQUIRE(ret.address() != 0);
+    std::uintptr_t a = 0;
+    std::uintptr_t b = 0;
+    auto           h = hardware_hook(at(code), [&](context &ctx) {
+        a = arg0(ctx);
+        b = arg1(ctx);
+        set_result(ctx, 1000);
+        set_pc(ctx, ret.address() | state_bit());
+    });
+    REQUIRE(h.has_value());
+    CHECK(entry<int2_fn>(code)(30, 12) == 1000);
+    CHECK(a == 30);
+    CHECK(b == 12);
+    h->reset();
+    CHECK(entry<int2_fn>(code)(30, 12) == 42);
+}
+
+TEST_CASE("hardware trampoline_rsp = rsp at the entry returns to the caller",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    auto h = hardware_hook(at(code), [](context &ctx) {
+        set_result(ctx, 77);
+        return_to_caller(ctx);
+    });
+    REQUIRE(h.has_value());
+    CHECK(entry<int_fn>(code)(1) == 77);
+    CHECK(entry<int_fn>(code)(5) == 77);
+}
+
+TEST_CASE("hardware breakpoint inside a hardware breakpoint callback", "[breakpoint][hardware]") {
+    require_hardware();
+    auto outer_code = test::make_code(k_plus1);
+    auto inner_code = test::make_code(k_plus1);
+    REQUIRE(outer_code.address() != 0);
+    REQUIRE(inner_code.address() != 0);
+    int  inner_calls  = 0;
+    int  outer_calls  = 0;
+    int  inner_result = 0;
+    auto inner        = hardware_hook(at(inner_code, k_add_at), [&](context &) { ++inner_calls; });
+    REQUIRE(inner.has_value());
+    auto outer = hardware_hook(at(outer_code, k_add_at), [&](context &) {
+        ++outer_calls;
+        inner_result = entry<int_fn>(inner_code)(10);
+    });
+    REQUIRE(outer.has_value());
+    CHECK(entry<int_fn>(outer_code)(1) == 2);
+    CHECK(outer_calls == 1);
+    CHECK(inner_calls == 1);
+    CHECK(inner_result == 11);
+
+    // And a software breakpoint inside a hardware one's callback.
+    inner->reset();
+    auto soft = breakpoint_hook<none_policies>::create(at(inner_code, k_add_at),
+                                                       [&](context &) { ++inner_calls; });
+    REQUIRE(soft.has_value());
+    CHECK(entry<int_fn>(outer_code)(1) == 2);
+    CHECK(outer_calls == 2);
+    CHECK(inner_calls == 2);
+}
+
+namespace {
+    /// Hits counted on the thread that took them.
+    thread_local int t_hits = 0;
+
+    void count_thread_hit(context & /*ctx*/) {
+        ++t_hits;
+        g_hits.fetch_add(1);
+    }
+} // namespace
+
+TEST_CASE("hardware breakpoint reaches threads created while it is being enabled",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+    for (int round = 0; round < 10; ++round) {
+        std::atomic<bool> stop {false};
+        std::atomic<bool> hooked {false};
+        std::atomic<int>  missed {0};
+        std::atomic<int>  doubled {0};
+        std::atomic<int>  after {0};
+        // A thread that keeps creating threads, each of which calls the target once.
+        std::thread spawner {[&] {
+            while (!stop.load()) {
+                // Read before the thread is created: true means it is created after the
+                // hook was enabled, by a thread that was armed then, so it inherits it.
+                const bool  created_after = hooked.load();
+                std::thread worker {[&, created_after] {
+                    t_hits = 0;
+                    static_cast<void>(entry<int_fn>(code)(1));
+                    if (t_hits > 1) {
+                        doubled.fetch_add(1);
+                    }
+                    if (created_after) {
+                        after.fetch_add(1);
+                        if (t_hits != 1) {
+                            missed.fetch_add(1);
+                        }
+                    }
+                }};
+                worker.join();
+            }
+        }};
+        std::this_thread::sleep_for(std::chrono::milliseconds {2});
+        auto h = hardware_hook(at(code, k_add_at), &count_thread_hit);
+        REQUIRE(h.has_value());
+        hooked.store(true);
+        while (after.load() < 20) {
+            std::this_thread::yield();
+        }
+        stop.store(true);
+        spawner.join();
+        CHECK(missed.load() == 0);
+        CHECK(doubled.load() == 0);
+    }
+}
+
+namespace {
+    /// A chain of threads, each of which calls the target, creates the next and exits, so a
+    /// listing of the process's threads is never the same twice. Stopped and waited for when
+    /// it goes out of scope.
+    class relay {
+      public:
+        explicit relay(const test::code_buffer &code) : code_ {&code} {
+            std::thread {[this] { run(); }}.detach();
+        }
+        relay(const relay &)                     = delete;
+        auto operator=(const relay &) -> relay & = delete;
+        relay(relay &&)                          = delete;
+        auto operator=(relay &&) -> relay &      = delete;
+        ~relay() {
+            stop_.store(true);
+            while (!done_.load()) {
+                std::this_thread::yield();
+            }
+        }
+
+        [[nodiscard]] auto runs() const -> int { return runs_.load(); }
+        [[nodiscard]] auto doubled() const -> int { return doubled_.load(); }
+
+      private:
+        void run() {
+            t_hits = 0;
+            static_cast<void>(entry<int_fn>(*code_)(1));
+            if (t_hits > 1) {
+                doubled_.fetch_add(1);
+            }
+            runs_.fetch_add(1);
+            if (stop_.load()) {
+                done_.store(true);
+                return;
+            }
+            std::thread {[this] { run(); }}.detach();
+        }
+
+        const test::code_buffer *code_;
+        std::atomic<bool>        stop_ {false};
+        std::atomic<bool>        done_ {false};
+        std::atomic<int>         runs_ {0};
+        std::atomic<int>         doubled_ {0};
+    };
+} // namespace
+
+// Each thread creates the next before an enable can arm it, so the chain may stay unarmed:
+// what the class documents for threads created while it is enabled. Enabling still ends, and
+// the copies it gives such threads do not add up and crowd out other hooks.
+TEST_CASE("hardware breakpoint enable returns while threads keep replacing each other",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    auto code  = test::make_code(k_plus1);
+    auto other = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    REQUIRE(other.address() != 0);
+    for (int round = 0; round < 10; ++round) {
+        const relay r {code};
+        std::this_thread::sleep_for(std::chrono::milliseconds {2});
+        auto h = hardware_hook(at(code, k_add_at), &count_thread_hit);
+        REQUIRE(h.has_value());
+        int  other_hits = 0;
+        auto o          = hardware_hook(at(other, k_add_at), [&](context &) { ++other_hits; });
+        REQUIRE(o.has_value());
+        // The threads that were there before have it.
+        CHECK(entry<int_fn>(other)(1) == 2);
+        CHECK(other_hits == 1);
+        const int runs = r.runs();
+        while (r.runs() < runs + 20) {
+            std::this_thread::yield();
+        }
+        CHECK(r.doubled() == 0);
+    }
+}
+
+#    if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+TEST_CASE("fifth hardware breakpoint is not_enough_space", "[breakpoint][hardware]") {
+    require_hardware();
+    std::vector<test::code_buffer> codes;
+    for (int i = 0; i < 5; ++i) {
+        codes.push_back(test::make_code(k_plus1));
+        REQUIRE(codes.back().address() != 0);
+    }
+    g_hits = 0;
+    std::vector<breakpoint_hook<none_policies>> hooks;
+    for (std::size_t i = 0; i < 4; ++i) {
+        auto h = hardware_hook(at(codes[i], k_add_at), &count_hit);
+        REQUIRE(h.has_value());
+        hooks.push_back(std::move(*h));
+    }
+    auto fifth = hardware_hook(at(codes[4], k_add_at), &count_hit);
+    REQUIRE_FALSE(fifth.has_value());
+    CHECK(fifth.error().code == errc::not_enough_space);
+    CHECK(fifth.error().os_code == ENOSPC);
+    for (std::size_t i = 0; i < 5; ++i) {
+        CHECK(entry<int_fn>(codes[i])(1) == 2);
+    }
+    CHECK(g_hits == 4);
+    // A free debug register makes room for it.
+    hooks.front().reset();
+    fifth = hardware_hook(at(codes[4], k_add_at), &count_hit);
+    REQUIRE(fifth.has_value());
+    CHECK(entry<int_fn>(codes[4])(1) == 2);
+    CHECK(g_hits == 5);
+}
+
+TEST_CASE("a hardware breakpoint callback that resumes at the target runs it once",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    const std::uintptr_t target = code.address() + k_add_at;
+    int                  calls  = 0;
+    auto                 h      = hardware_hook(at(code, k_add_at), [&](context &ctx) {
+        // The instruction runs at its own address, unhooked: RF, which the kernel set for the
+        // fault, keeps it from trapping again at once.
+        ++calls;
+        set_pc(ctx, target);
+    });
+    REQUIRE(h.has_value());
+    CHECK(entry<int_fn>(code)(1) == 2);
+    CHECK(calls == 1);
+    CHECK(entry<int_fn>(code)(2) == 3);
+    CHECK(calls == 2);
+}
+
+TEST_CASE("a fourth hardware breakpoint enables while threads come and go",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    std::vector<test::code_buffer> codes;
+    for (int i = 0; i < 4; ++i) {
+        codes.push_back(test::make_code(k_plus1));
+        REQUIRE(codes.back().address() != 0);
+    }
+    g_hits = 0;
+    std::vector<breakpoint_hook<none_policies>> hooks;
+    for (std::size_t i = 0; i < 3; ++i) {
+        auto h = hardware_hook(at(codes[i], k_add_at), &count_hit);
+        REQUIRE(h.has_value());
+        hooks.push_back(std::move(*h));
+    }
+    // Every worker inherits the three, and the fourth from the spawner once that has it; a
+    // worker the enable then also lists must not be given a second copy it has no room for.
+    std::atomic<bool> stop {false};
+    std::thread       spawner {[&] {
+        while (!stop.load()) {
+            std::thread {[&] { static_cast<void>(entry<int_fn>(codes[0])(1)); }}.join();
+        }
+    }};
+    std::this_thread::sleep_for(std::chrono::milliseconds {2});
+    for (int round = 0; round < 10; ++round) {
+        auto fourth = hardware_hook(at(codes[3], k_add_at), &count_hit);
+        CHECK(fourth.has_value());
+        if (!fourth.has_value()) {
+            CHECK(fourth.error().os_code == 0);
+            break;
+        }
+        const int before = g_hits.load();
+        CHECK(entry<int_fn>(codes[3])(1) == 2);
+        CHECK(g_hits.load() > before);
+    }
+    stop.store(true);
+    spawner.join();
+}
+
+#        ifdef SHNG_OS_LINUX
+TEST_CASE("a hardware enable that fails on one thread leaves no thread armed",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    std::vector<test::code_buffer> codes;
+    for (int i = 0; i < 4; ++i) {
+        codes.push_back(test::make_code(k_plus1));
+        REQUIRE(codes.back().address() != 0);
+    }
+    g_hits = 0;
+    // Another thread whose four debug registers fill up one hook earlier than this thread's:
+    // it carries a watchpoint of its own.
+    alignas(8) static int watched = 0;
+    std::atomic<int>      phase {0};
+    std::atomic<int>      result {0};
+    std::atomic<int>      watch_fd {-1};
+    std::thread           t {[&] {
+        watch_fd.store(open_raw_breakpoint(static_cast<pid_t>(syscall(SYS_gettid)),
+                                           reinterpret_cast<std::uintptr_t>(&watched),
+                                           HW_BREAKPOINT_W,
+                                           HW_BREAKPOINT_LEN_4,
+                                           false));
+        phase.store(1);
+        while (phase.load() != 2) {
+            std::this_thread::yield();
+        }
+        result.store(entry<int_fn>(codes[0])(5));
+        phase.store(3);
+    }};
+    while (phase.load() != 1) {
+        std::this_thread::yield();
+    }
+    REQUIRE(watch_fd.load() >= 0);
+    const std::size_t fds = open_fds();
+
+    std::vector<breakpoint_hook<none_policies>> hooks;
+    for (std::size_t i = 0; i < 3; ++i) {
+        auto h = hardware_hook(at(codes[i], k_add_at), &count_hit);
+        REQUIRE(h.has_value());
+        hooks.push_back(std::move(*h));
+    }
+    // This thread has a register left, the other has not.
+    auto fourth =
+        hardware_hook(at(codes[3], k_add_at), &count_hit, options {.start_disabled = true});
+    REQUIRE(fourth.has_value());
+    const std::size_t armed_fds = open_fds();
+    const auto        r         = fourth->enable();
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().code == errc::not_enough_space);
+    CHECK_FALSE(fourth->enabled());
+    // Whatever was armed before the failure is closed again.
+    CHECK(open_fds() == armed_fds);
+    CHECK(entry<int_fn>(codes[3])(1) == 2);
+    CHECK(g_hits == 0);
+    // The three that fit work on both threads.
+    CHECK(entry<int_fn>(codes[0])(1) == 2);
+    CHECK(g_hits == 1);
+    phase.store(2);
+    while (phase.load() != 3) {
+        std::this_thread::yield();
+    }
+    CHECK(result.load() == 6);
+    CHECK(g_hits == 2);
+    t.join();
+    close(watch_fd.load());
+    hooks.clear();
+    fourth->reset();
+    CHECK(open_fds() == fds - 1);
+}
+#        endif
+#    endif
+
+#    ifdef SHNG_OS_LINUX
+namespace {
+    /// Whether the running kernel is at least `major`.`minor`, from uname's release.
+    auto kernel_at_least(int major, int minor) -> bool {
+        utsname u {};
+        REQUIRE(uname(&u) == 0);
+        int         have_major = 0;
+        int         have_minor = 0;
+        const char *p          = static_cast<const char *>(u.release);
+        for (; *p >= '0' && *p <= '9'; ++p) {
+            have_major = (have_major * 10) + (*p - '0');
+        }
+        if (*p == '.') {
+            for (++p; *p >= '0' && *p <= '9'; ++p) {
+                have_minor = (have_minor * 10) + (*p - '0');
+            }
+        }
+        return have_major > major || (have_major == major && have_minor >= minor);
+    }
+
+    /// The perf event descriptors the process has open.
+    auto perf_fds() -> std::size_t {
+        DIR *dir = opendir("/proc/self/fd");
+        REQUIRE(dir != nullptr);
+        std::size_t n = 0;
+        while (const dirent *e = readdir(dir)) {
+            std::array<char, 64> link {};
+            const auto len = readlinkat(dirfd(dir), e->d_name, link.data(), link.size() - 1);
+            n += len > 0 && std::string_view {link.data(), static_cast<std::size_t>(len)} ==
+                                "anon_inode:[perf_event]"
+                     ? 1
+                     : 0;
+        }
+        closedir(dir);
+        return n;
+    }
+} // namespace
+
+TEST_CASE("child: a hardware breakpoint hit while SIGTRAP is blocked", "[.breakpoint_child]") {
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+    auto h = hardware_hook(at(code, k_add_at), &count_hit);
+    REQUIRE(h.has_value());
+    const int   before = previous::calls.load();
+    int         result = 0;
+    std::thread t {[&] {
+        sigset_t trap;
+        sigemptyset(&trap);
+        sigaddset(&trap, SIGTRAP);
+        pthread_sigmask(SIG_BLOCK, &trap, nullptr);
+        // Before Linux 5.19 the kernel forces the signal at the hit, which kills the process.
+        result = entry<int_fn>(code)(1);
+        // From 5.19 the signal waits and arrives here, far from the target, and is dropped.
+        pthread_sigmask(SIG_UNBLOCK, &trap, nullptr);
+    }};
+    t.join();
+    CHECK(result == 2);
+    CHECK(g_hits == 0);
+    CHECK(previous::calls.load() == before);
+    // Still armed.
+    CHECK(entry<int_fn>(code)(1) == 2);
+    CHECK(g_hits == 1);
+}
+
+TEST_CASE("a hardware breakpoint hit while SIGTRAP is blocked kills before Linux 5.19 and is "
+          "missed from it",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    const int status =
+        run_child("child: a hardware breakpoint hit while SIGTRAP is blocked", "handler");
+    if (kernel_at_least(5, 19)) {
+        CHECK(WIFEXITED(status));
+        CHECK(WEXITSTATUS(status) == 0);
+    } else {
+        CHECK(WIFSIGNALED(status));
+        CHECK(WTERMSIG(status) == SIGTRAP);
+    }
+}
+
+TEST_CASE("a forked child closes its copies of a hardware hook's events",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits                = 0;
+    const std::size_t fds = perf_fds();
+    auto              h   = hardware_hook(at(code, k_add_at), &count_hit);
+    REQUIRE(h.has_value());
+    REQUIRE(perf_fds() > fds);
+    // The parent lets the child go through `pipe_fds`; the child says it runs through `ready`.
+    std::array<int, 2> pipe_fds {};
+    std::array<int, 2> ready {};
+    REQUIRE(pipe(pipe_fds.data()) == 0);
+    REQUIRE(pipe(ready.data()) == 0);
+    const pid_t child = fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        // No events of the parent's survive here, as descriptors or as breakpoints.
+        close(pipe_fds[1]);
+        close(ready[0]);
+        const bool closed = perf_fds() == fds;
+        const int  result = entry<int_fn>(code)(1);
+        const auto hits   = g_hits.load();
+        char       c      = 0;
+        static_cast<void>(write(ready[1], &c, 1));
+        static_cast<void>(read(pipe_fds[0], &c, 1));
+        _exit(closed && result == 2 && hits == 0 ? 0 : 1);
+    }
+    close(pipe_fds[0]);
+    close(ready[1]);
+    // Lets the child go and reaps it however the test ends.
+    struct release_child {
+        release_child(pid_t child_pid, int write_fd) : pid {child_pid}, fd {write_fd} {}
+
+        pid_t pid;
+        int   fd;
+        int   status {};
+        bool  reaped {};
+
+        void release() {
+            if (!reaped) {
+                close(fd);
+                reaped = waitpid(pid, &status, 0) == pid;
+            }
+        }
+        release_child(const release_child &)                     = delete;
+        auto operator=(const release_child &) -> release_child & = delete;
+        release_child(release_child &&)                          = delete;
+        auto operator=(release_child &&) -> release_child &      = delete;
+        ~release_child() { release(); }
+    } guard {child, pipe_fds[1]};
+    // The child closed its copies as it started, before its own code ran.
+    char c = 0;
+    REQUIRE(read(ready[0], &c, 1) == 1);
+    close(ready[0]);
+    const int before = previous::calls.load();
+    // With the child still alive, disabling ends the events: their debug registers are free
+    // again, which the child's copies of the descriptors would otherwise prevent.
+    REQUIRE(h->disable().has_value());
+    CHECK(perf_fds() == fds);
+#        if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+    {
+        std::vector<test::code_buffer>              codes;
+        std::vector<breakpoint_hook<none_policies>> hooks;
+        for (int i = 0; i < 4; ++i) {
+            codes.push_back(test::make_code(k_plus1));
+            REQUIRE(codes.back().address() != 0);
+            auto other = hardware_hook(at(codes.back(), k_add_at), &count_hit);
+            REQUIRE(other.has_value());
+            hooks.push_back(std::move(*other));
+        }
+        CHECK(entry<int_fn>(codes.back())(1) == 2);
+        CHECK(g_hits == 1);
+        g_hits = 0;
+    }
+#        endif
+    for (int i = 0; i < 10; ++i) {
+        CHECK(entry<int_fn>(code)(i) == i + 1);
+    }
+    h->reset();
+    CHECK(entry<int_fn>(code)(1) == 2);
+    CHECK(g_hits == 0);
+    CHECK(previous::calls.load() == before);
+    guard.release();
+    REQUIRE(guard.reaped);
+    CHECK(WIFEXITED(guard.status));
+    CHECK(WEXITSTATUS(guard.status) == 0);
+}
+
+TEST_CASE("child: hardware hooks enabled and disabled while another thread forks",
+          "[.breakpoint_child]") {
+    // A deadlock between fork and enabling or disabling ends the process instead of the run.
+    alarm(60);
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    std::atomic<bool> stop {false};
+    std::atomic<int>  forks {0};
+    std::thread       forker {[&] {
+        while (!stop.load()) {
+            const pid_t pid = fork();
+            if (pid == 0) {
+                _exit(0);
+            }
+            if (pid > 0) {
+                waitpid(pid, nullptr, 0);
+                forks.fetch_add(1);
+            }
+        }
+    }};
+    // The first enable of this process, which registers the fork handlers, races the forks.
+    g_hits = 0;
+    for (int i = 0; i < 20; ++i) {
+        auto h = hardware_hook(at(code, k_add_at), &count_hit);
+        REQUIRE(h.has_value());
+        CHECK(entry<int_fn>(code)(1) == 2);
+        h->reset();
+    }
+    while (forks.load() < 20) {
+        std::this_thread::yield();
+    }
+    stop.store(true);
+    forker.join();
+    CHECK(g_hits == 20);
+    alarm(0);
+}
+
+TEST_CASE("hardware hooks enabled and disabled while another thread forks",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    for (int i = 0; i < 10; ++i) {
+        const int status =
+            run_child("child: hardware hooks enabled and disabled while another thread forks",
+                      "handler");
+        CHECK(WIFEXITED(status));
+        CHECK(WEXITSTATUS(status) == 0);
+    }
+}
+
+TEST_CASE("a foreign perf SIGTRAP reaches the previous handler past a hardware hook",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    REQUIRE(previous::installed);
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+    auto h = hardware_hook(at(code, k_add_at), &count_hit);
+    REQUIRE(h.has_value());
+
+    // The application's own sigtrap watchpoint, on this thread only.
+    alignas(8) static volatile int watched = 0;
+    const int fd = open_raw_breakpoint(0,
+                                       reinterpret_cast<std::uintptr_t>(&watched),
+                                       HW_BREAKPOINT_W,
+                                       HW_BREAKPOINT_LEN_4,
+                                       true,
+                                       0x1234);
+    REQUIRE(fd >= 0);
+    const int before = previous::calls.load();
+    watched          = 1;
+    CHECK(previous::calls.load() == before + 1);
+    CHECK(previous::last_code.load() == k_trap_perf);
+    close(fd);
+
+    // Ours still works and is not passed on.
+    CHECK(entry<int_fn>(code)(1) == 2);
+    CHECK(g_hits == 1);
+    CHECK(previous::calls.load() == before + 1);
+}
+#    endif
 #endif

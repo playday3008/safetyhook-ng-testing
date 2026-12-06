@@ -265,3 +265,18 @@ namespace shng::detail::bp {
     }
 #endif
 } // namespace shng::detail::bp
+
+#ifndef SHNG_OS_LINUX
+namespace shng::detail::bp {
+    // FreeBSD lets only a tracing process set debug registers (PT_SETDBREGS).
+    auto hw_arm(record &r) -> std::expected<void, error> {
+        return make_error(errc::not_supported, r.trap_address);
+    }
+
+    void hw_disarm(record & /*r*/) {}
+
+    auto hw_refresh(record & /*r*/) -> std::expected<void, error> {
+        return {};
+    }
+} // namespace shng::detail::bp
+#endif

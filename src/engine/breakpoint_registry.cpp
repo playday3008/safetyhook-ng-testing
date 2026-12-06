@@ -293,8 +293,10 @@ namespace shng::detail::bp {
             if (found == nullptr) {
                 return;
             }
-            // The tombstone first, so a handler never finds the address in neither place.
-            found->last_address.store(r.trap_address);
+            // The tombstone first, so a handler never finds the address in neither place. A
+            // hardware breakpoint wrote nothing, so a trap there later is not a stale one of
+            // its; the perf handler knows its own traps without the registry.
+            found->last_address.store(r.kind == breakpoint_kind::software ? r.trap_address : 0);
             found->address.store(0);
             found->rec.store(nullptr);
             found->retired_at = ++g_retractions;
@@ -489,7 +491,7 @@ namespace shng::detail::bp {
         return g_publications.load();
     }
 
-    auto acquire(std::uintptr_t trap_address) -> found {
+    auto acquire(std::uintptr_t trap_address, breakpoint_kind kind) -> found {
         const auto bound   = g_bound.load();
         bool       retired = false;
         for (std::size_t i = 0; i < bound; ++i) {
@@ -505,6 +507,10 @@ namespace shng::detail::bp {
             // so the record is alive until the count below is in place.
             record *r = e.rec.load();
             if (r != nullptr && r->trap_address == trap_address) {
+                if (r->kind != kind) {
+                    e.users.fetch_sub(1);
+                    continue;
+                }
                 if (r->armed.load()) {
                     r->active.fetch_add(1);
                     e.users.fetch_sub(1);

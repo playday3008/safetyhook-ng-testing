@@ -214,7 +214,7 @@ namespace shng {
     ///   has none of these limits.
     ///
     /// At most one breakpoint hook exists per target address, enabled or not, and at most 256
-    /// software breakpoint hooks per process.
+    /// breakpoint hooks, software and hardware, per process.
     ///
     /// Move-only. Destroying the hook (or reset()) disables it, waits until no thread is inside
     /// its callback, then makes sure no thread is still on its way from the handler into the
@@ -290,7 +290,82 @@ namespace shng {
     /// the hook stays armed. Two hooks whose callbacks each reset the other from different
     /// threads wait for each other forever.
     ///
-    /// breakpoint_kind::hardware is not implemented yet and fails with errc::not_supported.
+    /// A hardware breakpoint (breakpoint_kind::hardware) writes no code: a CPU debug register
+    /// raises the trap, so original_bytes() is empty, the target's bytes never change and the
+    /// observer is told nothing. The handler resumes the thread through the same slot, with the
+    /// same callback contract and the same reset() protocol as a software breakpoint; disable()
+    /// writes nothing and freezes no thread, so `Policies::threads` is used only by reset().
+    ///
+    /// On Linux each enabled hardware hook is one perf_event_open execute breakpoint per thread
+    /// (PERF_TYPE_BREAKPOINT, HW_BREAKPOINT_X, user mode only) that raises a synchronous SIGTRAP
+    /// with si_code TRAP_PERF on the thread that hits it. The handler knows its own by the
+    /// event's sig_data, which si_perf_data returns; every other perf SIGTRAP reaches the
+    /// previous action. Requirements, else creation (or enable()) fails with
+    /// errc::not_supported and perf_event_open's errno in os_code:
+    /// - Linux 5.13 or later, for attr.sigtrap (older kernels: EINVAL or E2BIG);
+    /// - perf_event_paranoid 2 or lower, or CAP_PERFMON (a distribution or Android kernel with 3
+    ///   denies it: EACCES), and no security module or seccomp filter that refuses the call
+    ///   (EACCES, EPERM);
+    /// - a kernel and CPU with perf execute breakpoints: x86, arm64, and ARM32 v6/v7 with monitor
+    ///   debug mode (ENOENT, EOPNOTSUPP or ENODEV otherwise, RISC-V among them); qemu-user has no
+    ///   perf_event_open at all (ENOSYS).
+    ///
+    /// Threads. Enabling arms every thread of the process, listed as threads::linux_signal_stop
+    /// lists them and again until a listing finds nothing new (at most 64 times while threads
+    /// keep appearing). The threads that exist when enabling starts, and every thread they
+    /// create from then on, have the breakpoint: an armed thread passes it to the threads it
+    /// creates, so refresh() has nothing to do. A thread created while enabling runs is armed
+    /// too if a listing finds it, but cannot be told from one that inherited the breakpoint, so
+    /// it gets a copy of its own that the threads it creates do not inherit: if it had inherited
+    /// one, the copy occupies a second debug register while the thread lives (where there is no
+    /// room for it, the thread is taken to have inherited it); if not, the threads it creates
+    /// later do not trap. A thread created while enabling runs by a thread that was not armed
+    /// yet, and gone or not yet listed when the listings end, does not trap either.
+    ///
+    /// Limits. A thread has as many breakpoint registers as the CPU (4 on x86, shared with data
+    /// breakpoints; the CPU's count on ARM), shared by every hardware hook, the process's own
+    /// perf breakpoints and a debugger. A hook that does not fit on every thread fails with
+    /// errc::not_enough_space (os_code ENOSPC) and is armed on none; so does every hook on an
+    /// ARM32 kernel whose debug architecture it does not support, which reports no registers at
+    /// all. An enabled hook holds a file descriptor for each thread it armed itself: those that
+    /// existed when it was enabled, and those the listings found created meanwhile, which under
+    /// heavy thread creation can be many more, all kept until it is disabled. At most 4096, and
+    /// errc::not_enough_space beyond that or past RLIMIT_NOFILE (EMFILE, ENFILE). ENOMEM from
+    /// the kernel is errc::bad_allocation. (A kernel whose breakpoint bookkeeping failed at boot
+    /// has no breakpoint PMU, and reports ENOENT: errc::not_supported.) Hardware hooks count
+    /// toward the 256 breakpoint hooks a process can have.
+    ///
+    /// Signals. A hit on a thread that has SIGTRAP blocked kills the process on Linux 5.13 to
+    /// 5.18, which force the signal as for a software breakpoint. From Linux 5.19 the thread
+    /// runs the instruction and the signal waits until it unblocks SIGTRAP, when it is dropped:
+    /// that hit is missed. On x86 an execute breakpoint is a fault, and the kernel sets RF in
+    /// the context so the instruction can run once without trapping again; the thread resumes
+    /// in the slot, where RF covers the copy, so the breakpoint fires again on the next pass, and
+    /// a callback that sets pc to the target itself runs it once unhooked. The handler leaves a
+    /// thread on the target itself only for a hit of a hook whose events are already closed
+    /// (disabled or destroyed meanwhile), where nothing can fire again. Not verified on ARM
+    /// (qemu-user has no perf_event_open, and no ARM hardware was at hand): that the ARM kernels'
+    /// own step past a hit breakpoint (arm64: a single step; ARM32: a mismatch breakpoint)
+    /// combines with a context the handler moved into the slot, and with a return to the
+    /// target after the event is gone.
+    ///
+    /// exec and fork. The events are removed on exec (attr.remove_on_exec, which the kernel
+    /// requires with sigtrap), and their descriptors are close-on-exec. A child of fork() gets
+    /// none of the events (attr.inherit_thread), so the hook never fires there although it
+    /// reports enabled; the library closes the child's copies of the descriptors as the child
+    /// starts (a pthread_atfork handler, registered the first time a hardware hook is enabled),
+    /// so they neither keep the parent's events alive after the parent disables them nor hold
+    /// debug registers. A child created without the fork handlers (a raw clone, vfork) keeps
+    /// the copies until it execs or exits. fork() waits while another thread enables or
+    /// disables a hardware hook. That wait is on a lock the enabling or disabling thread holds
+    /// throughout, so a breakpoint callback that runs on that thread meanwhile (a hook on a
+    /// function enabling or disabling calls: open, read, getdents, close, the perf_event_open
+    /// system call) must not fork, nor enable or disable a hardware hook: it would wait for
+    /// itself forever.
+    ///
+    /// FreeBSD lets only a tracing process set debug registers, so a hardware hook fails with
+    /// errc::not_supported (no os_code) at creation there. Windows: not implemented yet,
+    /// errc::not_supported.
     template<policy_pack Policies = default_policies>
     class breakpoint_hook {
       public:
@@ -314,8 +389,9 @@ namespace shng {
         /// the hook is then enabled once, and an enable failure is returned as is. Fails with
         /// errc::invalid_argument for a null `target` or `fn` or a target that already has a
         /// breakpoint hook, errc::not_enough_space when the process has 256 already,
-        /// errc::not_supported where breakpoint hooks are not implemented, and otherwise with
-        /// the decoder's, the relocator's or the allocator's error.
+        /// errc::not_supported where breakpoint hooks (or hardware ones) are not implemented,
+        /// and otherwise with the decoder's, the relocator's or the allocator's error; see the
+        /// class description for what enabling a hardware breakpoint can fail with.
         [[nodiscard]] static auto create(void           *target,
                                          mid_fn          fn,
                                          const options  &o    = {},
@@ -370,7 +446,9 @@ namespace shng {
             return {s_.original.data(), s_.trap_size};
         }
 
-        /// Writes the trap. errc::already_enabled if it is in place.
+        /// Writes the trap (hardware: arms the breakpoint on every thread). errc::already_enabled
+        /// if it is in place. A hardware breakpoint that cannot be armed on every thread is armed
+        /// on none; a thread that reached it meanwhile may have run the callback.
         [[nodiscard]] auto enable() -> std::expected<void, error> {
             if (s_.rec == nullptr) {
                 return make_error(errc::invalid_argument);
@@ -380,6 +458,18 @@ namespace shng {
             }
             if (auto r = detail::bp::ensure_handler(); !r) {
                 return r;
+            }
+            if (s_.kind == breakpoint_kind::hardware) {
+                // Armed before the first thread can trap on it. A thread may trap even if the
+                // arming fails in the end, so from here on one may be in the slot.
+                s_.was_enabled = true;
+                s_.rec->armed.store(true);
+                if (auto r = detail::bp::hw_arm(*s_.rec); !r) {
+                    s_.rec->armed.store(false);
+                    return r;
+                }
+                s_.enabled = true;
+                return {};
             }
             // Counted as possibly in memory, and armed, before the trap exists: a thread that
             // traps on it finds it armed, or at least knows whose trap it is.
@@ -401,14 +491,21 @@ namespace shng {
         }
 
         /// Writes the original bytes back and moves every thread that is in the slot back to
-        /// the target. errc::not_enabled if the trap is not in place. A thread that trapped
-        /// just before may still run the callback once.
+        /// the target (hardware: disarms the breakpoint on every thread; a thread in the slot
+        /// runs on through it). errc::not_enabled if the trap is not in place. A thread that
+        /// trapped just before may still run the callback once.
         [[nodiscard]] auto disable() -> std::expected<void, error> {
             if (s_.rec == nullptr) {
                 return make_error(errc::invalid_argument);
             }
             if (!s_.enabled) {
                 return make_error(errc::not_enabled, s_.target);
+            }
+            if (s_.kind == breakpoint_kind::hardware) {
+                detail::bp::hw_disarm(*s_.rec);
+                s_.rec->armed.store(false);
+                s_.enabled = false;
+                return {};
             }
             if (auto r = write_frozen({s_.back_maps.data(), s_.back_count}, original_bytes()); !r) {
                 return r;
@@ -427,8 +524,15 @@ namespace shng {
         }
 
         [[nodiscard]] auto enabled() const -> bool { return s_.enabled; }
-        /// Windows: re-arms a hardware breakpoint on every current thread. Elsewhere a no-op.
-        [[nodiscard]] auto refresh() -> std::expected<void, error> { return {}; }
+        /// Arms an enabled hardware breakpoint on threads that have not got it: on Windows the
+        /// threads created since it was enabled. On Linux, where every thread has it, and for a
+        /// software or disabled hook, a no-op.
+        [[nodiscard]] auto refresh() -> std::expected<void, error> {
+            if (s_.rec == nullptr || s_.kind != breakpoint_kind::hardware || !s_.enabled) {
+                return {};
+            }
+            return detail::bp::hw_refresh(*s_.rec);
+        }
 
         /// Disables, waits for the callbacks in flight, frees everything and leaves an empty
         /// hook; see the class description for what is leaked instead when that cannot be
@@ -573,9 +677,14 @@ namespace shng {
             if (t == 0) {
                 return make_error(errc::invalid_argument, t);
             }
-            if (kind != breakpoint_kind::software) {
+            if (kind != breakpoint_kind::software && kind != breakpoint_kind::hardware) {
+                return make_error(errc::invalid_argument, t);
+            }
+#ifndef SHNG_OS_LINUX
+            if (kind == breakpoint_kind::hardware) {
                 return make_error(errc::not_supported, t);
             }
+#endif
 
             // NOLINTNEXTLINE(misc-const-correctness)
             void *space =
@@ -590,6 +699,7 @@ namespace shng {
             rec->user         = user;
             rec->trap_address = trap_address_of(t);
             rec->kind         = kind;
+            rec->thumb        = rec->trap_address != t;
             // Published before the target is decoded, so a target that already holds another
             // hook's trap is refused instead of analysed.
             if (auto r = detail::bp::publish(*rec); !r) {
@@ -630,9 +740,11 @@ namespace shng {
             rec->return_trap   = plan->return_trap;
             rec->branch_trap   = plan->branch_trap;
             rec->branch_target = plan->branch_target;
-            out.s_.trap        = plan->trap;
-            out.s_.original    = plan->original;
-            out.s_.trap_size   = plan->trap_size;
+            if (kind == breakpoint_kind::software) {
+                out.s_.trap      = plan->trap;
+                out.s_.original  = plan->original;
+                out.s_.trap_size = plan->trap_size;
+            }
             out.s_.back_maps   = plan->back_maps;
             out.s_.back_count  = plan->back_count;
             out.s_.slot_pinned = plan->slot_pinned;

@@ -25,8 +25,16 @@ namespace shng {
 
 /// What breakpoint_hook shares with the process-wide trap handler.
 namespace shng::detail::bp {
-    /// Most software breakpoint hooks that can exist in one process at a time.
+    /// Most breakpoint hooks, software and hardware, that can exist in one process at a time.
     inline constexpr std::size_t k_max_breakpoints = 256;
+
+    /// Most threads one hardware breakpoint hook arms directly on Linux: those that exist when
+    /// it is enabled and those created while it is being enabled that its listings find.
+    /// Threads created later by armed threads inherit it and are not counted.
+    inline constexpr std::size_t k_max_hw_threads = 4096;
+
+    /// What arms a hardware breakpoint on the OS; defined per OS.
+    struct hw_events;
 
     /// One breakpoint hook as the trap handler sees it. The hook owns the record and keeps it
     /// at one address from publish() until retract() and wait_idle() have returned. Every field
@@ -62,6 +70,11 @@ namespace shng::detail::bp {
         /// somebody else's.
         std::atomic<std::uint32_t> trap_writes {0};
         breakpoint_kind            kind {};
+        /// Hardware, ARM32: the target is Thumb code.
+        bool thumb {};
+        /// Hardware: what arms the breakpoint while it is armed, else null. Owned by hw_arm()
+        /// and hw_disarm(); the handler never reads it.
+        hw_events *events {};
     };
 
     /// The slot of a record, for settle(): its address range and the maps that move a thread
@@ -143,6 +156,26 @@ namespace shng::detail::bp {
     /// Whether the calling thread is inside the callback of `r` (at any nesting depth), where
     /// wait_idle(r) would never return.
     SHNG_API auto inside_own_callback(const record &r) -> bool;
+
+    /// Arms the hardware breakpoint of `r` (kind hardware, published) on every thread of the
+    /// process, so that a thread reaching `r.trap_address` traps into the handler, which runs it
+    /// as for a software breakpoint once `r.armed` is set. Arms nothing and fails on any error:
+    /// errc::not_supported (with the OS error in os_code where there is one) where the OS, the
+    /// CPU or an emulator provides no hardware breakpoint this process can use,
+    /// errc::not_enough_space when a thread has no free one (or, on Linux, the process no free
+    /// file descriptor, or more than k_max_hw_threads threads have to be armed). Linux: one
+    /// perf_event_open execute breakpoint per thread, which threads it creates later inherit; the
+    /// table of events is allocated from the library heap.
+    SHNG_API auto hw_arm(record &r) -> std::expected<void, error>;
+
+    /// Undoes hw_arm(): afterwards no thread takes the hardware breakpoint of `r` any more, apart
+    /// from a trap already taken, which the handler sees `r` unarmed for or cannot find. A no-op
+    /// when `r` is not armed.
+    SHNG_API void hw_disarm(record &r);
+
+    /// Arms the hardware breakpoint of armed `r` on threads that have not got it. Windows:
+    /// threads created since it was armed. Elsewhere a no-op, as every thread has it.
+    SHNG_API auto hw_refresh(record &r) -> std::expected<void, error>;
 
     /// Installs the process-wide trap handler, once; later calls only report the first
     /// result's success. POSIX: sigaction(SIGTRAP), and on ARM32 sigaction(SIGILL), with
