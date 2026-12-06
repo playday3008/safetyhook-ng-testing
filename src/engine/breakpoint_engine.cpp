@@ -266,16 +266,19 @@ namespace shng::detail::bp {
 #endif
 } // namespace shng::detail::bp
 
-#ifndef SHNG_OS_LINUX
+#ifndef SHNG_DETAIL_BP_HARDWARE
 namespace shng::detail::bp {
-    // FreeBSD lets only a tracing process set debug registers (PT_SETDBREGS).
-    auto hw_arm(record &r) -> std::expected<void, error> {
+    // FreeBSD lets only a tracing process set debug registers (PT_SETDBREGS); Windows ARM64
+    // documents no way for a process to arm Bvr/Bcr on its own threads.
+    auto hw_arm(record &r, const options & /*o*/) -> std::expected<void, error> {
         return make_error(errc::not_supported, r.trap_address);
     }
 
-    void hw_disarm(record & /*r*/) {}
+    auto hw_disarm(record & /*r*/, const options & /*o*/) -> std::expected<void, error> {
+        return {};
+    }
 
-    auto hw_refresh(record & /*r*/) -> std::expected<void, error> {
+    auto hw_refresh(record & /*r*/, const options & /*o*/) -> std::expected<void, error> {
         return {};
     }
 } // namespace shng::detail::bp

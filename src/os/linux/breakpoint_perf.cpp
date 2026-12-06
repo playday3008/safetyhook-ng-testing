@@ -397,7 +397,7 @@ namespace shng::detail::bp {
     // listing arms it, or is not listed before the listings end (because threads kept appearing
     // for k_max_passes listings, or because its creation in the kernel straddled its creator's
     // arming and the last listing), does not trap.
-    auto hw_arm(record &r) -> std::expected<void, error> {
+    auto hw_arm(record &r, const options & /*o*/) -> std::expected<void, error> {
         if (r.events != nullptr) {
             return {};
         }
@@ -463,16 +463,17 @@ namespace shng::detail::bp {
         }
     } // namespace
 
-    void hw_disarm(record &r) {
+    auto hw_disarm(record &r, const options & /*o*/) -> std::expected<void, error> {
         hw_events *ev = nullptr;
         {
             const tables_lock lock;
             ev = leave_table(r);
         }
         free_table(ev);
+        return {};
     }
 
-    auto hw_refresh(record & /*r*/) -> std::expected<void, error> {
+    auto hw_refresh(record & /*r*/, const options & /*o*/) -> std::expected<void, error> {
         return {};
     }
 

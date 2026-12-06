@@ -1,3 +1,5 @@
+#include "policy/windows/suspend_all.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -101,13 +103,7 @@ namespace shng::detail {
         /// against a running thread inside malloc.
         class thread_set {
           public:
-            struct entry {
-                CONTEXT ctx;
-                HANDLE  handle;
-                DWORD   id;
-                /// False if the thread was terminated while suspended.
-                bool live;
-            };
+            using entry = frozen_thread;
 
             explicit thread_set(bool lock_heap) : heap_(lock_heap ? GetProcessHeap() : nullptr) {}
             thread_set(const thread_set &)                     = delete;
@@ -295,11 +291,12 @@ namespace shng::detail {
             return r;
         }
 
-        /// Waits for every suspended thread to stop and records its context. A thread
-        /// terminated while suspended is marked dead; any other failure is returned.
-        auto capture(thread_set &set) -> std::uint32_t {
+        /// Waits for every suspended thread to stop and records the parts of its context that
+        /// `context_flags` selects. A thread terminated while suspended is marked dead; any
+        /// other failure is returned.
+        auto capture(thread_set &set, DWORD context_flags) -> std::uint32_t {
             for (auto &t : set.items()) {
-                t.ctx.ContextFlags = CONTEXT_CONTROL;
+                t.ctx.ContextFlags = context_flags;
                 // SuspendThread only requests the suspension; GetThreadContext returns once the
                 // thread has actually stopped.
                 if (GetThreadContext(t.handle, &t.ctx) != 0) {
@@ -315,13 +312,14 @@ namespace shng::detail {
         }
     } // namespace
 
-    // Validation, enumeration passes, the frozen write and the thaw share one thread_set, so the
+    // Validation, enumeration passes, the frozen visit and the thaw share one thread_set, so the
     // steps stay in one body.
-    // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-    auto win_suspend_all_run(std::span<const threads::ip_map>           maps,
-                             function_ref<std::expected<void, error>()> fn,
-                             const options                             &o,
-                             threads::enumerator e) -> std::expected<void, error> {
+    // NOLINTBEGIN(readability-function-cognitive-complexity)
+    auto
+        win_suspend_all_visit(DWORD context_flags,
+                              function_ref<std::expected<void, error>(std::span<frozen_thread>)> fn,
+                              const options                                                     &o,
+                              threads::enumerator e) -> std::expected<void, error> {
         os::info();
         nt_get_next_thread_fn next_thread = nullptr;
         if (e == threads::enumerator::nt_get_next_thread) {
@@ -378,29 +376,45 @@ namespace shng::detail {
             capacity *= 2;
         }
 
-        if (const std::uint32_t code = capture(set); code != 0) {
+        if (const std::uint32_t code = capture(set, context_flags); code != 0) {
             set.resume_all();
             return make_error(errc::thread_freeze_failed, 0, code);
         }
 
-        auto result = fn();
-        if (result) {
-            for (auto &t : set.items()) {
-                if (!t.live) {
-                    continue;
-                }
-                const auto ip = ip_of(t.ctx);
-                for (const threads::ip_map &m : maps) {
-                    if (m.from == ip) {
-                        set_ip(t.ctx, m.to);
-                        // The patch is already written, so a failure here has no undo.
-                        SetThreadContext(t.handle, &t.ctx);
-                        break;
-                    }
-                }
-            }
-        }
+        auto result = fn(set.items());
         set.resume_all();
         return result;
+    }
+    // NOLINTEND(readability-function-cognitive-complexity)
+
+    auto win_suspend_all_run(std::span<const threads::ip_map>           maps,
+                             function_ref<std::expected<void, error>()> fn,
+                             const options                             &o,
+                             threads::enumerator e) -> std::expected<void, error> {
+        return win_suspend_all_visit(
+            CONTEXT_CONTROL,
+            [&](std::span<frozen_thread> frozen) -> std::expected<void, error> {
+                auto result = fn();
+                if (!result) {
+                    return result;
+                }
+                for (auto &t : frozen) {
+                    if (!t.live) {
+                        continue;
+                    }
+                    const auto ip = ip_of(t.ctx);
+                    for (const threads::ip_map &m : maps) {
+                        if (m.from == ip) {
+                            set_ip(t.ctx, m.to);
+                            // The patch is already written, so a failure here has no undo.
+                            SetThreadContext(t.handle, &t.ctx);
+                            break;
+                        }
+                    }
+                }
+                return result;
+            },
+            o,
+            e);
     }
 } // namespace shng::detail

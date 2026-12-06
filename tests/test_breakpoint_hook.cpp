@@ -24,6 +24,7 @@
 #include <safetyhook-ng/breakpoint_hook.hpp>
 #include <safetyhook-ng/config.hpp>
 #include <safetyhook-ng/context.hpp>
+#include <safetyhook-ng/detail/freeze_lock.hpp>
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/options.hpp>
 #include <safetyhook-ng/os.hpp>
@@ -696,10 +697,44 @@ namespace {
         std::atomic<std::uintptr_t> last_address {0};
         /// Access violations the handler was handed, which it always passes on.
         std::atomic<int> faults {0};
+        /// Single-step exceptions the handler was handed, and the Dr6 of the last one. It
+        /// continues each: a trap flag step needs nothing more, and the debug registers that
+        /// fired (Dr6 B0-B3) are disabled in the context, as a debugger done with them would.
+        std::atomic<int>           single_steps {0};
+        std::atomic<std::uint32_t> last_dr6 {0};
+        /// Dr0-Dr3 and Dr7 of the last single-step exception, as the handler was handed them.
+        std::array<std::atomic<std::uintptr_t>, 4> last_dr {};
+        std::atomic<std::uintptr_t>                last_dr7 {0};
+        /// While set, a single-step exception waits in the handler, with `held` set, until it
+        /// is cleared again.
+        std::atomic<bool> hold {false};
+        std::atomic<bool> held {false};
 
         auto CALLBACK on_exception(EXCEPTION_POINTERS *ep) -> LONG {
             if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
                 faults.fetch_add(1);
+            }
+            if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_SINGLE_STEP) {
+                CONTEXT   &ctx = *ep->ContextRecord;
+                const auto dr6 = static_cast<std::uint32_t>(ctx.Dr6);
+                single_steps.fetch_add(1);
+                last_dr6.store(dr6);
+                last_dr[0].store(ctx.Dr0);
+                last_dr[1].store(ctx.Dr1);
+                last_dr[2].store(ctx.Dr2);
+                last_dr[3].store(ctx.Dr3);
+                last_dr7.store(ctx.Dr7);
+                while (hold.load()) {
+                    held.store(true);
+                    std::this_thread::yield();
+                }
+                for (unsigned n = 0; n < 4; ++n) {
+                    if ((dr6 & (1U << n)) != 0) {
+                        ctx.Dr7 &= ~static_cast<decltype(ctx.Dr7)>(3U << (2 * n));
+                    }
+                }
+                ctx.Dr6 = 0;
+                return EXCEPTION_CONTINUE_EXECUTION;
             }
             if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_BREAKPOINT) {
                 return EXCEPTION_CONTINUE_SEARCH;
@@ -885,10 +920,19 @@ namespace {
         g_hits.fetch_add(1);
     }
 
-#ifndef SHNG_OS_WINDOWS
+    /// Whether hardware breakpoints are refused at creation, with no OS error, on this build.
+    constexpr bool k_no_hardware =
+#if defined(SHNG_OS_FREEBSD) || (defined(SHNG_OS_WINDOWS) && defined(SHNG_ARCH_ARM64))
+        true;
+#else
+        false;
+#endif
+
     /// Skips the running test unless this process can arm a hardware breakpoint. Linux refuses
     /// one with the errno of perf_event_open (a kernel before 5.13, perf_event_paranoid, a CPU
-    /// or an emulator without perf execute breakpoints); FreeBSD has none at all.
+    /// or an emulator without perf execute breakpoints); Windows x86/x64 with the error of
+    /// Get/SetThreadContext, or ERROR_NOT_SUPPORTED if the debug registers it set did not
+    /// stick; FreeBSD and Windows ARM64 have none at all.
     void require_hardware() {
         auto code = test::make_code(k_plus1);
         REQUIRE(code.address() != 0);
@@ -900,15 +944,44 @@ namespace {
             return;
         }
         REQUIRE(h.error().code == errc::not_supported);
-#    ifdef SHNG_OS_FREEBSD
-        CHECK(h.error().os_code == 0);
-        SKIP("FreeBSD has no hardware breakpoints a process can arm on its own threads");
-#    else
+        if constexpr (k_no_hardware) {
+            CHECK(h.error().os_code == 0);
+            SKIP("no hardware breakpoints a process can arm on its own threads on this OS");
+        }
         REQUIRE(h.error().os_code != 0);
+#ifdef SHNG_OS_WINDOWS
+        SKIP("the debug registers could not be set: error " << h.error().os_code);
+#else
         SKIP("perf_event_open refused the hardware breakpoint: errno "
              << h.error().os_code << " (" << std::strerror(static_cast<int>(h.error().os_code))
              << ")");
-#    endif
+#endif
+    }
+
+#ifdef SHNG_OS_WINDOWS
+    /// Whether the process runs under Wine, whose ntdll exports wine_get_version.
+    auto under_wine() -> bool {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll != nullptr && GetProcAddress(ntdll, "wine_get_version") != nullptr;
+    }
+
+    /// Measured under Wine 11.22 (x64 and new WoW64): a thread that Get/SetThreadContext is
+    /// called on while it is suspended in the middle of Wine's handling of a debug register
+    /// hit never answers, and neither does one created by a thread that was suspended while
+    /// creating it. Either hangs every freeze, the one enabling and disabling a hardware hook
+    /// included. Native Windows handles both in the kernel.
+    void skip_hits_during_freeze_under_wine() {
+        if (under_wine()) {
+            SKIP("Wine: a freeze hangs on a thread suspended inside Wine's handling of a debug "
+                 "register hit");
+        }
+    }
+
+    void skip_thread_creation_during_freeze_under_wine() {
+        if (under_wine()) {
+            SKIP("Wine: a freeze hangs on a thread whose creator was suspended while creating "
+                 "it");
+        }
     }
 #endif
 
@@ -1954,13 +2027,11 @@ TEST_CASE("every register round-trips through the breakpoint context", "[breakpo
     round_trip(breakpoint_kind::software);
 }
 
-#    ifndef SHNG_OS_WINDOWS
 TEST_CASE("every register round-trips through a hardware breakpoint context",
           "[breakpoint][hardware]") {
     require_hardware();
     round_trip(breakpoint_kind::hardware);
 }
-#    endif
 #endif
 
 TEST_CASE("breakpoint callback runs and the function still returns its value", "[breakpoint]") {
@@ -3295,10 +3366,9 @@ TEST_CASE("reset leaks the slot when a thread cannot be shown to have left the h
 #endif
 
 namespace {
-    /// Threads trap on a hook that is disabled and enabled under them.
-    void toggle_under_load() {
+    /// Threads trap on a hook that is disabled and enabled `toggles` times under them.
+    void toggle_under_load(breakpoint_kind kind = breakpoint_kind::software, int toggles = 300) {
         constexpr int k_threads = 4;
-        constexpr int k_toggles = 300;
         auto          code      = test::make_code(k_plus1);
         REQUIRE(code.address() != 0);
         g_hits = 0;
@@ -3325,9 +3395,9 @@ namespace {
             std::this_thread::yield();
         }
         {
-            auto h = breakpoint_hook<>::create(at(code, k_add_at), &count_hit);
+            auto h = breakpoint_hook<>::create(at(code, k_add_at), &count_hit, {}, kind);
             REQUIRE(h.has_value());
-            for (int i = 0; i < k_toggles; ++i) {
+            for (int i = 0; i < toggles; ++i) {
                 REQUIRE(h->disable().has_value());
                 REQUIRE(h->enable().has_value());
             }
@@ -3837,7 +3907,6 @@ TEST_CASE("an undefined instruction under a disabled or destroyed hook reaches t
 }
 #endif
 
-#ifndef SHNG_OS_WINDOWS
 namespace {
     /// Creates a hardware breakpoint hook with the test policies.
     template<class F>
@@ -3848,7 +3917,7 @@ namespace {
                                                       breakpoint_kind::hardware);
     }
 
-#    ifdef SHNG_OS_LINUX
+#ifdef SHNG_OS_LINUX
     /// The number of file descriptors the process has open.
     auto open_fds() -> std::size_t {
         DIR *dir = opendir("/proc/self/fd");
@@ -3890,7 +3959,7 @@ namespace {
 
     /// TRAP_PERF, which neither musl nor glibc before 2.43 defines.
     constexpr int k_trap_perf = 6;
-#    endif
+#endif
 } // namespace
 
 TEST_CASE("hardware breakpoint is created, or refused with errc::not_supported",
@@ -3899,7 +3968,7 @@ TEST_CASE("hardware breakpoint is created, or refused with errc::not_supported",
     REQUIRE(code.address() != 0);
     g_hits = 0;
     auto h = hardware_hook(at(code, k_add_at), &count_hit);
-#    ifdef SHNG_OS_FREEBSD
+#if defined(SHNG_OS_FREEBSD) || (defined(SHNG_OS_WINDOWS) && defined(SHNG_ARCH_ARM64))
     REQUIRE_FALSE(h.has_value());
     CHECK(h.error().code == errc::not_supported);
     CHECK(h.error().os_code == 0);
@@ -3909,7 +3978,7 @@ TEST_CASE("hardware breakpoint is created, or refused with errc::not_supported",
     CHECK(disabled.error().code == errc::not_supported);
     CHECK(entry<int_fn>(code)(1) == 2);
     CHECK(g_hits == 0);
-#    else
+#else
     if (h.has_value()) {
         CHECK(h->kind() == breakpoint_kind::hardware);
         CHECK(h->enabled());
@@ -3919,8 +3988,12 @@ TEST_CASE("hardware breakpoint is created, or refused with errc::not_supported",
     }
     CHECK(h.error().code == errc::not_supported);
     CHECK(h.error().os_code != 0);
+#    ifdef SHNG_OS_WINDOWS
+    WARN("hardware breakpoints refused: error " << h.error().os_code);
+#    else
     WARN("hardware breakpoints refused: errno "
          << h.error().os_code << " (" << std::strerror(static_cast<int>(h.error().os_code)) << ")");
+#    endif
     // Nothing is left behind: the target is free for another hook, and runs unhooked.
     CHECK(entry<int_fn>(code)(1) == 2);
     CHECK(g_hits == 0);
@@ -3928,7 +4001,7 @@ TEST_CASE("hardware breakpoint is created, or refused with errc::not_supported",
     REQUIRE(software.has_value());
     CHECK(entry<int_fn>(code)(1) == 2);
     CHECK(g_hits == 1);
-#    endif
+#endif
 }
 
 TEST_CASE("hardware breakpoint runs the callback without writing code", "[breakpoint][hardware]") {
@@ -3966,6 +4039,7 @@ TEST_CASE("hardware breakpoint runs the callback without writing code", "[breakp
     CHECK(g_hits == 102);
 }
 
+#ifndef SHNG_OS_WINDOWS
 TEST_CASE("hardware breakpoint fires on a thread created after the hook",
           "[breakpoint][hardware]") {
     require_hardware();
@@ -3987,6 +4061,104 @@ TEST_CASE("hardware breakpoint fires on a thread created after the hook",
     CHECK(inner == 3);
     CHECK(g_hits == 2);
 }
+#else
+namespace {
+    /// A thread that calls `fn` each time it is asked to, and keeps the result.
+    class caller_thread {
+      public:
+        explicit caller_thread(int_fn *fn)
+            : thread_ {[this, fn] {
+                  for (int want = 1;; ++want) {
+                      while (asked_.load() < want) {
+                          if (stop_.load()) {
+                              return;
+                          }
+                          std::this_thread::yield();
+                      }
+                      result_.store(fn(want));
+                      done_.store(want);
+                  }
+              }} {}
+        caller_thread(const caller_thread &)                     = delete;
+        auto operator=(const caller_thread &) -> caller_thread & = delete;
+        caller_thread(caller_thread &&)                          = delete;
+        auto operator=(caller_thread &&) -> caller_thread &      = delete;
+        ~caller_thread() {
+            stop_.store(true);
+            thread_.join();
+        }
+
+        /// Has the thread call `fn` once more and returns what it returned.
+        auto call() -> int {
+            const int want = asked_.fetch_add(1) + 1;
+            while (done_.load() != want) {
+                std::this_thread::yield();
+            }
+            return result_.load();
+        }
+
+        auto native_handle() -> HANDLE { return thread_.native_handle(); }
+
+      private:
+        std::atomic<int>  asked_ {0};
+        std::atomic<int>  done_ {0};
+        std::atomic<int>  result_ {0};
+        std::atomic<bool> stop_ {false};
+        std::thread       thread_;
+    };
+} // namespace
+
+TEST_CASE("thread created after the hook is not armed before refresh", "[breakpoint][hardware]") {
+    require_hardware();
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+    auto h = hardware_hook(at(code, k_add_at), &count_hit);
+    REQUIRE(h.has_value());
+    // Debug registers are per thread, and a new thread starts with none set.
+    caller_thread t {entry<int_fn>(code)};
+    CHECK(t.call() == 2);
+    CHECK(t.call() == 3);
+    CHECK(g_hits == 0);
+    // The threads that were there are armed.
+    CHECK(entry<int_fn>(code)(1) == 2);
+    CHECK(g_hits == 1);
+}
+
+TEST_CASE("refresh re-arms a thread created after the hook", "[breakpoint][hardware]") {
+    require_hardware();
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+    auto h = hardware_hook(at(code, k_add_at), &count_hit);
+    REQUIRE(h.has_value());
+    caller_thread t {entry<int_fn>(code)};
+    CHECK(t.call() == 2);
+    CHECK(g_hits == 0);
+    REQUIRE(h->refresh().has_value());
+    CHECK(t.call() == 3);
+    CHECK(g_hits == 1);
+    // A second refresh leaves an armed thread with one breakpoint, not two.
+    REQUIRE(h->refresh().has_value());
+    CHECK(t.call() == 4);
+    CHECK(g_hits == 2);
+    CHECK(entry<int_fn>(code)(1) == 2);
+    CHECK(g_hits == 3);
+    // A thread created after the refresh waits for the next one.
+    caller_thread later {entry<int_fn>(code)};
+    CHECK(later.call() == 2);
+    CHECK(g_hits == 3);
+    REQUIRE(h->refresh().has_value());
+    CHECK(later.call() == 3);
+    CHECK(g_hits == 4);
+    // Disabling reaches the refreshed threads too; refresh on a disabled hook arms nothing.
+    REQUIRE(h->disable().has_value());
+    REQUIRE(h->refresh().has_value());
+    CHECK(t.call() == 5);
+    CHECK(later.call() == 4);
+    CHECK(g_hits == 4);
+}
+#endif
 
 TEST_CASE("hardware breakpoint on a thread that existed before the hook",
           "[breakpoint][hardware]") {
@@ -4026,33 +4198,33 @@ TEST_CASE("disable stops the hardware breakpoint; enable restarts it", "[breakpo
     auto code = test::make_code(k_plus1);
     REQUIRE(code.address() != 0);
     g_hits = 0;
-#    ifdef SHNG_OS_LINUX
+#ifdef SHNG_OS_LINUX
     const std::size_t fds = open_fds();
-#    endif
+#endif
     auto h = hardware_hook(at(code, k_add_at), &count_hit, options {.start_disabled = true});
     REQUIRE(h.has_value());
     CHECK_FALSE(h->enabled());
     CHECK(h->disable().error().code == errc::not_enabled);
     CHECK(entry<int_fn>(code)(1) == 2);
     CHECK(g_hits == 0);
-#    ifdef SHNG_OS_LINUX
+#ifdef SHNG_OS_LINUX
     CHECK(open_fds() == fds);
-#    endif
+#endif
 
     REQUIRE(h->enable().has_value());
     CHECK(h->enable().error().code == errc::already_enabled);
-#    ifdef SHNG_OS_LINUX
+#ifdef SHNG_OS_LINUX
     // One event per thread, at least this one.
     CHECK(open_fds() > fds);
-#    endif
+#endif
     CHECK(entry<int_fn>(code)(1) == 2);
     CHECK(g_hits == 1);
 
     REQUIRE(h->disable().has_value());
-#    ifdef SHNG_OS_LINUX
+#ifdef SHNG_OS_LINUX
     // Every event is closed.
     CHECK(open_fds() == fds);
-#    endif
+#endif
     CHECK(entry<int_fn>(code)(1) == 2);
     CHECK(g_hits == 1);
     CHECK(std::memcmp(code_at(code), k_plus1.data(), k_plus1.size()) == 0);
@@ -4062,9 +4234,9 @@ TEST_CASE("disable stops the hardware breakpoint; enable restarts it", "[breakpo
     CHECK(entry<int_fn>(code)(2) == 3);
     CHECK(g_hits == 2);
     moved.reset();
-#    ifdef SHNG_OS_LINUX
+#ifdef SHNG_OS_LINUX
     CHECK(open_fds() == fds);
-#    endif
+#endif
     CHECK(entry<int_fn>(code)(2) == 3);
     CHECK(g_hits == 2);
 }
@@ -4147,6 +4319,9 @@ namespace {
     }
 } // namespace
 
+// Linux: a thread created while enabling runs inherits the breakpoint from its armed creator.
+// Windows has no inheritance; what a thread created after the hook gets is tested above.
+#ifndef SHNG_OS_WINDOWS
 TEST_CASE("hardware breakpoint reaches threads created while it is being enabled",
           "[breakpoint][hardware]") {
     require_hardware();
@@ -4194,6 +4369,7 @@ TEST_CASE("hardware breakpoint reaches threads created while it is being enabled
         CHECK(doubled.load() == 0);
     }
 }
+#endif
 
 namespace {
     /// A chain of threads, each of which calls the target, creates the next and exits, so a
@@ -4247,6 +4423,9 @@ namespace {
 TEST_CASE("hardware breakpoint enable returns while threads keep replacing each other",
           "[breakpoint][hardware]") {
     require_hardware();
+#ifdef SHNG_OS_WINDOWS
+    skip_thread_creation_during_freeze_under_wine();
+#endif
     auto code  = test::make_code(k_plus1);
     auto other = test::make_code(k_plus1);
     REQUIRE(code.address() != 0);
@@ -4270,7 +4449,7 @@ TEST_CASE("hardware breakpoint enable returns while threads keep replacing each 
     }
 }
 
-#    if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
 TEST_CASE("fifth hardware breakpoint is not_enough_space", "[breakpoint][hardware]") {
     require_hardware();
     std::vector<test::code_buffer> codes;
@@ -4288,7 +4467,12 @@ TEST_CASE("fifth hardware breakpoint is not_enough_space", "[breakpoint][hardwar
     auto fifth = hardware_hook(at(codes[4], k_add_at), &count_hit);
     REQUIRE_FALSE(fifth.has_value());
     CHECK(fifth.error().code == errc::not_enough_space);
+#    ifdef SHNG_OS_WINDOWS
+    // Four debug registers, and the library keeps count of its own.
+    CHECK(fifth.error().os_code == 0);
+#    else
     CHECK(fifth.error().os_code == ENOSPC);
+#    endif
     for (std::size_t i = 0; i < 5; ++i) {
         CHECK(entry<int_fn>(codes[i])(1) == 2);
     }
@@ -4309,8 +4493,8 @@ TEST_CASE("a hardware breakpoint callback that resumes at the target runs it onc
     const std::uintptr_t target = code.address() + k_add_at;
     int                  calls  = 0;
     auto                 h      = hardware_hook(at(code, k_add_at), [&](context &ctx) {
-        // The instruction runs at its own address, unhooked: RF, which the kernel set for the
-        // fault, keeps it from trapping again at once.
+        // The instruction runs once, unhooked: Linux resumes at the target with RF, which the
+        // kernel sets for the fault, and Windows runs it from its copy in the slot.
         ++calls;
         set_pc(ctx, target);
     });
@@ -4324,6 +4508,9 @@ TEST_CASE("a hardware breakpoint callback that resumes at the target runs it onc
 TEST_CASE("a fourth hardware breakpoint enables while threads come and go",
           "[breakpoint][hardware]") {
     require_hardware();
+#    ifdef SHNG_OS_WINDOWS
+    skip_thread_creation_during_freeze_under_wine();
+#    endif
     std::vector<test::code_buffer> codes;
     for (int i = 0; i < 4; ++i) {
         codes.push_back(test::make_code(k_plus1));
@@ -4360,7 +4547,7 @@ TEST_CASE("a fourth hardware breakpoint enables while threads come and go",
     spawner.join();
 }
 
-#        ifdef SHNG_OS_LINUX
+#    ifdef SHNG_OS_LINUX
 TEST_CASE("a hardware enable that fails on one thread leaves no thread armed",
           "[breakpoint][hardware]") {
     require_hardware();
@@ -4429,10 +4616,10 @@ TEST_CASE("a hardware enable that fails on one thread leaves no thread armed",
     fourth->reset();
     CHECK(open_fds() == fds - 1);
 }
-#        endif
 #    endif
+#endif
 
-#    ifdef SHNG_OS_LINUX
+#ifdef SHNG_OS_LINUX
 namespace {
     /// Whether the running kernel is at least `major`.`minor`, from uname's release.
     auto kernel_at_least(int major, int minor) -> bool {
@@ -4573,7 +4760,7 @@ TEST_CASE("a forked child closes its copies of a hardware hook's events",
     // again, which the child's copies of the descriptors would otherwise prevent.
     REQUIRE(h->disable().has_value());
     CHECK(perf_fds() == fds);
-#        if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+#    if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
     {
         std::vector<test::code_buffer>              codes;
         std::vector<breakpoint_hook<none_policies>> hooks;
@@ -4588,7 +4775,7 @@ TEST_CASE("a forked child closes its copies of a hardware hook's events",
         CHECK(g_hits == 1);
         g_hits = 0;
     }
-#        endif
+#    endif
     for (int i = 0; i < 10; ++i) {
         CHECK(entry<int_fn>(code)(i) == i + 1);
     }
@@ -4681,5 +4868,451 @@ TEST_CASE("a foreign perf SIGTRAP reaches the previous handler past a hardware h
     CHECK(g_hits == 1);
     CHECK(previous::calls.load() == before + 1);
 }
+#endif
+
+#ifdef SHNG_OS_WINDOWS
+namespace {
+    /// Sets debug register `slot` of the suspended or other thread `thread` to `address`,
+    /// locally enabled with the R/W and LEN bits `rw_len` (Dr7 bits 16 + 4 * slot), or clears
+    /// it when `address` is 0.
+    void set_debug_register(HANDLE thread, unsigned slot, std::uintptr_t address, unsigned rw_len) {
+        REQUIRE(SuspendThread(thread) != static_cast<DWORD>(-1));
+        CONTEXT ctx {};
+        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        REQUIRE(GetThreadContext(thread, &ctx) != 0);
+        using reg                      = decltype(ctx.Dr7);
+        std::array<reg *, 4> addresses = {&ctx.Dr0, &ctx.Dr1, &ctx.Dr2, &ctx.Dr3};
+        *addresses.at(slot)            = static_cast<reg>(address);
+        const reg control              = (reg {0xF} << (16 + (4 * slot))) | (reg {3} << (2 * slot));
+        ctx.Dr7 &= ~control;
+        if (address != 0) {
+            ctx.Dr7 |= (reg {1} << (2 * slot)) | (reg {rw_len} << (16 + (4 * slot)));
+        }
+        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        REQUIRE(SetThreadContext(thread, &ctx) != 0);
+        REQUIRE(ResumeThread(thread) != static_cast<DWORD>(-1));
+    }
+
+    /// Dr0-Dr3 and Dr7 of `thread`, which is suspended for the look.
+    auto debug_registers_of(HANDLE thread) -> std::array<std::uintptr_t, 5> {
+        REQUIRE(SuspendThread(thread) != static_cast<DWORD>(-1));
+        CONTEXT ctx {};
+        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        REQUIRE(GetThreadContext(thread, &ctx) != 0);
+        REQUIRE(ResumeThread(thread) != static_cast<DWORD>(-1));
+        return {ctx.Dr0, ctx.Dr1, ctx.Dr2, ctx.Dr3, ctx.Dr7};
+    }
+
+    alignas(8) int g_watched = 0;
+
+    /// A function no hook ever targets, for a debug register of the test's own.
+    [[gnu::noinline]] auto foreign_dr_target(int x) -> int {
+        volatile int y = x;
+        return y + 1;
+    }
+
+    /// One execution of `nop` with the trap flag set: a single-step exception that is nobody's
+    /// debug register.
+    void trap_flag_step() {
+        __writeeflags(__readeflags() | 0x100U);
+        __nop();
+    }
+} // namespace
+
+#    if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+TEST_CASE("a hardware enable that finds no debug register free on every thread arms none",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    std::vector<test::code_buffer> codes;
+    for (int i = 0; i < 4; ++i) {
+        codes.push_back(test::make_code(k_plus1));
+        REQUIRE(codes.back().address() != 0);
+    }
+    g_hits = 0;
+    // Another thread with a write watchpoint of its own in Dr0, as a debugger would set it.
+    // The hooks take the other three.
+    caller_thread t {entry<int_fn>(codes[0])};
+    set_debug_register(t.native_handle(), 0, reinterpret_cast<std::uintptr_t>(&g_watched), 0xD);
+
+    std::vector<breakpoint_hook<none_policies>> hooks;
+    for (std::size_t i = 0; i < 3; ++i) {
+        auto h = hardware_hook(at(codes[i], k_add_at), &count_hit);
+        REQUIRE(h.has_value());
+        hooks.push_back(std::move(*h));
+    }
+    // This thread has a register left, the other has not.
+    auto fourth =
+        hardware_hook(at(codes[3], k_add_at), &count_hit, options {.start_disabled = true});
+    REQUIRE(fourth.has_value());
+    const auto r = fourth->enable();
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().code == errc::not_enough_space);
+    CHECK_FALSE(fourth->enabled());
+    CHECK(entry<int_fn>(codes[3])(1) == 2);
+    CHECK(g_hits == 0);
+    // The three that fit work on both threads, and the watchpoint is as it was.
+    CHECK(entry<int_fn>(codes[0])(1) == 2);
+    CHECK(g_hits == 1);
+    CHECK(t.call() == 2);
+    CHECK(g_hits == 2);
+    const auto regs = debug_registers_of(t.native_handle());
+    CHECK(regs[0] == reinterpret_cast<std::uintptr_t>(&g_watched));
+    CHECK((regs[4] & 3U) == 1U);
+    CHECK(((regs[4] >> 16) & 0xFU) == 0xDU);
+    // Gone once the hooks are: the library clears only its own registers.
+    hooks.clear();
+    const auto after = debug_registers_of(t.native_handle());
+    CHECK((after[4] & 0xFCU) == 0);
+    CHECK((after[4] & 3U) == 1U);
+    CHECK(after[0] == reinterpret_cast<std::uintptr_t>(&g_watched));
+    set_debug_register(t.native_handle(), 0, 0, 0);
+}
+
+TEST_CASE("a refresh that finds the debug register taken on a new thread arms none",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+    // A thread that has the hook, to read which debug register it took from.
+    caller_thread before {entry<int_fn>(code)};
+    auto          h = hardware_hook(at(code, k_add_at), &count_hit);
+    REQUIRE(h.has_value());
+    const std::uint32_t slot = [&] {
+        const auto regs = debug_registers_of(before.native_handle());
+        for (std::uint32_t n = 0; n < 4; ++n) {
+            if ((regs[4] & (1U << (2 * n))) != 0) {
+                return n;
+            }
+        }
+        return 4U;
+    }();
+    REQUIRE(slot < 4);
+    // Two threads created after the hook; one has the hook's register in use for a watchpoint
+    // of its own. Whichever of them the refresh meets first, neither ends up armed.
+    caller_thread a {entry<int_fn>(code)};
+    caller_thread b {entry<int_fn>(code)};
+    set_debug_register(b.native_handle(), slot, reinterpret_cast<std::uintptr_t>(&g_watched), 0xD);
+    const auto r = h->refresh();
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().code == errc::not_enough_space);
+    CHECK(a.call() == 2);
+    CHECK(b.call() == 2);
+    CHECK(g_hits == 0);
+    // The threads armed before are as they were.
+    CHECK(entry<int_fn>(code)(1) == 2);
+    CHECK(g_hits == 1);
+    set_debug_register(b.native_handle(), slot, 0, 0);
+    REQUIRE(h->refresh().has_value());
+    CHECK(a.call() == 3);
+    CHECK(b.call() == 3);
+    CHECK(g_hits == 3);
+}
 #    endif
+
+TEST_CASE("a foreign single step reaches a later handler past a hardware hook",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+    auto h = hardware_hook(at(code, k_add_at), &count_hit);
+    REQUIRE(h.has_value());
+    const int before = previous::single_steps.load();
+
+    // A trap flag step. Its Dr6 should have BS set, but Wine 11 reported it without (on a
+    // thread whose debug registers another thread had set), so only the absence of
+    // breakpoint bits is checked.
+    trap_flag_step();
+    CHECK(previous::single_steps.load() == before + 1);
+    CAPTURE(previous::last_dr6.load());
+    CHECK((previous::last_dr6.load() & 0xFU) == 0);
+
+    // A debug register the library does not own, on a thread that also has the hook's.
+    int_fn *volatile target = &foreign_dr_target;
+    caller_thread t {target};
+    REQUIRE(h->refresh().has_value());
+    set_debug_register(t.native_handle(), 3, reinterpret_cast<std::uintptr_t>(target), 0);
+    CHECK(t.call() == 2);
+    CHECK(previous::single_steps.load() == before + 2);
+    CHECK((previous::last_dr6.load() & 0xFU) == 8U);
+    CHECK(g_hits == 0);
+
+    // Ours still works on both threads and is not passed on.
+    CHECK(entry<int_fn>(code)(1) == 2);
+    CHECK(g_hits == 1);
+    CHECK(previous::single_steps.load() == before + 2);
+    set_debug_register(t.native_handle(), 3, 0, 0);
+}
+
+// The system resumes a thread from an exception with the debug registers of the context the
+// handlers saw, saved before the hook was armed or disarmed: the handler brings that context in
+// line, and takes a hit that is left over all the same.
+TEST_CASE("a thread inside a breakpoint callback while a hardware hook is enabled keeps it",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    auto soft_code = test::make_code(k_plus1);
+    auto code      = test::make_code(k_plus1);
+    REQUIRE(soft_code.address() != 0);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+    std::atomic<bool> entered {false};
+    std::atomic<bool> release {false};
+    // A hardware one as well: Wine sends a context's debug registers back only when they
+    // differ from the ones it saw last, and a hit's context is one where they can.
+    const auto kind = GENERATE(breakpoint_kind::software, breakpoint_kind::hardware);
+    CAPTURE(kind);
+    auto soft = breakpoint_hook<none_policies>::create(
+        at(soft_code, k_add_at),
+        [&](context &) {
+            entered.store(true);
+            while (!release.load()) {
+                std::this_thread::yield();
+            }
+        },
+        {},
+        kind);
+    REQUIRE(soft.has_value());
+
+    std::atomic<int>  result {0};
+    std::atomic<bool> start {false};
+    std::thread       t {[&] {
+        while (!start.load()) {
+            std::this_thread::yield();
+        }
+        static_cast<void>(entry<int_fn>(soft_code)(1));
+        result.store(entry<int_fn>(code)(5));
+    }};
+    // A hardware hook reaches a thread created after it at the next refresh.
+    REQUIRE(soft->refresh().has_value());
+    start.store(true);
+    while (!entered.load()) {
+        std::this_thread::yield();
+    }
+    auto h = hardware_hook(at(code, k_add_at), &count_hit);
+    REQUIRE(h.has_value());
+    release.store(true);
+    t.join();
+    CHECK(result.load() == 6);
+    CHECK(g_hits == 1);
+
+    // And disabled while an armed thread is in a callback.
+    entered.store(false);
+    release.store(false);
+    std::atomic<bool> go {false};
+    std::thread       u {[&] {
+        while (!go.load()) {
+            std::this_thread::yield();
+        }
+        static_cast<void>(entry<int_fn>(soft_code)(1));
+        result.store(entry<int_fn>(code)(7));
+    }};
+    REQUIRE(soft->refresh().has_value());
+    REQUIRE(h->refresh().has_value());
+    go.store(true);
+    while (!entered.load()) {
+        std::this_thread::yield();
+    }
+    const int steps = previous::single_steps.load();
+    REQUIRE(h->disable().has_value());
+    release.store(true);
+    u.join();
+    CHECK(result.load() == 8);
+    CHECK(g_hits == 1);
+    CHECK(previous::single_steps.load() == steps);
+}
+
+// The later handler continues the trap flag step with the debug registers its context was
+// saved with, which still have the hook: the thread takes a hit left over from it.
+TEST_CASE("a hit left over from a disabled hardware hook runs the instruction unhooked",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+    auto h = hardware_hook(at(code, k_add_at), &count_hit);
+    REQUIRE(h.has_value());
+    const int steps = previous::single_steps.load();
+    previous::held.store(false);
+    previous::hold.store(true);
+    std::atomic<int>  result {0};
+    std::atomic<bool> go {false};
+    std::thread       t {[&] {
+        while (!go.load()) {
+            std::this_thread::yield();
+        }
+        trap_flag_step();
+        result.store(entry<int_fn>(code)(1));
+    }};
+    REQUIRE(h->refresh().has_value());
+    go.store(true);
+    while (!previous::held.load()) {
+        std::this_thread::yield();
+    }
+    REQUIRE(h->disable().has_value());
+    previous::hold.store(false);
+    t.join();
+    CHECK(result.load() == 2);
+    CHECK(g_hits == 0);
+    // Only the trap flag step reached it.
+    CHECK(previous::single_steps.load() == steps + 1);
+}
+
+namespace {
+    /// A write to g_watched, for a watchpoint of the test's own.
+    [[gnu::noinline]] auto write_watched(int x) -> int {
+        *static_cast<volatile int *>(&g_watched) = x;
+        return x + 1;
+    }
+
+    /// The debug register `thread`, which has hardware hooks, holds `address` in, or 4.
+    auto slot_holding(HANDLE thread, std::uintptr_t address) -> unsigned {
+        const auto regs = debug_registers_of(thread);
+        for (unsigned n = 0; n < 4; ++n) {
+            if (regs.at(n) == address && (regs[4] & (1U << (2 * n))) != 0) {
+                return n;
+            }
+        }
+        return 4;
+    }
+} // namespace
+
+TEST_CASE("a debug register somebody else set in a hook's slot reaches a later handler as set",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    const std::uintptr_t target = code.address() + k_add_at;
+    caller_thread        before {entry<int_fn>(code)};
+    auto                 h = hardware_hook(at(code, k_add_at), &count_hit);
+    REQUIRE(h.has_value());
+    const unsigned slot = slot_holding(before.native_handle(), target);
+    REQUIRE(slot < 4);
+
+    // A thread created after the hook, with a write watchpoint of its own in the hook's
+    // register. Its hit passes through the library's handler on its way to the later one.
+    int_fn *volatile writer = &write_watched;
+    caller_thread t {writer};
+    set_debug_register(t.native_handle(), slot, reinterpret_cast<std::uintptr_t>(&g_watched), 0xD);
+    const int steps = previous::single_steps.load();
+    CHECK(t.call() == 2);
+    CHECK(previous::single_steps.load() == steps + 1);
+    CHECK((previous::last_dr6.load() & (1U << slot)) != 0);
+    CHECK(previous::last_dr.at(slot).load() == reinterpret_cast<std::uintptr_t>(&g_watched));
+    CHECK(((previous::last_dr7.load() >> (2 * slot)) & 3U) == 1U);
+    CHECK(((previous::last_dr7.load() >> (16 + (4 * slot))) & 0xFU) == 0xDU);
+    set_debug_register(t.native_handle(), slot, 0, 0);
+}
+
+// The disable cannot take the freeze lock, which this thread holds: every thread keeps the
+// register. Its hits are still the library's, and the register goes to the next hook.
+TEST_CASE("a hardware disable that cannot suspend the threads leaves hits the handler takes",
+          "[breakpoint][hardware]") {
+    // Allocated first, so that no earlier hook in this process was at these addresses: the
+    // slot would remember it.
+    auto a_code = test::make_code(k_plus1);
+    auto b_code = test::make_code(k_plus1);
+    REQUIRE(a_code.address() != 0);
+    REQUIRE(b_code.address() != 0);
+    require_hardware();
+    g_hits = 0;
+    caller_thread before {entry<int_fn>(a_code)};
+    // Keeps A's register until B is enabled: it calls B only.
+    caller_thread idle {entry<int_fn>(b_code)};
+    auto a = hardware_hook(at(a_code, k_add_at), &count_hit, options {.lock_timeout_ms = 50});
+    REQUIRE(a.has_value());
+    CHECK(before.call() == 2);
+    CHECK(g_hits == 1);
+
+    shng::detail::freeze_lock_acquire();
+    const auto r = a->disable();
+    shng::detail::freeze_lock_release();
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().code == errc::thread_freeze_failed);
+    CHECK_FALSE(a->enabled());
+    CHECK(slot_holding(before.native_handle(), a_code.address() + k_add_at) < 4);
+
+    // Each thread takes its next hit as a left-over one: no callback, nothing passed on.
+    const int steps = previous::single_steps.load();
+    CHECK(entry<int_fn>(a_code)(1) == 2);
+    CHECK(before.call() == 3);
+    CHECK(g_hits == 1);
+    CHECK(previous::single_steps.load() == steps);
+
+    // The register is free for another hook, also on a thread that still has A in it, and
+    // every thread gets B.
+    CHECK(slot_holding(idle.native_handle(), a_code.address() + k_add_at) < 4);
+    auto b = hardware_hook(at(b_code, k_add_at), &count_hit);
+    REQUIRE(b.has_value());
+    CHECK(entry<int_fn>(b_code)(1) == 2);
+    CHECK(g_hits == 2);
+    CHECK(idle.call() == 2);
+    CHECK(g_hits == 3);
+    a->reset();
+    CHECK(entry<int_fn>(a_code)(1) == 2);
+    CHECK(g_hits == 3);
+    CHECK(previous::single_steps.load() == steps);
+}
+
+// The later handler continues a thread with hook A's register after A was disabled and B took
+// that register: the hit there is still A's left-over, and the handler gives the thread B.
+TEST_CASE("a hit left over from a hook whose register went to another hook is taken",
+          "[breakpoint][hardware]") {
+    auto a_code = test::make_code(k_plus1);
+    auto b_code = test::make_code(k_plus1);
+    REQUIRE(a_code.address() != 0);
+    REQUIRE(b_code.address() != 0);
+    require_hardware();
+    int  a_hits = 0;
+    int  b_hits = 0;
+    auto a      = hardware_hook(at(a_code, k_add_at), [&](context &) { ++a_hits; });
+    REQUIRE(a.has_value());
+    caller_thread probe {entry<int_fn>(a_code)};
+    REQUIRE(a->refresh().has_value());
+    const unsigned slot = slot_holding(probe.native_handle(), a_code.address() + k_add_at);
+    REQUIRE(slot < 4);
+
+    const int steps = previous::single_steps.load();
+    previous::held.store(false);
+    previous::hold.store(true);
+    std::atomic<int>  a_result {0};
+    std::atomic<int>  b_result {0};
+    std::atomic<bool> go {false};
+    std::thread       t {[&] {
+        while (!go.load()) {
+            std::this_thread::yield();
+        }
+        trap_flag_step();
+        a_result.store(entry<int_fn>(a_code)(1));
+        b_result.store(entry<int_fn>(b_code)(2));
+    }};
+    REQUIRE(a->refresh().has_value());
+    go.store(true);
+    while (!previous::held.load()) {
+        std::this_thread::yield();
+    }
+    REQUIRE(a->disable().has_value());
+    auto b = hardware_hook(at(b_code, k_add_at), [&](context &) { ++b_hits; });
+    REQUIRE(b.has_value());
+    CHECK(slot_holding(probe.native_handle(), b_code.address() + k_add_at) == slot);
+    previous::hold.store(false);
+    t.join();
+    CHECK(a_result.load() == 2);
+    CHECK(b_result.load() == 3);
+    CHECK(a_hits == 0);
+    CHECK(b_hits == 1);
+    // Only the trap flag step reached it.
+    CHECK(previous::single_steps.load() == steps + 1);
+}
+
+TEST_CASE("a toggled hardware hook's own trap never reaches a later handler",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    skip_hits_during_freeze_under_wine();
+    const int calls = previous::calls.load();
+    const int steps = previous::single_steps.load();
+    toggle_under_load(breakpoint_kind::hardware, 50);
+    CHECK(previous::calls.load() == calls);
+    CHECK(previous::single_steps.load() == steps);
+}
 #endif

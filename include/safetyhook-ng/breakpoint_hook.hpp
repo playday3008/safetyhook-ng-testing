@@ -364,8 +364,70 @@ namespace shng {
     /// itself forever.
     ///
     /// FreeBSD lets only a tracing process set debug registers, so a hardware hook fails with
-    /// errc::not_supported (no os_code) at creation there. Windows: not implemented yet,
-    /// errc::not_supported.
+    /// errc::not_supported (no os_code) at creation there.
+    ///
+    /// On Windows x86 and x64 each enabled hardware hook is one debug register among DR0-DR3,
+    /// the same on every thread, set to the target with an execute condition of length 1 and
+    /// its local enable bit in DR7. Enabling, disabling and refresh() run on a short-lived
+    /// helper thread, which takes the freeze lock, suspends every other thread of the process
+    /// as threads::win_suspend_all does (the calling thread among them: a thread cannot reliably
+    /// set its own debug registers), sets or clears the register on each through
+    /// Get/SetThreadContext with CONTEXT_DEBUG_REGISTERS, reads it back, and resumes them. The
+    /// calling thread waits for the helper, so it must not hold the loader lock (in DllMain),
+    /// which the helper's start needs. Errors, with nothing armed on any thread:
+    /// - errc::not_enough_space (no os_code) when no debug register is free both of the other
+    ///   hardware hooks and on every thread (enabled in DR7 by a debugger or the application):
+    ///   at most four hardware hooks per process;
+    /// - errc::not_supported with the thread's error in os_code if a register cannot be set on
+    ///   a thread that still exists, or ERROR_NOT_SUPPORTED if the system took it but it reads
+    ///   back unset (reported on some virtual machines);
+    /// - errc::thread_freeze_failed if the helper thread cannot be created (with its error), the
+    ///   freeze lock is not free within options::lock_timeout_ms or the freeze does not settle
+    ///   within options::freeze_timeout_ms.
+    ///
+    /// Threads. Debug registers belong to a thread, and a new thread starts with none, so only
+    /// the threads that exist when the hook is enabled have it. refresh() arms the threads
+    /// created since; it fails as enabling does, leaving the threads that had it armed. A
+    /// thread also gets it when an exception whose context carries CONTEXT_DEBUG_REGISTERS, with
+    /// the register's slot not enabled there, reaches the library's handler (below).
+    ///
+    /// Hits. The handler takes an EXCEPTION_SINGLE_STEP whose Dr6 has the register's bit set
+    /// (and not BS, a trap flag step) at the address the register holds; every other single
+    /// step goes on to the next handler as it came. An execute breakpoint is a fault, taken
+    /// before the instruction runs: the handler clears the bit in Dr6 and resumes through the
+    /// slot, where nothing fires; so does a callback that sets the pc to the target itself,
+    /// which runs the instruction from its copy in the slot. A hit of a hook that was disabled
+    /// meanwhile, or of a register left over from one, resumes at the target with RF set and
+    /// runs the instruction unhooked. Not verified on native Windows (Wine sets RF itself):
+    /// that NtContinue keeps the RF the handler sets.
+    ///
+    /// Contexts in flight. The system resumes a thread from an exception with the debug
+    /// registers of the context the handlers were given, saved when the exception was raised,
+    /// which undoes for that thread an enable or disable that ran meanwhile. So the handler
+    /// brings the hooks' debug registers in every exception context it is handed, taken or
+    /// passed on, in line with what the hooks are now, but only in a slot that is not enabled
+    /// there or holds an address of the library's: the one armed in it, or one of the last
+    /// eight it was freed from. A register left from a hook that is gone is cleared; one that
+    /// somebody else enabled is left as it is. The only change a later handler can see is a
+    /// hook's register added to a slot that was not enabled. A thread that still has a
+    /// left-over register (from a context restored after the hook was disabled, or a disable
+    /// that could not suspend the threads) takes its next hit there as a left-over one, also
+    /// after the slot was given to another hook, as long as it is among the last eight
+    /// addresses freed from that slot; one older than that is somebody else's to the handler,
+    /// and its hit goes on to the next handler. Not covered: an exception that a vectored
+    /// handler added in front of the library's handler takes before it, and a thread between
+    /// the library's handler and its resumption while a hook is enabled: it misses the new
+    /// hook until refresh() or its next exception.
+    ///
+    /// Under Wine (11.22, the only Windows the hardware hooks ran on) the debug registers work,
+    /// but a thread suspended in the middle of Wine's handling of a hit never answers
+    /// Get/SetThreadContext: enabling or disabling a hardware hook, or any freeze, while
+    /// another thread hits one hangs.
+    ///
+    /// Windows ARM64 fails with errc::not_supported (no os_code) at creation. CONTEXT has eight
+    /// Bvr/Bcr pairs under CONTEXT_DEBUG_REGISTERS, but Microsoft documents neither that a
+    /// process can arm them on its own threads, nor how many the CPU honours, nor the exception
+    /// a hit raises, and an ARM64 Dr6 has no counterpart in CONTEXT to tell a hit by.
     template<policy_pack Policies = default_policies>
     class breakpoint_hook {
       public:
@@ -464,7 +526,7 @@ namespace shng {
                 // arming fails in the end, so from here on one may be in the slot.
                 s_.was_enabled = true;
                 s_.rec->armed.store(true);
-                if (auto r = detail::bp::hw_arm(*s_.rec); !r) {
+                if (auto r = detail::bp::hw_arm(*s_.rec, s_.opts); !r) {
                     s_.rec->armed.store(false);
                     return r;
                 }
@@ -493,7 +555,10 @@ namespace shng {
         /// Writes the original bytes back and moves every thread that is in the slot back to
         /// the target (hardware: disarms the breakpoint on every thread; a thread in the slot
         /// runs on through it). errc::not_enabled if the trap is not in place. A thread that
-        /// trapped just before may still run the callback once.
+        /// trapped just before may still run the callback once. Hardware on Windows: if the
+        /// threads cannot be suspended, the hook is disabled all the same but the error is
+        /// returned; threads that still have the register run the instruction unhooked at their
+        /// next hit, which clears it.
         [[nodiscard]] auto disable() -> std::expected<void, error> {
             if (s_.rec == nullptr) {
                 return make_error(errc::invalid_argument);
@@ -502,10 +567,10 @@ namespace shng {
                 return make_error(errc::not_enabled, s_.target);
             }
             if (s_.kind == breakpoint_kind::hardware) {
-                detail::bp::hw_disarm(*s_.rec);
+                auto r = detail::bp::hw_disarm(*s_.rec, s_.opts);
                 s_.rec->armed.store(false);
                 s_.enabled = false;
-                return {};
+                return r;
             }
             if (auto r = write_frozen({s_.back_maps.data(), s_.back_count}, original_bytes()); !r) {
                 return r;
@@ -531,7 +596,7 @@ namespace shng {
             if (s_.rec == nullptr || s_.kind != breakpoint_kind::hardware || !s_.enabled) {
                 return {};
             }
-            return detail::bp::hw_refresh(*s_.rec);
+            return detail::bp::hw_refresh(*s_.rec, s_.opts);
         }
 
         /// Disables, waits for the callbacks in flight, frees everything and leaves an empty
@@ -548,7 +613,7 @@ namespace shng {
                 s_                  = s;
                 const bool disabled = disable().has_value();
                 s_                  = {};
-                if (!disabled) {
+                if (!disabled && s.kind == breakpoint_kind::software) {
                     // The trap is still there and still dispatches to the record.
                     return;
                 }
@@ -680,7 +745,7 @@ namespace shng {
             if (kind != breakpoint_kind::software && kind != breakpoint_kind::hardware) {
                 return make_error(errc::invalid_argument, t);
             }
-#ifndef SHNG_OS_LINUX
+#ifndef SHNG_DETAIL_BP_HARDWARE
             if (kind == breakpoint_kind::hardware) {
                 return make_error(errc::not_supported, t);
             }

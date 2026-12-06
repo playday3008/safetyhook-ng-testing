@@ -108,6 +108,11 @@ namespace shng::threads {
     /// thread resumed and `fn` not run, if the enumeration has not settled within
     /// options::freeze_timeout_ms, and without touching anything if the freeze lock is not free
     /// within options::lock_timeout_ms. Holds the freeze lock throughout.
+    ///
+    /// Under Wine (measured on 11.22, x64 and WoW64) a freeze can hang for good while another
+    /// thread is creating a thread: GetThreadContext on the new thread, whose creator is
+    /// suspended part way through creating it, never returns. Native Windows creates the thread
+    /// in the kernel and is not affected.
     template<enumerator E = enumerator::nt_get_next_thread>
     struct win_suspend_all {
         template<memory::memory_policy M>

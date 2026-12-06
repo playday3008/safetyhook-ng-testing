@@ -23,6 +23,15 @@ namespace shng {
     };
 } // namespace shng
 
+// Whether this OS and architecture have hardware breakpoint hooks: Linux through
+// perf_event_open, Windows x86 and x64 through the debug registers in the thread context.
+#if defined(SHNG_OS_LINUX) || \
+    (defined(SHNG_OS_WINDOWS) && (defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)))
+// Selects code at preprocessing time.
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
+#    define SHNG_DETAIL_BP_HARDWARE 1
+#endif
+
 /// What breakpoint_hook shares with the process-wide trap handler.
 namespace shng::detail::bp {
     /// Most breakpoint hooks, software and hardware, that can exist in one process at a time.
@@ -72,8 +81,8 @@ namespace shng::detail::bp {
         breakpoint_kind            kind {};
         /// Hardware, ARM32: the target is Thumb code.
         bool thumb {};
-        /// Hardware: what arms the breakpoint while it is armed, else null. Owned by hw_arm()
-        /// and hw_disarm(); the handler never reads it.
+        /// Hardware, Linux: what arms the breakpoint while it is armed, else null. Owned by
+        /// hw_arm() and hw_disarm(); the handler never reads it.
         hw_events *events {};
     };
 
@@ -165,17 +174,26 @@ namespace shng::detail::bp {
     /// errc::not_enough_space when a thread has no free one (or, on Linux, the process no free
     /// file descriptor, or more than k_max_hw_threads threads have to be armed). Linux: one
     /// perf_event_open execute breakpoint per thread, which threads it creates later inherit; the
-    /// table of events is allocated from the library heap.
-    SHNG_API auto hw_arm(record &r) -> std::expected<void, error>;
+    /// table of events is allocated from the library heap; `o` is not used. Windows: one debug
+    /// register, free on every thread, set on all of them from a helper thread while they are
+    /// suspended as threads::win_suspend_all suspends them, within `o`'s timeouts
+    /// (errc::thread_freeze_failed otherwise).
+    SHNG_API auto hw_arm(record &r, const options &o) -> std::expected<void, error>;
 
     /// Undoes hw_arm(): afterwards no thread takes the hardware breakpoint of `r` any more, apart
     /// from a trap already taken, which the handler sees `r` unarmed for or cannot find. A no-op
-    /// when `r` is not armed.
-    SHNG_API void hw_disarm(record &r);
+    /// when `r` is not armed. Linux: always succeeds. Windows: if the threads cannot be
+    /// suspended within `o`'s timeouts (or the helper thread cannot be created), fails with
+    /// that error, but the debug register is freed all the same, without being cleared: the
+    /// slot remembers the address among the last few it was freed from, and a thread that still
+    /// has it takes its next hit as a left-over one, which runs the instruction unhooked and
+    /// clears the register on that thread.
+    SHNG_API auto hw_disarm(record &r, const options &o) -> std::expected<void, error>;
 
     /// Arms the hardware breakpoint of armed `r` on threads that have not got it. Windows:
-    /// threads created since it was armed. Elsewhere a no-op, as every thread has it.
-    SHNG_API auto hw_refresh(record &r) -> std::expected<void, error>;
+    /// threads created since it was armed; fails as hw_arm() does, leaving the threads it
+    /// armed before as they were. Elsewhere a no-op, as every thread has it.
+    SHNG_API auto hw_refresh(record &r, const options &o) -> std::expected<void, error>;
 
     /// Installs the process-wide trap handler, once; later calls only report the first
     /// result's success. POSIX: sigaction(SIGTRAP), and on ARM32 sigaction(SIGILL), with

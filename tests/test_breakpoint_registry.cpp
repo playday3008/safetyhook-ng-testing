@@ -45,6 +45,7 @@
 
 #    include "engine/breakpoint_registry.hpp"
 #    ifdef SHNG_OS_WINDOWS
+#        include "os/windows/breakpoint_dr.hpp"
 #        include "os/windows/breakpoint_veh.hpp"
 #        include "os/windows/teb.hpp"
 #    else
@@ -936,6 +937,165 @@ TEST_CASE("the TEB's thread id and last error are the system's", "[breakpoint]")
     std::thread other([&] { agrees = teb::thread_id() == GetCurrentThreadId(); });
     other.join();
     CHECK(agrees);
+}
+
+namespace {
+    using dr_reg = decltype(CONTEXT::Dr7);
+
+    /// Debug register `n` of `ctx`.
+    auto dr(CONTEXT &ctx, unsigned n) -> dr_reg & {
+        std::array<dr_reg *, 4> regs = {&ctx.Dr0, &ctx.Dr1, &ctx.Dr2, &ctx.Dr3};
+        return *regs.at(n);
+    }
+
+    /// A context with only debug registers: register `n` holding `address`, enabled with the
+    /// Dr7 condition bits `rw_len`, and Dr6 `dr6`.
+    auto dr_context(unsigned n, std::uintptr_t address, dr_reg dr6, dr_reg rw_len = 0) -> CONTEXT {
+        CONTEXT ctx {};
+        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        dr(ctx, n)       = static_cast<dr_reg>(address);
+        ctx.Dr7          = (dr_reg {1} << (2 * n)) | (rw_len << (16 + (4 * n)));
+        ctx.Dr6          = dr6;
+        return ctx;
+    }
+
+    /// Never executed: only its address is armed.
+    alignas(16) const std::array<std::uint8_t, 32> g_never_run {};
+
+    /// A hardware record for `address`, published and armed; empty if this process cannot arm
+    /// one.
+    struct armed_record {
+        explicit armed_record(std::uintptr_t address) {
+            rec.trap_address = address;
+            rec.kind         = shng::breakpoint_kind::hardware;
+            REQUIRE(bp::ensure_handler().has_value());
+            REQUIRE(bp::publish(rec).has_value());
+            rec.armed.store(true);
+            armed = bp::hw_arm(rec, {}).has_value();
+        }
+        armed_record(const armed_record &)                     = delete;
+        auto operator=(const armed_record &) -> armed_record & = delete;
+        armed_record(armed_record &&)                          = delete;
+        auto operator=(armed_record &&) -> armed_record &      = delete;
+        ~armed_record() {
+            disarm();
+            bp::retract(rec);
+        }
+
+        void disarm() {
+            if (armed) {
+                CHECK(bp::hw_disarm(rec, {}).has_value());
+                rec.armed.store(false);
+                armed = false;
+            }
+        }
+
+        /// The debug register it was given: the one whose hit at its address is the library's.
+        [[nodiscard]] auto slot() const -> unsigned {
+            unsigned found = 4;
+            for (unsigned n = 0; n < 4; ++n) {
+                const CONTEXT ctx = dr_context(n, rec.trap_address, dr_reg {1} << n);
+                if (bp::is_own_dr_hit(rec.trap_address, ctx)) {
+                    CHECK(found == 4);
+                    found = n;
+                }
+            }
+            return found;
+        }
+
+        bp::record rec {};
+        bool       armed {};
+    };
+} // namespace
+
+TEST_CASE("a debug register hit is the library's only in its own register at its address without BS",
+          "[breakpoint][hardware]") {
+    const auto   address = reinterpret_cast<std::uintptr_t>(g_never_run.data());
+    armed_record a {address};
+    if (!a.armed) {
+        SKIP("hardware breakpoints cannot be armed here");
+    }
+    const unsigned n = a.slot();
+    REQUIRE(n < 4);
+    const dr_reg hit = dr_reg {1} << n;
+
+    CHECK(bp::is_own_dr_hit(address, dr_context(n, address, hit)));
+    // A trap flag step, whatever B bits Dr6 still has.
+    CHECK_FALSE(bp::is_own_dr_hit(address, dr_context(n, address, hit | 0x4000U)));
+    // A B bit left in Dr6 while the register holds another address.
+    CHECK_FALSE(bp::is_own_dr_hit(address, dr_context(n, address + 1, hit)));
+    CHECK_FALSE(bp::is_own_dr_hit(address + 1, dr_context(n, address + 1, hit)));
+    // Not this register's bit.
+    CHECK_FALSE(bp::is_own_dr_hit(address, dr_context(n, address, dr_reg {1} << ((n + 1) % 4))));
+    // Another register with this address.
+    const unsigned m = (n + 1) % 4;
+    CHECK_FALSE(bp::is_own_dr_hit(address, dr_context(m, address, dr_reg {1} << m)));
+    // No debug registers in the context.
+    CONTEXT bare      = dr_context(n, address, hit);
+    bare.ContextFlags = CONTEXT_CONTROL;
+    CHECK_FALSE(bp::is_own_dr_hit(address, bare));
+
+    // Freed, the register's address is still the library's.
+    a.disarm();
+    CHECK(bp::is_own_dr_hit(address, dr_context(n, address, hit)));
+}
+
+TEST_CASE("the handler's debug register sync leaves somebody else's registers alone",
+          "[breakpoint][hardware]") {
+    const auto   address = reinterpret_cast<std::uintptr_t>(g_never_run.data());
+    armed_record a {address};
+    if (!a.armed) {
+        SKIP("hardware breakpoints cannot be armed here");
+    }
+    const unsigned n = a.slot();
+    REQUIRE(n < 4);
+    const auto   other  = reinterpret_cast<std::uintptr_t>(&g_never_run.back());
+    const dr_reg enable = dr_reg {3} << (2 * n);
+    const dr_reg cond   = dr_reg {0xF} << (16 + (4 * n));
+
+    // A slot not enabled in the context: the hook's register is added.
+    CONTEXT empty {};
+    empty.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    dr(empty, n)       = 0x1234;
+    bp::sync_debug_registers(empty);
+    CHECK(dr(empty, n) == address);
+    CHECK((empty.Dr7 & enable) == (dr_reg {1} << (2 * n)));
+    CHECK((empty.Dr7 & cond) == 0);
+
+    // Somebody else's watchpoint in that slot: untouched.
+    CONTEXT       foreign = dr_context(n, other, 0, 0xD);
+    const CONTEXT before  = foreign;
+    bp::sync_debug_registers(foreign);
+    CHECK(dr(foreign, n) == other);
+    CHECK(foreign.Dr7 == before.Dr7);
+
+    // No debug registers in the context: untouched.
+    CONTEXT bare      = {};
+    bare.ContextFlags = CONTEXT_CONTROL;
+    bp::sync_debug_registers(bare);
+    CHECK(bare.Dr7 == 0);
+    CHECK(dr(bare, n) == 0);
+
+    // Freed: the library's left-over is cleared, somebody else's stays.
+    a.disarm();
+    CONTEXT left = dr_context(n, address, 0);
+    bp::sync_debug_registers(left);
+    CHECK((left.Dr7 & (enable | cond)) == 0);
+    CONTEXT still = dr_context(n, other, 0, 0xD);
+    bp::sync_debug_registers(still);
+    CHECK(dr(still, n) == other);
+    CHECK(still.Dr7 == before.Dr7);
+
+    // Given to another hook, the slot's left-over is replaced by the new address.
+    armed_record b {other};
+    REQUIRE(b.armed);
+    if (b.slot() == n) {
+        CHECK(bp::is_own_dr_hit(address, dr_context(n, address, dr_reg {1} << n)));
+        CONTEXT stale = dr_context(n, address, 0);
+        bp::sync_debug_registers(stale);
+        CHECK(dr(stale, n) == other);
+        CHECK((stale.Dr7 & enable) == (dr_reg {1} << (2 * n)));
+    }
 }
 #    endif
 

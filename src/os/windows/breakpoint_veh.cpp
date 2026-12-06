@@ -22,6 +22,9 @@
 
 #include "engine/breakpoint_registry.hpp"
 #include "os/windows/teb.hpp"
+#ifdef SHNG_DETAIL_BP_HARDWARE
+#    include "os/windows/breakpoint_dr.hpp"
+#endif
 
 namespace shng::detail::bp {
     namespace {
@@ -170,12 +173,45 @@ namespace shng::detail::bp {
             static_cast<void>(own_landing());
 #endif
             dispatch(r, native);
+#ifdef SHNG_DETAIL_BP_HARDWARE
+            if (r.kind == breakpoint_kind::hardware && ip_of(native) == r.trap_address) {
+                // The callback left the thread on the target, where the debug register would
+                // fire again: the instruction runs from its copy in the slot instead.
+                set_ip(native, r.slot_entry);
+            }
+#endif
             depart(r, native);
             release(r);
         }
 
-        /// The process-wide trap handler. It takes no lock and touches no heap (what the
-        /// callback does is the callback's business).
+#ifdef SHNG_DETAIL_BP_HARDWARE
+        /// A single-step exception: a hit of a hardware breakpoint hook's debug register, or
+        /// somebody else's (a trap flag step, a debugger's debug register), which is passed on.
+        /// The exception address of an execute breakpoint is the instruction's, which it has not
+        /// run yet, and so is the context's instruction pointer.
+        auto on_single_step(const EXCEPTION_POINTERS *ep) -> LONG {
+            CONTEXT   &native = *ep->ContextRecord;
+            const auto at = reinterpret_cast<std::uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
+            if (!is_own_dr_hit(at, native)) {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            clear_dr_hits(native);
+            const found f = acquire(at, breakpoint_kind::hardware);
+            if (f.state == lookup::dispatch) {
+                run(*f.rec, native);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            // Disarmed, or being disarmed, since the hit: the instruction runs unhooked. Where
+            // the register is still set, RF keeps it from firing again at once, and
+            // sync_debug_registers() clears it once it is freed.
+            set_ip(native, at);
+            set_resume_flag(native);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+#endif
+
+        /// A breakpoint exception: a software breakpoint hook's trap, or somebody else's, which
+        /// is passed on.
         ///
         /// A breakpoint hook's trap is known by its ExceptionAddress alone. For an `INT3` the
         /// system reports the address of the instruction itself there, on x86 and x64 alike,
@@ -184,25 +220,17 @@ namespace shng::detail::bp {
         /// address or one less, depending on the system and on whether a debugger is attached,
         /// so it is not consulted. A debugger sees the exception before any handler, and the
         /// record it lets through is the same.
-        auto CALLBACK on_exception(EXCEPTION_POINTERS *ep) -> LONG {
-            if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_BREAKPOINT) {
-                return EXCEPTION_CONTINUE_SEARCH;
-            }
-            // The trapped code must not see what the calls below do to its last error. Read
-            // and written in place: GetLastError and SetLastError may be hooked themselves.
-            const DWORD saved_error = teb::last_error();
-            const auto  trap =
+        auto on_breakpoint(const EXCEPTION_POINTERS *ep) -> LONG {
+            const auto trap =
                 reinterpret_cast<std::uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
 #ifdef SHNG_DETAIL_BP_RETURN_TRAPS
             // A slot's own way out, which no hook's record is needed for.
             if (const std::uintptr_t to = trap != 0 ? return_destination(trap) : 0; to != 0) {
                 set_ip(*ep->ContextRecord, to);
-                teb::set_last_error(saved_error);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
 #endif
-            LONG             disposition = EXCEPTION_CONTINUE_EXECUTION;
-            const resolution what        = trap != 0 ? resolve(trap) : resolution {};
+            const resolution what = trap != 0 ? resolve(trap) : resolution {};
             switch (what.what) {
                 case verdict::run:
                     run(*what.rec, *ep->ContextRecord);
@@ -213,10 +241,38 @@ namespace shng::detail::bp {
                 case verdict::pass:
                     // Untouched, for the vectored handlers after this one, the frame-based
                     // handlers and the debugger's second chance.
-                    disposition = EXCEPTION_CONTINUE_SEARCH;
-                    break;
+                    return EXCEPTION_CONTINUE_SEARCH;
             }
-            teb::set_last_error(saved_error);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+
+        /// The process-wide trap handler. It takes no lock and touches no heap (what the
+        /// callback does is the callback's business).
+        auto CALLBACK on_exception(EXCEPTION_POINTERS *ep) -> LONG {
+            const DWORD code        = ep->ExceptionRecord->ExceptionCode;
+            LONG        disposition = EXCEPTION_CONTINUE_SEARCH;
+            if (code == EXCEPTION_BREAKPOINT
+#ifdef SHNG_DETAIL_BP_HARDWARE
+                || code == EXCEPTION_SINGLE_STEP
+#endif
+            ) {
+                // The trapped code must not see what the calls below do to its last error.
+                // Read and written in place: GetLastError and SetLastError may be hooked
+                // themselves.
+                const DWORD saved_error = teb::last_error();
+#ifdef SHNG_DETAIL_BP_HARDWARE
+                disposition = code == EXCEPTION_SINGLE_STEP ? on_single_step(ep)
+                                                            : on_breakpoint(ep);
+#else
+                disposition = on_breakpoint(ep);
+#endif
+                teb::set_last_error(saved_error);
+            }
+#ifdef SHNG_DETAIL_BP_HARDWARE
+            // Every exception, passed on or not: whatever continues it continues with these
+            // debug registers.
+            sync_debug_registers(*ep->ContextRecord);
+#endif
             return disposition;
         }
 
