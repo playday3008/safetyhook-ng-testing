@@ -62,6 +62,10 @@ namespace shng {
     ///   reclaim of a dead thread's tracking entry on a thread's first hit while all 1024 are
     ///   held (on Linux `syscall` for tgkill and the open/read/close of /proc, on FreeBSD
     ///   `thr_kill`); and anything the callback itself calls.
+    /// - A process with a user shadow stack (x86 CET, arm64 GCS) faults on the return of an
+    ///   emulated call: the slot of a hooked relative call puts the return address on the
+    ///   stack (x86) or in x30 (ARM64) and jumps, so the callee's return matches no shadow
+    ///   stack entry. A thread resumed in the slot by the handler can be refused as well.
     /// - On Linux x86 a trap is recognised as `INT3` by the kernel's siginfo and the registry.
     ///   A thread that took the trap of a hook that has since been disabled or destroyed
     ///   re-executes the restored instruction, and one that meets the hook's trap while the
@@ -111,8 +115,10 @@ namespace shng {
     /// breakpoint between a load-exclusive and its store-exclusive makes that store fail
     /// every time (the trap clears the exclusive monitor), so a retry loop never completes.
     /// The handler knows a slot's return and branch traps from the trapping thread's own
-    /// tracking entry, which it filled when it sent that thread into the slot, never from the
-    /// hook or the slot, so a thread that takes one is safe however late it is.
+    /// tracking entry, which it filled when it sent that thread into the slot, not from the
+    /// hook, so a thread that takes one is safe however late it is. Only a thread whose entry
+    /// does not name the trap (an untracked thread beyond the 1024, or one that entered a
+    /// pinned slot some other way) reads the destination from the literal in the slot itself.
     ///
     /// ARM32 slots run in the target's state and never need a return trap: the way back is
     /// `B` (A32) or `B.W` (T32) when it reaches, else `LDR pc` from a literal, which clobbers
@@ -128,22 +134,24 @@ namespace shng {
     /// (hook the `LDR` instead, which is relocated); an instruction inside an IT
     /// block cannot be told from outside it and must not be hooked, as for mid hooks. The
     /// callback's `cpsr` holds the target's state in its T bit, and the thread resumes at `pc`
-    /// in the state that bit then names. As on ARM64, a breakpoint between `LDREX` and `STREX`
-    /// makes the `STREX` fail every time.
+    /// in the state that bit then names; bit 0 of `pc` is ignored. As on ARM64, a breakpoint
+    /// between `LDREX` and `STREX` makes the `STREX` fail every time.
     ///
     /// RV64 slots work the same way with `JAL x0` (+/-1 MiB) in place of `B`: the slot is
     /// allocated within JAL reach of the target (and of a hooked jump's, branch's or call's
     /// target) if the allocation policy finds memory there, and otherwise ends in a return
     /// trap, an `EBREAK` followed by a marker word, which EBREAK's lack of an immediate makes
     /// necessary; the handler tells it from any other EBREAK by the thread's tracking entry
-    /// as above. A hooked `JAL` with a link is emulated (the link register is loaded with
-    /// target + length and the callee is jumped or trapped to), a hooked `JALR` or `C.JALR`
-    /// with a link is copied and its slot never freed, and an AUIPC is rebuilt in the slot
-    /// with the value it has at the target. An `EBREAK` over a 32-bit instruction at an
-    /// address that is 2 mod 4 is not a single-copy atomic store; like every trap it is
-    /// written while the thread policy holds the other threads stopped, so with threads::none
-    /// a thread executing that instruction meanwhile can fetch half of each and must be ruled
-    /// out by the caller, as below.
+    /// as above, falling back to the marker and literal in the slot as on ARM64. As on ARM64, a
+    /// breakpoint between `LR` and `SC` (or on an `LR` whose slot is out of reach) makes the
+    /// `SC` fail every time, so a retry loop never completes. A hooked `JAL` with a link is
+    /// emulated (the link register is loaded with target + length and the callee is jumped or
+    /// trapped to), a hooked `JALR` or `C.JALR` with a link is copied and its slot never freed, and
+    /// an AUIPC is rebuilt in the slot with the value it has at the target. An `EBREAK` over a
+    /// 32-bit instruction at an address that is 2 mod 4 is not a single-copy atomic store; like
+    /// every trap it is written while the thread policy holds the other threads stopped, so with
+    /// threads::none a thread executing that instruction meanwhile can fetch half of each and must
+    /// be ruled out by the caller, as below.
     ///
     /// On Windows the handler is a vectored exception handler, added first in the list
     /// (AddVectoredExceptionHandler(1, ...)). It knows a hook's trap by the exception code
@@ -231,9 +239,9 @@ namespace shng {
     /// the other hook, as long as the hooks are reset in reverse order of creation. Nothing may be
     /// created over a breakpoint hook: an inline hook, a mid hook or a call-site hook whose bytes
     /// would cover a breakpoint hook's address, of either kind, fails to be created or enabled
-    /// (batch::enable() too) with errc::invalid_argument and that address. A breakpoint placed inside the bytes another hook has patched, other
-    /// than at their start, remains misuse that nothing detects: there is no registry of inline
-    /// hooks to check it against.
+    /// (batch::enable() too) with errc::invalid_argument and that address. A breakpoint placed
+    /// inside the bytes another hook has patched, other than at their start, remains misuse that
+    /// nothing detects: there is no registry of inline hooks to check it against.
     ///
     /// Move-only. Destroying the hook (or reset()) disables it, waits until no thread is inside
     /// its callback, then makes sure no thread is still on its way from the handler into the
@@ -279,6 +287,10 @@ namespace shng {
     /// signal handler of the application and is still inside that handler. Neither the probe
     /// nor a freeze sees the interrupted context.
     ///
+    /// A thread that is stopped (SIGSTOP, a ptrace stop) while it runs the probe's handler holds
+    /// reset() until it continues, without the timeout, and with it the freeze lock, so every
+    /// other hook's freeze waits as long.
+    ///
     /// On Windows there is no probe. reset() suspends, one at a time, each thread that last
     /// left the handler for this hook and reads its context: a thread that has not reached its
     /// landing yet is resumed and looked at again, one in the slot (or about to jump into it
@@ -313,7 +325,9 @@ namespace shng {
     /// raises the trap, so original_bytes() is empty, the target's bytes never change and the
     /// observer is told nothing. The handler resumes the thread through the same slot, with the
     /// same callback contract and the same reset() protocol as a software breakpoint; disable()
-    /// writes nothing and freezes no thread, so `Policies::threads` is used only by reset().
+    /// writes nothing and, on Linux, freezes no thread, so `Policies::threads` is used only by
+    /// reset(). On Windows enable() and disable() suspend every thread from a helper thread to
+    /// set or clear the register; see below.
     ///
     /// On Linux each enabled hardware hook is one perf_event_open execute breakpoint per thread
     /// (PERF_TYPE_BREAKPOINT, HW_BREAKPOINT_X, user mode only) that raises a synchronous SIGTRAP
