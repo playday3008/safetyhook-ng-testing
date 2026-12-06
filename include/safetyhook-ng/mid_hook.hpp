@@ -282,6 +282,9 @@ namespace shng {
                     break;
                 }
                 detail::record_attempt(total, form, r.error());
+                if (detail::is_breakpoint_refusal(r.error())) {
+                    break;
+                }
             }
             if (!installed) {
                 if (total.attempt_count == 0) {

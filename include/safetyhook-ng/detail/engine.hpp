@@ -248,6 +248,21 @@ namespace shng::detail {
     SHNG_API auto plan_breakpoint(const breakpoint_analysis &a, const alloc::allocation &slot)
         -> std::expected<breakpoint_plan, error>;
 
+    namespace bp {
+        /// The trap address of a published breakpoint hook, of either kind, in [lo, hi), or 0 if
+        /// there is none. A snapshot: a hook published or retracted meanwhile may or may not be
+        /// seen. Hooks that write code call it once their patch range is final, and refuse to
+        /// patch over a breakpoint hook.
+        SHNG_API auto published_in(std::uintptr_t lo, std::uintptr_t hi) -> std::uintptr_t;
+    } // namespace bp
+
+    /// Whether `e` is the refusal of a patch over a breakpoint hook, which every other jump form
+    /// would meet as well.
+    inline auto is_breakpoint_refusal(const error &e) -> bool {
+        return e.code == errc::invalid_argument && e.address != 0 &&
+               bp::published_in(e.address, e.address + 1) != 0;
+    }
+
     /// Makes `e` the reported error of `total` and appends one attempt for `form`; attempts past
     /// the fourth are dropped but still replace the reported error.
     inline void record_attempt(error &total, jump_form form, const error &e) {

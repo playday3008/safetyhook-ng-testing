@@ -22,10 +22,13 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <safetyhook-ng/breakpoint_hook.hpp>
+#include <safetyhook-ng/call_site_hook.hpp>
 #include <safetyhook-ng/config.hpp>
 #include <safetyhook-ng/context.hpp>
 #include <safetyhook-ng/detail/freeze_lock.hpp>
 #include <safetyhook-ng/error.hpp>
+#include <safetyhook-ng/inline_hook.hpp>
+#include <safetyhook-ng/mid_hook.hpp>
 #include <safetyhook-ng/options.hpp>
 #include <safetyhook-ng/os.hpp>
 #include <safetyhook-ng/policy/alloc.hpp>
@@ -2208,6 +2211,133 @@ TEST_CASE("second breakpoint on the same target is refused", "[breakpoint]") {
     REQUIRE(third.has_value());
     CHECK(entry<int_fn>(code)(1) == 2);
     CHECK(g_hits == 2);
+}
+
+namespace {
+    [[gnu::noinline]] auto plus_ten(int x) -> int {
+        return x + 10;
+    }
+
+    [[gnu::noinline]] auto return_41() -> int {
+        return 41;
+    }
+
+    void ignore_context(context & /*ctx*/) {}
+
+    /// With a breakpoint hook of `kind` at the first instruction of a k_plus1 buffer, an inline
+    /// or mid hook whose patch covers it is refused with errc::invalid_argument naming the
+    /// breakpoint, created disabled or not, and the breakpoint keeps firing.
+    void refuse_over_breakpoint(breakpoint_kind kind) {
+        auto code = test::make_code(k_plus1);
+        REQUIRE(code.address() != 0);
+        g_hits  = 0;
+        auto bp = breakpoint_hook<none_policies>::create(at(code), &count_hit, {}, kind);
+        REQUIRE(bp.has_value());
+        const auto trap = code.address();
+        const auto refused = [&](const error &e) -> void {
+            CHECK(e.code == errc::invalid_argument);
+            CHECK(e.address == trap);
+        };
+
+        auto ih = inline_hook<int_fn, none_policies>::create(entry<int_fn>(code), &plus_ten);
+        REQUIRE_FALSE(ih.has_value());
+        refused(ih.error());
+        auto mh = mid_hook<none_policies>::create(at(code), &ignore_context);
+        REQUIRE_FALSE(mh.has_value());
+        refused(mh.error());
+        auto disabled = inline_hook<int_fn, none_policies>::create(entry<int_fn>(code),
+                                                                   &plus_ten,
+                                                                   {.start_disabled = true});
+        REQUIRE_FALSE(disabled.has_value());
+        refused(disabled.error());
+
+        // Created before the breakpoint hook, enabled after it.
+        bp->reset();
+        auto late = inline_hook<int_fn, none_policies>::create(entry<int_fn>(code),
+                                                               &plus_ten,
+                                                               {.start_disabled = true});
+        REQUIRE(late.has_value());
+        bp = breakpoint_hook<none_policies>::create(at(code), &count_hit, {}, kind);
+        REQUIRE(bp.has_value());
+        const auto enabled = late->enable();
+        REQUIRE_FALSE(enabled.has_value());
+        refused(enabled.error());
+
+        CHECK(entry<int_fn>(code)(1) == 2);
+        CHECK(g_hits == 1);
+
+        // A call-site hook over a breakpoint hook's call.
+        auto       bytes  = k_call_out;
+        const auto callee = reinterpret_cast<std::uintptr_t>(&return_41);
+        std::memcpy(bytes.data() + k_call_out_imm, &callee, sizeof(callee));
+        auto call = test::make_code(bytes);
+        REQUIRE(call.address() != 0);
+        auto on_call = breakpoint_hook<none_policies>::create(at(call, k_call_out_at),
+                                                              &count_hit,
+                                                              {},
+                                                              kind);
+        REQUIRE(on_call.has_value());
+        auto cs = call_site_hook<void_fn, none_policies>::create(at(call, k_call_out_at),
+                                                                 &return_41);
+        REQUIRE_FALSE(cs.has_value());
+        CHECK(cs.error().code == errc::invalid_argument);
+        CHECK(cs.error().address == call.address() + k_call_out_at);
+        on_call->reset();
+        auto late_cs = call_site_hook<void_fn, none_policies>::create(at(call, k_call_out_at),
+                                                                      &return_41,
+                                                                      {.start_disabled = true});
+        REQUIRE(late_cs.has_value());
+        on_call = breakpoint_hook<none_policies>::create(at(call, k_call_out_at),
+                                                         &count_hit,
+                                                         {},
+                                                         kind);
+        REQUIRE(on_call.has_value());
+        const auto cs_enabled = late_cs->enable();
+        REQUIRE_FALSE(cs_enabled.has_value());
+        CHECK(cs_enabled.error().code == errc::invalid_argument);
+        CHECK(entry<void_fn>(call)() == 42);
+        CHECK(g_hits == 2);
+    }
+
+    /// An inline hook first, then a breakpoint hook of `kind` on its patched entry: both run,
+    /// and resetting them in reverse order restores the original code.
+    void breakpoint_over_inline(breakpoint_kind kind) {
+        auto code = test::make_code(k_plus1);
+        REQUIRE(code.address() != 0);
+        g_hits  = 0;
+        auto ih = inline_hook<int_fn, none_policies>::create(entry<int_fn>(code), &plus_ten);
+        REQUIRE(ih.has_value());
+        auto bp = breakpoint_hook<none_policies>::create(at(code), &count_hit, {}, kind);
+        REQUIRE(bp.has_value());
+        CHECK(entry<int_fn>(code)(1) == 11);
+        CHECK(g_hits == 1);
+        bp->reset();
+        CHECK(entry<int_fn>(code)(1) == 11);
+        CHECK(g_hits == 1);
+        ih->reset();
+        CHECK(std::memcmp(code_at(code), k_plus1.data(), k_plus1.size()) == 0);
+        CHECK(entry<int_fn>(code)(1) == 2);
+    }
+} // namespace
+
+TEST_CASE("an inline or mid hook over a breakpoint hook is refused", "[breakpoint]") {
+    refuse_over_breakpoint(breakpoint_kind::software);
+}
+
+TEST_CASE("an inline or mid hook over a hardware breakpoint hook is refused",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    refuse_over_breakpoint(breakpoint_kind::hardware);
+}
+
+TEST_CASE("a breakpoint hook on an inline hook's entry runs both", "[breakpoint]") {
+    breakpoint_over_inline(breakpoint_kind::software);
+}
+
+TEST_CASE("a hardware breakpoint hook on an inline hook's entry runs both",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    breakpoint_over_inline(breakpoint_kind::hardware);
 }
 
 TEST_CASE("breakpoint inside a breakpoint callback", "[breakpoint]") {

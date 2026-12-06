@@ -62,6 +62,9 @@ namespace shng {
                     auto hook = create_form(form, target, destination, o);
                     if (!hook) {
                         record_attempt(total, form, hook.error());
+                        if (is_breakpoint_refusal(hook.error())) {
+                            break;
+                        }
                         continue;
                     }
                     // Every form writes the same target, so an enable failure is not retried.
@@ -97,6 +100,11 @@ namespace shng {
                 }
                 if (s_.enabled) {
                     return make_error(errc::already_enabled, s_.target);
+                }
+                if (const auto trap =
+                        bp::published_in(s_.patch_address, s_.patch_address + s_.patch_size);
+                    trap != 0) {
+                    return make_error(errc::invalid_argument, trap);
                 }
                 const std::span<const std::uint8_t> bytes {s_.patch.data(), s_.patch_size};
                 if (auto r = write_frozen({s_.maps.data(), s_.map_count}, bytes); !r) {
@@ -186,6 +194,14 @@ namespace shng {
                 if (!plan) {
                     P::alloc::free(*mem);
                     return std::unexpected {plan.error()};
+                }
+                // The trampoline would copy a breakpoint hook's trap, or a hardware hook's slot
+                // would jump back into the patch.
+                if (const auto trap = bp::published_in(plan->patch_address,
+                                                       plan->patch_address + plan->patch_size);
+                    trap != 0) {
+                    P::alloc::free(*mem);
+                    return make_error(errc::invalid_argument, trap);
                 }
                 std::memcpy(reinterpret_cast<void *>(mem->write),
                             plan->trampoline.data(),

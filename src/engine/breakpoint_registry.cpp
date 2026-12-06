@@ -315,6 +315,19 @@ namespace shng::detail::bp {
         }
     }
 
+    auto published_in(std::uintptr_t lo, std::uintptr_t hi) -> std::uintptr_t {
+        const auto bound = g_bound.load();
+        for (std::size_t i = 0; i < bound; ++i) {
+            // Index bounded by g_bound, which never exceeds the capacity.
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+            const std::uintptr_t a = g_entries[i].address.load();
+            if (a != 0 && a >= lo && a < hi) {
+                return a;
+            }
+        }
+        return 0;
+    }
+
     void wait_idle(const record &r) {
         for (std::uint32_t spins = 0; r.active.load() != 0; ++spins) {
             if (spins < 64) {

@@ -12,6 +12,7 @@
 #include <utility>
 
 #include <safetyhook-ng/config.hpp>
+#include <safetyhook-ng/detail/engine.hpp>
 #include <safetyhook-ng/detail/insn.hpp>
 #include <safetyhook-ng/error.hpp>
 #include <safetyhook-ng/options.hpp>
@@ -163,9 +164,25 @@ namespace shng {
                 if (site == 0 || destination == 0) {
                     return make_error(errc::invalid_argument, site);
                 }
+                // Rewriting a breakpoint hook's instruction would overwrite its trap, or leave
+                // its slot running the old branch. A software trap at the site does not decode
+                // as a call, so it is looked for before decoding (ARM32: bit 0 of the site
+                // clear), and the whole instruction after.
+#ifdef SHNG_ARCH_ARM32
+                const std::uintptr_t code = site & ~std::uintptr_t {1};
+#else
+                const std::uintptr_t code = site;
+#endif
+                if (const auto trap = bp::published_in(code, code + 1); trap != 0) {
+                    return make_error(errc::invalid_argument, trap);
+                }
                 const auto i = analyze_call_site(site);
                 if (!i) {
                     return std::unexpected {i.error()};
+                }
+                if (const auto trap = bp::published_in(i->address, i->address + i->length);
+                    trap != 0) {
+                    return make_error(errc::invalid_argument, trap);
                 }
 #ifdef SHNG_ARCH_ARM64
                 // Checked before out_of_reach, so a misaligned destination allocates no thunk.
@@ -242,6 +259,17 @@ namespace shng {
                 }
                 if (s_.enabled) {
                     return make_error(errc::already_enabled, s_.site);
+                }
+                // From the instruction's start (ARM32: bit 0 of the site clear), not the
+                // displacement's: x86 keeps its opcode in front.
+#ifdef SHNG_ARCH_ARM32
+                const std::uintptr_t code = s_.site & ~std::uintptr_t {1};
+#else
+                const std::uintptr_t code = s_.site;
+#endif
+                if (const auto trap = bp::published_in(code, s_.disp_address + s_.disp_size);
+                    trap != 0) {
+                    return make_error(errc::invalid_argument, trap);
                 }
                 // No instruction moves, so the site maps to itself. Trap policies pick the pages
                 // to trap from the maps, so this puts the site's page under the freeze.

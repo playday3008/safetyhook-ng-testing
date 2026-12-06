@@ -226,6 +226,15 @@ namespace shng {
     /// At most one breakpoint hook exists per target address, enabled or not, and at most 256
     /// breakpoint hooks, software and hardware, per process.
     ///
+    /// Stacking. A breakpoint hook may be placed at the entry of another hook's target (an
+    /// inline or mid hook's patched first instruction): the slot runs the patch's copy, and so
+    /// the other hook, as long as the hooks are reset in reverse order of creation. Nothing may be
+    /// created over a breakpoint hook: an inline hook, a mid hook or a call-site hook whose bytes
+    /// would cover a breakpoint hook's address, of either kind, fails to be created or enabled
+    /// (batch::enable() too) with errc::invalid_argument and that address. A breakpoint placed inside the bytes another hook has patched, other
+    /// than at their start, remains misuse that nothing detects: there is no registry of inline
+    /// hooks to check it against.
+    ///
     /// Move-only. Destroying the hook (or reset()) disables it, waits until no thread is inside
     /// its callback, then makes sure no thread is still on its way from the handler into the
     /// slot: every thread that last left the handler for this hook is sent a probe signal,
