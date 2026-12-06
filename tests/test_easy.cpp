@@ -7,6 +7,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <safetyhook-ng/breakpoint_hook.hpp>
 #include <safetyhook-ng/config.hpp>
 #include <safetyhook-ng/context.hpp>
 #include <safetyhook-ng/easy.hpp>
@@ -106,3 +107,28 @@ TEST_CASE("easy mid hook forwards the callback", "[easy]") {
     REQUIRE(disabled);
     CHECK(!disabled->enabled());
 }
+
+// Windows ARM64 is built, not run.
+#if !(defined(SHNG_OS_WINDOWS) && defined(SHNG_ARCH_ARM64))
+TEST_CASE("easy breakpoint hook forwards the callback", "[easy]") {
+    auto code = shng::test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    void *target = reinterpret_cast<void *>(code.address() + k_add_at);
+
+    int  count = 0;
+    auto h     = shng::hook_breakpoint(target, [&count](shng::context &) { ++count; });
+    STATIC_REQUIRE(
+        std::is_same_v<decltype(h), std::expected<shng::breakpoint_hook<>, shng::error>>);
+    REQUIRE(h);
+    CHECK(h->kind() == shng::breakpoint_kind::software);
+    CHECK(code.as<int(int)>()(3) == 4);
+    CHECK(count == 1);
+    CHECK(code.as<int(int)>()(3) == 4);
+    CHECK(count == 2);
+
+    h->reset();
+    auto disabled = shng::hook_breakpoint(target, [](shng::context &) {}, {.start_disabled = true});
+    REQUIRE(disabled);
+    CHECK(!disabled->enabled());
+}
+#endif

@@ -70,6 +70,14 @@ namespace {
         auto mc =
             shng::mid_hook<>::create(target, [object](shng::context &) -> void { (void)object; });
         auto mu = shng::mid_hook<custom_policies>::create(target, &mid_user_noop, object);
+        auto bs = shng::breakpoint_hook<custom_policies>::create(target, &mid_noop);
+        auto bh = shng::breakpoint_hook<>::create(target,
+                                                  &mid_user_noop,
+                                                  object,
+                                                  {},
+                                                  shng::breakpoint_kind::hardware);
+        auto be =
+            shng::hook_breakpoint(target, [object](shng::context &) -> void { (void)object; });
 #ifdef SHNG_ARCH_ARM64
         // The ARM64-only absolute form, which needs the scratch-register opt-in.
         auto ab = shng::inline_hook<int(int, int),
@@ -102,7 +110,8 @@ namespace {
         }
 #endif
         return vm.has_value() && mh.has_value() && mc.has_value() && mu.has_value() &&
-               ph.has_value() && cs.has_value();
+               ph.has_value() && cs.has_value() && bs.has_value() && bh.has_value() &&
+               be.has_value();
     }
 } // namespace
 
@@ -118,6 +127,8 @@ template class shng::call_site_hook<int(int, int)>;
 template class shng::call_site_hook<int(int, int), custom_policies>;
 template class shng::mid_hook<>;
 template class shng::mid_hook<custom_policies>;
+template class shng::breakpoint_hook<>;
+template class shng::breakpoint_hook<custom_policies>;
 #if defined(SHNG_OS_LINUX) || defined(SHNG_OS_FREEBSD)
 template class shng::got_hook<int(int, int)>;
 template class shng::got_hook<int(int, int), custom_policies>;
