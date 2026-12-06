@@ -23,7 +23,7 @@ safetyhook-ng is a clean MIT rewrite: a standalone public library for multiple O
 - Platforms:
   - Windows: x86, x64, ARM64.
   - Linux (glibc and musl) and FreeBSD: x86, x64, ARM64, ARM32 (A32 and Thumb-2), RV64.
-- Hook types: inline, mid, VMT, IAT/EAT (PE), GOT/PLT (ELF), call-site and pointer-slot, breakpoint (software first, then hardware).
+- Hook types: inline, mid, VMT, IAT/EAT (PE), GOT/PLT (ELF), call-site and pointer-slot, breakpoint (software and hardware; see the policy table for support per OS and architecture).
 - Pluggable policies: memory protection and write method, thread safety, trampoline allocation, patch and jump form, event observer.
 - Build forms: static library, shared library (export macro), C++ module. No amalgamation.
 
@@ -170,6 +170,7 @@ cmake/toolchains/                            msvc-wine clang-cl (from PatchFix);
 | alloc | `near` (an `mmap` or `VirtualAlloc` scan for free memory within branch reach, with the reach checked); `pool` (a block reserved near a module, which replaces PatchFix's trampoline_pool); `user` (a span supplied by the caller). | |
 | patch / jump form | **x86:** rel32 `E9` preferred, absolute `FF 25` as fallback, `hot_patch` (`EB F9` with 5 bytes before the entry). Every allocation and stub tracks a separate write address and execute address from the start, so W^X can be added later without rework. RWX is the only mode implemented for now. **RV64:** rel32 is `AUIPC`+`JALR x0` through t1 (or `options::scratch_register`), and `JAL x0` for a mid hook without one; `abs_indirect` is `AUIPC`+`LD`+`JALR` with an 8-aligned literal; there is no hot patch. **ARM32:** rel32 is `B` (A32, +/-32 MiB) or `B.W` (T32, +/-16 MiB), and `abs_indirect` is `LDR pc, [pc, #-4]`+literal (A32, 8 bytes) or `LDR.W pc, [pc, #0]`+literal (T32, 8 bytes at a 4-aligned target, 10 with a leading `NOP` at a 2-mod-4 target); both are clobber-free, so `prefer_rel32` is `{rel32, abs_indirect}` as on x64, and there is no hot patch. | W^X dual mapping (memfd); per-architecture forms |
 | observer | `on_patch(addr, original, replacement, kind)` and `on_unpatch(...)`, no-op by default. PatchFix's patch registry plugs in here. | |
+| breakpoint (`breakpoint_hook<Policies>`, `breakpoint_kind`) | Uses the memory, threads, alloc and observer axes; the patch axis does not apply (a software breakpoint writes one trap instruction, a hardware one writes no code). **Software:** Linux and FreeBSD on x86, x64, ARM64, ARM32 (A32 and Thumb) and RV64; Windows on x86 and x64 (Windows ARM64 is built, not run). One process-wide trap handler (`SIGTRAP`, plus `SIGILL` on ARM32; a vectored exception handler on Windows), at most 256 breakpoint hooks per process. **Hardware:** Linux 5.13 or later on x86, x64, ARM64 and ARM32 through `perf_event_open` execute breakpoints, when the kernel and `perf_event_paranoid` allow it; Windows x86 and x64 through DR0-DR3. Not available on RV64, FreeBSD or Windows ARM64, and `errc::not_supported` wherever the system refuses. | |
 
 ### Branch reach and jump forms per architecture
 
