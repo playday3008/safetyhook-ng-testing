@@ -12,12 +12,13 @@
 #include <safetyhook-ng/options.hpp>
 
 // Whether this OS and architecture have a trap handler and a context conversion.
-#if (defined(SHNG_OS_LINUX) || defined(SHNG_OS_WINDOWS)) && \
-    (defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64))
+#if ((defined(SHNG_OS_LINUX) || defined(SHNG_OS_WINDOWS)) &&                            \
+     (defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64))) || \
+    (defined(SHNG_OS_LINUX) && defined(SHNG_ARCH_RV64))
 // Selects code at preprocessing time.
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #    define SHNG_DETAIL_BP_HANDLER 1
-#    ifdef SHNG_ARCH_ARM64
+#    if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
 // Whether a slot can end in a return trap (or hold a branch trap).
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #        define SHNG_DETAIL_BP_RETURN_TRAPS 1

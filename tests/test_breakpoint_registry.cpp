@@ -2,7 +2,7 @@
 
 #if ((defined(SHNG_OS_LINUX) || defined(SHNG_OS_WINDOWS)) && \
      (defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64))) ||  \
-    (defined(SHNG_OS_LINUX) && defined(SHNG_ARCH_ARM64))
+    (defined(SHNG_OS_LINUX) && (defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)))
 
 #    include <csignal>
 #    include <cstddef>
@@ -166,8 +166,8 @@ namespace {
         return true;
     }
 
-#    ifdef SHNG_ARCH_ARM64
-    /// Instruction words as the bytes AArch64 fetches.
+#    if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
+    /// 32-bit instruction words as the bytes the CPU fetches.
     template<std::size_t N>
     constexpr auto words(const std::array<std::uint32_t, N> &w) -> std::array<std::uint8_t, 4 * N> {
         std::array<std::uint8_t, 4 * N> out {};
@@ -176,7 +176,9 @@ namespace {
         }
         return out;
     }
+#    endif
 
+#    ifdef SHNG_ARCH_ARM64
     constexpr std::uint32_t k_ret_word = 0xD65F'03C0U;
     constexpr std::uint32_t k_nop_word = 0xD503'201FU;
 
@@ -197,6 +199,35 @@ namespace {
     /// What turns the slot's `b .` into a fall-through.
     constexpr std::uint32_t k_unspin  = k_nop_word;
     constexpr std::size_t   k_spin_at = 0;
+    /// b .
+    constexpr std::uint32_t k_spin_word = 0x1400'0000U;
+    /// mov w0, #9; ret
+    constexpr auto k_return9 = words<2>({0x5280'0120U, k_ret_word});
+#    elifdef SHNG_ARCH_RV64
+    constexpr std::uint32_t k_ret_word = 0x0000'8067U;
+    constexpr std::uint32_t k_nop_word = 0x0000'0013U;
+
+    /// nop; li a0, 1; ret. The nop is where the trap goes.
+    constexpr auto k_target = words<3>({k_nop_word, 0x0010'0513U, k_ret_word});
+    /// j .; li a0, 9; ret; li a0, 7; ret. A slot a thread never leaves by itself, then where it
+    /// ends up if the slot is taken away under it, then where the slot's map leads.
+    constexpr auto k_slot =
+        words<5>({0x0000'006FU, 0x0090'0513U, k_ret_word, 0x0070'0513U, k_ret_word});
+    constexpr std::size_t k_slot_size   = 4;
+    constexpr std::size_t k_slot_mapped = 12;
+    /// li a0, 0; addi a0, a0, 1; ret. Returns 1, or 0 if the addi is skipped; the addi is
+    /// where the trap goes.
+    constexpr auto        k_carry    = words<3>({0x0000'0513U, 0x0015'0513U, k_ret_word});
+    constexpr std::size_t k_carry_at = 4;
+    /// ebreak, a breakpoint hook's trap.
+    constexpr std::uint32_t k_int3 = 0x0010'0073U;
+    /// What turns the slot's `j .` into a fall-through.
+    constexpr std::uint32_t k_unspin  = k_nop_word;
+    constexpr std::size_t   k_spin_at = 0;
+    /// j .
+    constexpr std::uint32_t k_spin_word = 0x0000'006FU;
+    /// li a0, 9; ret
+    constexpr auto k_return9 = words<2>({0x0090'0513U, k_ret_word});
 #    else
     /// nop; mov eax, 1; ret. The nop is where the trap goes.
     constexpr std::array<std::uint8_t, 7> k_target {0x90, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
@@ -219,10 +250,10 @@ namespace {
 
     void SHNG_MID_CC no_callback(shng::context & /*ctx*/, void * /*user*/) {}
 
-    /// Writes one instruction's worth (x86: the low byte of `code`, ARM64: the word) at
-    /// `address`, as one store, and makes it visible to instruction fetch.
+    /// Writes one instruction's worth (x86: the low byte of `code`, ARM64 and RV64: the word)
+    /// at `address`, as one store, and makes it visible to instruction fetch.
     void poke(std::uintptr_t address, std::uint32_t code) {
-#    ifdef SHNG_ARCH_ARM64
+#    if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
         *reinterpret_cast<volatile std::uint32_t *>(address) = code;
         __builtin___clear_cache(reinterpret_cast<char *>(address),
                                 reinterpret_cast<char *>(address + sizeof(code)));
@@ -234,7 +265,7 @@ namespace {
     /// The instruction (x86: the byte) at `at` in `code`, as poke() takes it.
     template<std::size_t N>
     auto code_at(const std::array<std::uint8_t, N> &code, std::size_t at) -> std::uint32_t {
-#    ifdef SHNG_ARCH_ARM64
+#    if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
         return static_cast<std::uint32_t>(code.at(at)) |
                (static_cast<std::uint32_t>(code.at(at + 1)) << 8) |
                (static_cast<std::uint32_t>(code.at(at + 2)) << 16) |
@@ -871,9 +902,19 @@ TEST_CASE("the TEB's thread id and last error are the system's", "[breakpoint]")
 
 #    ifdef SHNG_DETAIL_BP_RETURN_TRAPS
 namespace {
+#        ifdef SHNG_ARCH_ARM64
     /// brk #0x5349, the return trap's BRK, and the marker after it.
     constexpr std::uint32_t k_return_brk    = 0xD42A'6920U;
     constexpr std::uint32_t k_return_marker = 0x0000'5352U;
+    /// Where a slot's return trap may start after a one-instruction copy.
+    constexpr std::size_t k_return_trap_at = 4;
+#        else
+    /// ebreak, the return trap's trap, and the marker after it.
+    constexpr std::uint32_t k_return_brk    = 0x0010'0073U;
+    constexpr std::uint32_t k_return_marker = 0x5352'707FU;
+    /// A return trap is 16-aligned.
+    constexpr std::size_t k_return_trap_at = 16;
+#        endif
 
     /// A return trap that continues at `to`, then `ret`.
     auto return_trap_code(std::uintptr_t to) -> std::array<std::uint8_t, 20> {
@@ -903,6 +944,15 @@ TEST_CASE("a return trap's destination is read only for a thread with no entry",
     auto plain2 = shng::test::make_code(other);
     REQUIRE(plain2.address() != 0);
     CHECK(bp::return_literal(plain2.address()) == 0);
+#        ifdef SHNG_ARCH_RV64
+    // Every EBREAK looks like the start of one; only a 16-aligned one is read past, so the
+    // read stays in its page.
+    std::array<std::uint8_t, 24> shifted {};
+    std::copy(bytes.begin(), bytes.end(), shifted.begin() + 4);
+    auto misaligned = shng::test::make_code(shifted);
+    REQUIRE(misaligned.address() != 0);
+    CHECK(bp::return_literal(misaligned.address() + 4) == 0);
+#        endif
 
     // A thread that never left a handler has no traps of its own to go by.
     std::uintptr_t seen = 0;
@@ -914,12 +964,17 @@ TEST_CASE("a return trap's destination is read only for a thread with no entry",
 TEST_CASE("a return trap resumes from the thread's own entry, not the slot", "[breakpoint]") {
     auto target = shng::test::make_code(k_target);
     REQUIRE(target.address() != 0);
-    // b .; then the return trap to the instruction after the target's nop.
-    std::array<std::uint8_t, 24> bytes {};
-    const auto                   spin = words<1>({0x1400'0000U});
-    const auto                   trap = return_trap_code(target.address() + 4);
+    // b . (j .), nops up to where a return trap goes, then the return trap to the instruction
+    // after the target's nop.
+    std::array<std::uint8_t, k_return_trap_at + 20> bytes {};
+    const auto                                      spin = words<1>({k_spin_word});
+    const auto                                      nop  = words<1>({k_nop_word});
+    const auto                                      trap = return_trap_code(target.address() + 4);
     std::copy(spin.begin(), spin.end(), bytes.begin());
-    std::copy(trap.begin(), trap.end(), bytes.begin() + 4);
+    for (std::size_t at = 4; at < k_return_trap_at; at += 4) {
+        std::copy(nop.begin(), nop.end(), bytes.begin() + static_cast<std::ptrdiff_t>(at));
+    }
+    std::copy(trap.begin(), trap.end(), bytes.begin() + k_return_trap_at);
     auto slot = shng::test::make_code(bytes);
     REQUIRE(slot.address() != 0);
     REQUIRE(bp::ensure_handler().has_value());
@@ -933,7 +988,7 @@ TEST_CASE("a return trap resumes from the thread's own entry, not the slot", "[b
     rec.trap_address = target.address();
     rec.slot_entry   = slot.address();
     rec.resume       = target.address() + 4;
-    rec.return_trap  = slot.address() + 4;
+    rec.return_trap  = slot.address() + k_return_trap_at;
     REQUIRE(bp::publish(rec).has_value());
     rec.trap_writes.fetch_add(1);
     rec.armed.store(true);
@@ -954,11 +1009,11 @@ TEST_CASE("a return trap resumes from the thread's own entry, not the slot", "[b
     bp::wait_idle(rec);
     // What a freed and reused slot may hold by now: a literal that leads somewhere else
     // (code that returns 9).
-    auto elsewhere = shng::test::make_code(words<2>({0x5280'0120U, k_ret_word}));
+    auto elsewhere = shng::test::make_code(k_return9);
     REQUIRE(elsewhere.address() != 0);
     const auto wrong = static_cast<std::uint64_t>(elsewhere.address());
-    poke(slot.address() + 12, static_cast<std::uint32_t>(wrong));
-    poke(slot.address() + 16, static_cast<std::uint32_t>(wrong >> 32U));
+    poke(slot.address() + k_return_trap_at + 8, static_cast<std::uint32_t>(wrong));
+    poke(slot.address() + k_return_trap_at + 12, static_cast<std::uint32_t>(wrong >> 32U));
     // The thread takes the return trap, and its own entry says where it goes.
     poke(slot.address(), k_unspin);
     CHECK(wait_for(done));

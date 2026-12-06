@@ -43,8 +43,8 @@ namespace shng::detail::bp {
         std::uintptr_t resume {};
         /// Address of the slot's return trap, 0 if the slot ends in a branch.
         std::uintptr_t return_trap {};
-        /// Address of the slot's branch trap (ARM64: the hooked branch taken, beyond B reach),
-        /// 0 if there is none; and where it continues.
+        /// Address of the slot's branch trap (ARM64 and RV64: the hooked branch taken, beyond
+        /// B or JAL reach), 0 if there is none; and where it continues.
         std::uintptr_t branch_trap {};
         std::uintptr_t branch_target {};
         /// Threads between finding this record in the handler and leaving the handler.

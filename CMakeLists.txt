@@ -100,9 +100,10 @@ if(SHNG_BUILD_TESTS OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|armv[0-9]+[a-z]*)$"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/arm32/relocate.cpp"
     )
 endif()
-# The RV64 encoders, relocator and trampoline layout likewise.
+# The RV64 encoders, relocator, trampoline and breakpoint slot layouts likewise.
 if(SHNG_BUILD_TESTS OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(riscv64|RISCV64)$")
     list(APPEND SHNG_SOURCES
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/rv64/breakpoint.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/rv64/inline_plan.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/rv64/jumps.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/rv64/relocate.cpp"

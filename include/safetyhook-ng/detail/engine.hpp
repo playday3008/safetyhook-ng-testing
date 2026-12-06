@@ -150,9 +150,9 @@ namespace shng::detail {
         std::size_t trap_size {};
         /// Where the slot must live so every pc-relative field in the copy reaches.
         alloc::near_range slot_range {};
-        /// Where the slot is tried first, inside slot_range: ARM64 within `B` reach of the way
-        /// back and of a branch's target, so the slot needs no return trap. Empty (hi <= lo)
-        /// when slot_range is the only choice.
+        /// Where the slot is tried first, inside slot_range: ARM64 within `B` reach (RV64: `JAL`
+        /// reach) of the way back and of a branch's target, so the slot needs no return trap. Empty
+        /// (hi <= lo) when slot_range is the only choice.
         alloc::near_range preferred_range {};
         /// Upper bound on the slot, whatever address it ends up at.
         std::size_t slot_size {};
@@ -174,8 +174,9 @@ namespace shng::detail {
         /// Address of the trap that ends the slot when no branch reaches `resume`, 0 when the
         /// slot ends in a branch.
         std::uintptr_t return_trap {};
-        /// ARM64: address of the trap in the slot that stands for the hooked branch being taken
-        /// when no `B` from the slot reaches its target, 0 if there is none; and that target.
+        /// ARM64 and RV64: address of the trap in the slot that stands for the hooked branch
+        /// being taken when no `B` (`JAL`) from the slot reaches its target, 0 if there is none;
+        /// and that target.
         std::uintptr_t branch_trap {};
         std::uintptr_t branch_target {};
         /// Every instruction boundary in the slot -> the original address a thread stopped there
@@ -191,7 +192,8 @@ namespace shng::detail {
     /// errc::failed_to_query if it is unreadable, the decoder's error, and
     /// errc::ip_relative_out_of_range on x64 when no address is in reach of a rip-relative
     /// operand; ARM64 fails with errc::invalid_argument for a target that is not 4-byte
-    /// aligned. Architectures without a breakpoint planner fail with errc::not_supported.
+    /// aligned, RV64 for an odd one. Architectures without a breakpoint planner fail with
+    /// errc::not_supported.
     SHNG_API auto analyze_breakpoint(std::uintptr_t target)
         -> std::expected<breakpoint_analysis, error>;
 
@@ -213,6 +215,19 @@ namespace shng::detail {
     /// original code and no slot address is ever in x30 or on a stack. Any `BLR` is copied,
     /// its return address is the slot's, and the slot is pinned. ADR, ADRP and literal loads
     /// go through the relocator without its x16/x17 forms.
+    ///
+    /// RV64: the trap is `EBREAK` over a 32-bit instruction and `C.EBREAK` over a compressed
+    /// one, so it never covers the next instruction. The way back is `JAL x0, resume` when it
+    /// reaches, else a return trap (rv64::k_return_trap_size bytes, 16-aligned after NOPs
+    /// that run into it: `EBREAK`, a marker word, `resume` as a literal). Branches are
+    /// re-encoded to their original targets as on ARM64 (`JAL x0` directly or, beyond reach,
+    /// a branch trap; a conditional branch, compressed ones widened, directly or as its
+    /// inverse over a `JAL x0` or over such a trap). `JAL` with a link is not copied: the slot
+    /// loads `resume` into the link register (`AUIPC rd, 0; LD rd, literal(rd)`) and jumps or
+    /// traps to the callee, writing nothing but rd. `JALR` and `C.JALR` with a link are copied
+    /// and the slot pinned. AUIPC goes through the relocator, which rebuilds its value from
+    /// the slot (`AUIPC; ADDI`, or a literal beyond +/-2 GiB) and refuses one whose partner
+    /// after it addresses the hooked instruction.
     /// Fails with the relocator's errors, and errc::not_enough_space if the slot is too small.
     SHNG_API auto plan_breakpoint(const breakpoint_analysis &a, const alloc::allocation &slot)
         -> std::expected<breakpoint_plan, error>;

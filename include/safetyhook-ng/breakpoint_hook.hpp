@@ -62,6 +62,10 @@ namespace shng {
     /// - On Linux ARM64 the trap is `BRK #0x5348`, an immediate the kernel delivers as SIGTRAP
     ///   with TRAP_BRKPT and the pc on the BRK, and the same rules apply to every BRK
     ///   (`BRK #0` of a debugger, `__builtin_trap`, ...) as to `INT3` above.
+    /// - On Linux RV64 the trap is `EBREAK`, or `C.EBREAK` over a compressed instruction, which
+    ///   the kernel delivers as SIGTRAP with TRAP_BRKPT (SI_KERNEL while the process has
+    ///   uprobes) and the pc on the trap; the same rules apply to every EBREAK and C.EBREAK
+    ///   (`__builtin_trap` is one) as to `INT3` above.
     ///
     /// ARM64 slots. The slot is allocated within `B` reach of the target (and of a hooked
     /// branch's target) if the allocation policy finds memory there, and anywhere otherwise
@@ -83,6 +87,20 @@ namespace shng {
     /// The handler knows a slot's return and branch traps from the trapping thread's own
     /// tracking entry, which it filled when it sent that thread into the slot, never from the
     /// hook or the slot, so a thread that takes one is safe however late it is.
+    ///
+    /// RV64 slots work the same way with `JAL x0` (+/-1 MiB) in place of `B`: the slot is
+    /// allocated within JAL reach of the target (and of a hooked jump's, branch's or call's
+    /// target) if the allocation policy finds memory there, and otherwise ends in a return
+    /// trap, an `EBREAK` followed by a marker word, which EBREAK's lack of an immediate makes
+    /// necessary; the handler tells it from any other EBREAK by the thread's tracking entry
+    /// as above. A hooked `JAL` with a link is emulated (the link register is loaded with
+    /// target + length and the callee is jumped or trapped to), a hooked `JALR` or `C.JALR`
+    /// with a link is copied and its slot never freed, and an AUIPC is rebuilt in the slot
+    /// with the value it has at the target. An `EBREAK` over a 32-bit instruction at an
+    /// address that is 2 mod 4 is not a single-copy atomic store; like every trap it is
+    /// written while the thread policy holds the other threads stopped, so with threads::none
+    /// a thread executing that instruction meanwhile can fetch half of each and must be ruled
+    /// out by the caller, as below.
     ///
     /// On Windows the handler is a vectored exception handler, added first in the list
     /// (AddVectoredExceptionHandler(1, ...)). It knows a hook's trap by the exception code
@@ -132,7 +150,12 @@ namespace shng {
     /// sees the general-purpose registers, flags and xmm0-xmm15 (xmm0-xmm7 on x86); the rest of
     /// the FPU state is whatever the callback leaves, restored by the kernel on return. On ARM64
     /// it sees x0-x30, sp (not written back), nzcv, fpsr, fpcr and q0-q31; on Linux the SVE
-    /// bits above 128 of each Z register come back as they were.
+    /// bits above 128 of each Z register come back as they were. On RV64 it sees x1-x31 (sp
+    /// not written back; gp and tp written back like the rest), f0-f31 as 64-bit values and
+    /// fcsr; the vector state is not converted. A slot that ends in a return trap (or holds a
+    /// branch trap) traps again with the gp and tp the callback left, and the handler needs the
+    /// thread's own (its thread-local data hangs off tp), so a callback that changes them must
+    /// also set pc away from the slot.
     ///
     /// At most one breakpoint hook exists per target address, enabled or not, and at most 256
     /// software breakpoint hooks per process.
@@ -171,8 +194,9 @@ namespace shng {
     ///   breakpoint traps;
     /// - a failed freeze;
     /// - a hooked instruction that is a call through a register or memory, or a far call (ARM64:
-    ///   `BLR`): it runs from the slot, so its return address is the slot's. A relative call
-    ///   (ARM64: `BL`) does not: the slot pushes (loads into x30) the original return address
+    ///   `BLR`; RV64: `JALR` or `C.JALR` with a link): it runs from the slot, so its return
+    ///   address is the slot's. A relative call (ARM64: `BL`; RV64: `JAL` with a link) does not:
+    ///   the slot pushes (loads into x30, or into the link register) the original return address
     ///   and jumps to the callee.
     ///
     /// Not covered, as for every hook type: a thread that was interrupted in the slot by a

@@ -623,3 +623,404 @@ namespace {
     } // namespace a64
 } // namespace
 #endif
+
+// The RV64 planner likewise, on every host whose Capstone carries the RISC-V module.
+#ifdef SHNG_CAPSTONE_RISCV
+#    include <cstddef>
+#    include <cstdint>
+
+#    include <array>
+#    include <span>
+
+#    include <catch2/catch_test_macros.hpp>
+
+#    include <safetyhook-ng/detail/engine.hpp>
+#    include <safetyhook-ng/error.hpp>
+#    include <safetyhook-ng/policy/alloc.hpp>
+
+#    include "arch/rv64/breakpoint.hpp"
+#    include "arch/rv64/jumps.hpp"
+#    include "decode/decoder.hpp"
+
+namespace {
+    namespace rv {
+        using namespace shng::detail;
+
+        // Every address but k_beyond fits 32 bits, as in the relocator's tests.
+        constexpr std::uintptr_t k_src = 0x1000'0000;
+        // Inside the 12-bit branch field from k_src.
+        constexpr std::uintptr_t k_near = k_src + 0x100;
+        // 512 KiB away: outside the branch field, inside JAL reach.
+        constexpr std::uintptr_t k_mid = k_src + 0x8'0000;
+        // 1.75 GiB away, 16-aligned: outside JAL reach, inside AUIPC reach.
+        constexpr std::uintptr_t k_far = 0x8000'0000;
+
+        // Assembled by clang (--target=riscv64-linux-gnu -march=rv64gc).
+        constexpr std::uint32_t k_nop        = 0x0000'0013U; // nop
+        constexpr std::uint32_t k_addiw      = 0x0015'051BU; // addiw a0, a0, 1
+        constexpr std::uint32_t k_c_addi     = 0x0505U;      // c.addi a0, 1
+        constexpr std::uint32_t k_auipc_a0   = 0x0000'1517U; // auipc a0, 0x1
+        constexpr std::uint32_t k_auipc_a0_0 = 0x0000'0517U; // auipc a0, 0
+        constexpr std::uint32_t k_lw_a1_a0   = 0x0005'2583U; // lw a1, 0(a0)
+        constexpr std::uint32_t k_addi_16    = 0x0105'0513U; // addi a0, a0, 0x10
+        constexpr std::uint32_t k_beq_800    = 0x00B5'00E3U; // beq a0, a1, .+0x800
+        constexpr std::uint32_t k_c_beqz_40  = 0xC121U;      // c.beqz a0, .+0x40
+        constexpr std::uint32_t k_jal_ra_800 = 0x0010'00EFU; // jal ra, .+0x800
+        constexpr std::uint32_t k_jal_t0_800 = 0x0010'02EFU; // jal t0, .+0x800
+        constexpr std::uint32_t k_j_800      = 0x0010'006FU; // jal zero, .+0x800
+        constexpr std::uint32_t k_c_j_100    = 0xA201U;      // c.j .+0x100
+        constexpr std::uint32_t k_jalr_ra_a5 = 0x0007'80E7U; // jalr ra, 0(a5)
+        constexpr std::uint32_t k_c_jalr_a5  = 0x9782U;      // c.jalr a5
+        constexpr std::uint32_t k_jr_a5      = 0x0007'8067U; // jr a5
+        constexpr std::uint32_t k_ret        = 0x0000'8067U; // ret
+        constexpr std::uint32_t k_c_jr_a5    = 0x8782U;      // c.jr a5
+
+        auto length_of(std::uint32_t w) -> std::size_t {
+            return (w & 3U) == 3U ? 4 : 2;
+        }
+
+        auto le(std::uint32_t w) -> std::array<std::uint8_t, 4> {
+            return {static_cast<std::uint8_t>(w),
+                    static_cast<std::uint8_t>(w >> 8),
+                    static_cast<std::uint8_t>(w >> 16),
+                    static_cast<std::uint8_t>(w >> 24)};
+        }
+
+        auto decode_word(std::uint32_t w, std::uintptr_t pc) -> decode::insn {
+            auto d = decode::decoder::open(decode::isa::rv64);
+            REQUIRE(d.has_value());
+            const auto b = le(w);
+            auto       i = d->decode(pc, std::span {b}.first(length_of(w)));
+            REQUIRE(i.has_value());
+            return *i;
+        }
+
+        struct planned {
+            breakpoint_analysis a;
+            breakpoint_plan     p;
+        };
+
+        /// Plans a breakpoint on `w` at `at` (k_src unless given), with `next` after it, into a
+        /// slot at `slot_at`.
+        auto plan(std::uint32_t  w,
+                  std::uintptr_t slot_at,
+                  std::uintptr_t at   = k_src,
+                  std::uint32_t  next = k_nop) -> planned {
+            const decode::insn following = decode_word(next, at + length_of(w));
+            const auto         a         = rv64::analyze_breakpoint(decode_word(w, at), &following);
+            REQUIRE(a.has_value());
+            const auto p = rv64::plan_breakpoint(
+                *a,
+                shng::alloc::allocation {.exec = slot_at, .write = slot_at, .size = a->slot_size});
+            REQUIRE(p.has_value());
+            return {.a = *a, .p = *p};
+        }
+
+        auto half(const breakpoint_plan &p, std::size_t off) -> std::uint32_t {
+            REQUIRE(off + 2 <= p.slot_size);
+            return static_cast<std::uint32_t>(p.slot.at(off)) |
+                   (static_cast<std::uint32_t>(p.slot.at(off + 1)) << 8);
+        }
+
+        auto word(const breakpoint_plan &p, std::size_t off) -> std::uint32_t {
+            return half(p, off) | (half(p, off + 2) << 16);
+        }
+
+        auto quad(const breakpoint_plan &p, std::size_t off) -> std::uint64_t {
+            return word(p, off) | (static_cast<std::uint64_t>(word(p, off + 4)) << 32);
+        }
+
+        /// The slot instruction at `off`, decoded where it runs.
+        auto slot_insn(const breakpoint_plan &p, std::size_t off) -> decode::insn {
+            const std::uint32_t h = half(p, off);
+            return decode_word((h & 3U) == 3U ? word(p, off) : h, p.slot_entry + off);
+        }
+
+        /// The address `from` maps back to, or 0 if it has no map.
+        auto back_of(const breakpoint_plan &p, std::uintptr_t from) -> std::uintptr_t {
+            for (const auto &m : std::span {p.back_maps}.first(p.back_count)) {
+                if (m.from == from) {
+                    return m.to;
+                }
+            }
+            return 0;
+        }
+
+        /// A return trap at slot offset `off` that continues at `to`, 16-aligned, with every
+        /// padding instruction before it from `from` on mapped to `to` as well.
+        void check_trap(const breakpoint_plan &p,
+                        std::size_t            from,
+                        std::size_t            off,
+                        std::uintptr_t         to) {
+            CHECK((p.slot_entry + off) % rv64::k_return_trap_align == 0);
+            CHECK(word(p, off) == rv64::k_ebreak);
+            CHECK(word(p, off + 4) == rv64::k_return_marker);
+            CHECK(quad(p, off + 8) == static_cast<std::uint64_t>(to));
+            CHECK(back_of(p, p.slot_entry + off) == to);
+            for (std::size_t at = from; at < off;) {
+                const auto pad = slot_insn(p, at);
+                CHECK(pad.kind == decode::kind::plain);
+                CHECK(back_of(p, p.slot_entry + at) == to);
+                at += pad.length;
+            }
+        }
+
+        auto contains(const shng::alloc::near_range &r, std::uintptr_t at, std::size_t size)
+            -> bool {
+            return r.lo <= at && at + size <= r.hi;
+        }
+
+        TEST_CASE("rv64 trap is EBREAK over a 32-bit instruction", "[breakpoint]") {
+            // 4-aligned, and 2 mod 4, where the store is not single-copy atomic.
+            for (const std::uintptr_t at : {k_src, k_src + 2}) {
+                const auto [a, p] = plan(k_addiw, k_near, at);
+                CHECK(a.trap_size == 4);
+                CHECK(p.trap_address == at);
+                CHECK(p.trap_size == 4);
+                CHECK(p.trap == le(rv64::k_ebreak));
+                CHECK(p.original == le(k_addiw));
+                CHECK(p.resume == at + 4);
+            }
+            CHECK(rv64::is_ebreak(0x0073, 0x0010));
+            CHECK_FALSE(rv64::is_ebreak(0x0073, 0x0000)); // ecall
+            CHECK_FALSE(rv64::is_ebreak(0x0013, 0x0010));
+            // An odd address holds no instruction.
+            auto odd = decode_word(k_nop, k_src);
+            odd.address += 1;
+            CHECK(rv64::analyze_breakpoint(odd, nullptr).error().code ==
+                  shng::errc::invalid_argument);
+        }
+
+        TEST_CASE("rv64 trap is C.EBREAK over a compressed instruction", "[breakpoint]") {
+            const auto [a, p] = plan(k_c_addi, k_near);
+            CHECK(a.trap_size == 2);
+            CHECK(p.trap_size == 2);
+            // Only the compressed instruction is covered; the next one stays as it is.
+            CHECK(p.trap[0] == 0x02);
+            CHECK(p.trap[1] == 0x90);
+            CHECK(p.original[0] == 0x05);
+            CHECK(p.original[1] == 0x05);
+            CHECK(rv64::is_ebreak(rv64::k_c_ebreak, 0));
+            CHECK(p.resume == k_src + 2);
+            // The copy stays compressed, and the JAL back follows it.
+            CHECK(half(p, 0) == k_c_addi);
+            const auto back = slot_insn(p, 2);
+            CHECK(back.kind == decode::kind::rel_jump);
+            CHECK(back.target == k_src + 2);
+            CHECK(p.slot_size == 6);
+            CHECK(back_of(p, k_near) == k_src);
+            CHECK(back_of(p, k_near + 2) == k_src + 2);
+        }
+
+        TEST_CASE("rv64 slot ends in JAL when it reaches, else the return trap", "[breakpoint]") {
+            {
+                const auto [a, p] = plan(k_nop, k_near);
+                CHECK(p.slot_entry == k_near);
+                CHECK(p.resume == k_src + 4);
+                CHECK(p.return_trap == 0);
+                CHECK(p.branch_trap == 0);
+                CHECK_FALSE(p.slot_pinned);
+                REQUIRE(p.slot_size == 8);
+                CHECK(word(p, 0) == k_nop);
+                const auto back = slot_insn(p, 4);
+                CHECK(back.kind == decode::kind::rel_jump);
+                CHECK(back.reg == 0);
+                CHECK(back.target == p.resume);
+                CHECK(p.back_count == 2);
+                CHECK(back_of(p, k_near) == k_src);
+                CHECK(back_of(p, k_near + 4) == p.resume);
+                // Within JAL reach is where the slot is tried first, and the far one is not.
+                CHECK(contains(a.preferred_range, k_near, a.slot_size));
+                CHECK(contains(a.preferred_range, k_mid, a.slot_size));
+                CHECK_FALSE(contains(a.preferred_range, k_far, a.slot_size));
+                CHECK(contains(a.slot_range, k_far, a.slot_size));
+            }
+            {
+                // The trap goes on a 16-byte boundary, after NOPs that count as the trap.
+                const auto [a, p] = plan(k_nop, k_far);
+                CHECK(word(p, 0) == k_nop);
+                CHECK(p.return_trap == k_far + 16);
+                check_trap(p, 4, 16, k_src + 4);
+                CHECK(p.slot_size == 32);
+                CHECK(p.slot_size <= a.slot_size);
+                CHECK(back_of(p, k_far) == k_src);
+            }
+            {
+                // After a compressed copy the padding starts with a C.NOP.
+                const auto [a, p] = plan(k_c_addi, k_far);
+                CHECK(half(p, 0) == k_c_addi);
+                CHECK(half(p, 2) == rv64::k_c_nop);
+                CHECK(p.return_trap == k_far + 16);
+                check_trap(p, 2, 16, k_src + 2);
+            }
+            {
+                // A slot that does not start on 16 bytes still gets an aligned trap.
+                const auto [a, p] = plan(k_nop, k_far + 8);
+                CHECK(p.return_trap == k_far + 16);
+                check_trap(p, 4, 8, k_src + 4);
+            }
+        }
+
+        TEST_CASE("rv64 slot relocates AUIPC pairs and branches", "[breakpoint]") {
+            SECTION("AUIPC: the value it computed at the target") {
+                const std::uintptr_t value = k_src + 0x1000;
+                {
+                    // auipc a0, hi; addi a0, a0, lo, rebuilding the value from the slot.
+                    const auto [a, p] = plan(k_auipc_a0, k_far);
+                    const auto hi     = slot_insn(p, 0);
+                    CHECK(hi.kind == decode::kind::pc_rel_addr);
+                    CHECK(hi.reg == 10);
+                    const std::uint32_t lo = word(p, 4);
+                    CHECK((lo & 0xFFFFFU) == 0x5'0513U); // addi a0, a0, imm
+                    const auto imm = static_cast<std::int32_t>(lo) >> 20;
+                    CHECK(hi.target +
+                              static_cast<std::uintptr_t>(static_cast<std::intptr_t>(imm)) ==
+                          value);
+                    CHECK(back_of(p, k_far) == k_src);
+                    CHECK(back_of(p, k_far + 4) == k_src);
+                    check_trap(p, 8, 16, k_src + 4);
+                }
+#    if UINTPTR_MAX > 0xFFFF'FFFFU
+                {
+                    // Beyond AUIPC reach (only a 64-bit host can name it): the value as a
+                    // literal, loaded into a0 itself.
+                    constexpr std::uintptr_t k_beyond = 0x1'8000'0000;
+                    const auto [a, p]                 = plan(k_auipc_a0, k_beyond);
+                    CHECK(word(p, 0) == k_auipc_a0_0);
+                    const std::uint32_t load = word(p, 4);
+                    CHECK((load & 0xFFFFFU) == 0x5'3503U); // ld a0, imm(a0)
+                    CHECK(quad(p, load >> 20) == value);
+                    CHECK(slot_insn(p, 8).kind == decode::kind::rel_jump);
+                }
+#    endif
+                // A partner that addresses the hooked instruction itself would read the trap.
+                const decode::insn reads_self = decode_word(k_lw_a1_a0, k_src + 4);
+                CHECK(rv64::analyze_breakpoint(decode_word(k_auipc_a0_0, k_src), &reads_self)
+                          .error()
+                          .code == shng::errc::unsupported_instruction);
+                // One that addresses something else is fine.
+                const auto [a, p] = plan(k_auipc_a0_0, k_near, k_src, k_addi_16);
+                const auto lo =
+                    static_cast<std::intptr_t>(static_cast<std::int32_t>(word(p, 4)) >> 20);
+                CHECK(slot_insn(p, 0).target + static_cast<std::uintptr_t>(lo) == k_src);
+            }
+            SECTION("conditional branch: direct, over a JAL, over a trap") {
+                const std::uintptr_t taken = k_src + 0x800;
+                {
+                    const auto [a, p] = plan(k_beq_800, k_near);
+                    const auto c      = slot_insn(p, 0);
+                    CHECK(c.kind == decode::kind::cond_jump);
+                    // beq a0, a1, whatever the displacement.
+                    CHECK((word(p, 0) & 0x01FF'F07FU) == (k_beq_800 & 0x01FF'F07FU));
+                    CHECK(c.target == taken);
+                    CHECK(slot_insn(p, 4).target == k_src + 4);
+                    CHECK(p.branch_trap == 0);
+                }
+                {
+                    const auto [a, p] = plan(k_beq_800, k_mid);
+                    // bne a0, a1 over the JAL.
+                    const auto c = slot_insn(p, 0);
+                    CHECK(((word(p, 0) >> 12) & 7U) == 1U);
+                    CHECK(c.target == k_mid + 8);
+                    const auto j = slot_insn(p, 4);
+                    CHECK(j.kind == decode::kind::rel_jump);
+                    CHECK(j.target == taken);
+                    CHECK(back_of(p, k_mid) == k_src);
+                    CHECK(back_of(p, k_mid + 4) == taken);
+                    CHECK(slot_insn(p, 8).target == k_src + 4);
+                    CHECK(p.branch_trap == 0);
+                }
+                {
+                    const auto [a, p] = plan(k_beq_800, k_far);
+                    // bne a0, a1 over the trap that stands for the taken branch.
+                    const auto c = slot_insn(p, 0);
+                    CHECK(((word(p, 0) >> 12) & 7U) == 1U);
+                    CHECK(c.target == k_far + 32);
+                    CHECK(p.branch_trap == k_far + 16);
+                    CHECK(p.branch_target == taken);
+                    check_trap(p, 4, 16, taken);
+                    CHECK(p.return_trap == k_far + 32);
+                    check_trap(p, 32, 32, k_src + 4);
+                    CHECK(back_of(p, k_far) == k_src);
+                }
+                {
+                    // c.beqz a0 is widened to beq a0, zero; inverted to bne.
+                    const auto [a, p]     = plan(k_c_beqz_40, k_mid);
+                    const std::uint32_t w = word(p, 0);
+                    CHECK(((w >> 12) & 7U) == 1U);
+                    CHECK(((w >> 15) & 0x1FU) == 10U);
+                    CHECK(((w >> 20) & 0x1FU) == 0U);
+                    CHECK(slot_insn(p, 4).target == k_src + 0x40);
+                    CHECK(slot_insn(p, 8).target == k_src + 2);
+                }
+            }
+            SECTION("JAL with a link: the link from a literal, then the callee") {
+                const std::uintptr_t callee = k_src + 0x800;
+                for (const std::uint32_t call : {k_jal_ra_800, k_jal_t0_800}) {
+                    const std::uint32_t rd = (call >> 7) & 0x1FU;
+                    {
+                        const auto [a, p] = plan(call, k_near);
+                        CHECK(word(p, 0) == ((rd << 7) | 0x17U)); // auipc rd, 0
+                        const std::uint32_t load = word(p, 4);
+                        CHECK((load & 0xFFFFFU) == ((rd << 15) | (3U << 12) | (rd << 7) | 0x03U));
+                        CHECK(quad(p, load >> 20) == k_src + 4);
+                        const auto j = slot_insn(p, 8);
+                        CHECK(j.kind == decode::kind::rel_jump);
+                        CHECK(j.target == callee);
+                        CHECK(p.return_trap == 0);
+                        // Before the load rd may hold the slot's address and the thread is at
+                        // the JAL; after it, rd is what the JAL would have left, so it is at
+                        // the callee's entry.
+                        CHECK(back_of(p, k_near) == k_src);
+                        CHECK(back_of(p, k_near + 4) == k_src);
+                        CHECK(back_of(p, k_near + 8) == callee);
+                        CHECK(p.back_count == 3);
+                        CHECK_FALSE(p.slot_pinned);
+                    }
+                    {
+                        const auto [a, p]        = plan(call, k_far);
+                        const std::uint32_t load = word(p, 4);
+                        CHECK(quad(p, load >> 20) == k_src + 4);
+                        CHECK(p.branch_trap == k_far + 16);
+                        CHECK(p.branch_target == callee);
+                        check_trap(p, 8, 16, callee);
+                        CHECK(p.return_trap == 0);
+                        CHECK_FALSE(p.slot_pinned);
+                    }
+                }
+            }
+            SECTION("JAL without a link and C.J: direct, or a trap beyond reach") {
+                for (const std::uint32_t j : {k_j_800, k_c_j_100}) {
+                    const std::uintptr_t to = k_src + (j == k_j_800 ? 0x800 : 0x100);
+                    {
+                        const auto [a, p] = plan(j, k_mid);
+                        const auto jump   = slot_insn(p, 0);
+                        CHECK(jump.kind == decode::kind::rel_jump);
+                        CHECK(jump.target == to);
+                        CHECK(p.branch_trap == 0);
+                    }
+                    {
+                        const auto [a, p] = plan(j, k_far);
+                        CHECK(p.branch_trap == k_far);
+                        CHECK(p.branch_target == to);
+                        check_trap(p, 0, 0, to);
+                    }
+                }
+            }
+        }
+
+        TEST_CASE("rv64 slot of an indirect call is pinned", "[breakpoint]") {
+            // Its return address is the slot's.
+            for (const std::uint32_t call : {k_jalr_ra_a5, k_c_jalr_a5}) {
+                const auto [a, p] = plan(call, k_near);
+                CHECK(p.slot_pinned);
+                CHECK(half(p, 0) == (call & 0xFFFFU));
+            }
+            // Jumps through a register, returns included, are not calls.
+            for (const std::uint32_t jump : {k_jr_a5, k_ret, k_c_jr_a5}) {
+                CHECK_FALSE(plan(jump, k_near).p.slot_pinned);
+            }
+        }
+    } // namespace rv
+} // namespace
+#endif
