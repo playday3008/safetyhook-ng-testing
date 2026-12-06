@@ -53,6 +53,15 @@ namespace shng {
     /// - A thread that has SIGTRAP blocked (pthread_sigmask) when it hits a breakpoint kills
     ///   the process: the kernel does not deliver a blocked trap, it forces the default action.
     /// - A debugger sees the trap first; whether the hook runs is the debugger's choice.
+    /// - Some functions cannot carry a breakpoint hook of either kind, because the handler
+    ///   itself runs them and would trap again inside its own handling, without end: the errno
+    ///   accessor (`__errno_location`, FreeBSD `__error`); `memcpy`, `memmove` and `memset`,
+    ///   which the compiler may call to copy the context; `sigaction` and `raise`, on the way
+    ///   to a SIG_DFL action; `sched_yield`, while the handler is being installed; on FreeBSD
+    ///   `pthread_sigmask` and `thr_self`, where Linux issues the system calls directly; the
+    ///   reclaim of a dead thread's tracking entry on a thread's first hit while all 1024 are
+    ///   held (on Linux `syscall` for tgkill and the open/read/close of /proc, on FreeBSD
+    ///   `thr_kill`); and anything the callback itself calls.
     /// - On Linux x86 a trap is recognised as `INT3` by the kernel's siginfo and the registry.
     ///   A thread that took the trap of a hook that has since been disabled or destroyed
     ///   re-executes the restored instruction, and one that meets the hook's trap while the
@@ -166,7 +175,8 @@ namespace shng {
     ///   while all 1024 tracking entries are held reclaims a dead thread's entry with
     ///   OpenThread, GetProcessIdOfThread, GetCurrentProcessId, WaitForSingleObject,
     ///   CloseHandle and GetLastError: a breakpoint hook on one of those then recurses without
-    ///   end.
+    ///   end. So does one on `memcpy` or `memset` of the C runtime the library is linked
+    ///   with, which the compiler may call to copy the context.
     /// - A process that enforces shadow stacks with strict context checks may refuse to
     ///   resume at the landing or the slot, as for any handler that redirects a thread.
     /// - If the library is part of a DLL, the handler is removed when the DLL is unloaded; a

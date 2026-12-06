@@ -26,6 +26,9 @@
 #        include "os/windows/teb.hpp"
 #    endif
 #else
+#    ifdef SHNG_OS_LINUX
+#        include "os/linux/raw_syscall.hpp"
+#    endif
 #    include "policy/posix/signal_freeze.hpp"
 #endif
 
@@ -85,6 +88,9 @@ namespace shng::detail::bp {
             return teb::thread_id();
 #elifdef SHNG_OS_WINDOWS
             return static_cast<std::uint32_t>(GetCurrentThreadId());
+#elifdef SHNG_OS_LINUX
+            // Not libc's syscall(), which the handler would trap on if it were hooked.
+            return linux_sys::gettid();
 #else
             return static_cast<std::uint32_t>(freeze::self());
 #endif

@@ -21,6 +21,9 @@
 #ifdef SHNG_ARCH_ARM32
 #    include "engine/mid_engine.hpp"
 #endif
+#ifdef SHNG_OS_LINUX
+#    include "os/linux/raw_syscall.hpp"
+#endif
 #include "os/posix/pid.hpp"
 #include "policy/posix/signal_freeze.hpp"
 
@@ -156,9 +159,13 @@ namespace shng::detail::bp {
         /// freeze can park it in this handler, where its saved ip could not be remapped.
         void run(record &r, ucontext_t &uc) {
             dispatch(r, uc);
+#ifdef SHNG_OS_LINUX
+            linux_sys::block_all_signals();
+#else
             sigset_t all;
             sigfillset(&all);
             pthread_sigmask(SIG_BLOCK, &all, nullptr);
+#endif
             begin_exit(r);
             release(r);
         }

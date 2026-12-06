@@ -44,6 +44,7 @@
 #    include <unistd.h>
 #endif
 #ifdef SHNG_OS_LINUX
+#    include <dlfcn.h>
 #    include <linux/hw_breakpoint.h>
 #    include <linux/perf_event.h>
 #    include <sys/syscall.h>
@@ -4656,6 +4657,45 @@ namespace {
         return n;
     }
 } // namespace
+
+namespace {
+    /// Hooks `name` from libc with a breakpoint of `kind` that counts hits on this thread, then
+    /// calls `call` three times; the handler must not call the hooked function itself.
+    template<class F>
+    void hook_libc_and_call(const char *name, breakpoint_kind kind, F &&call) {
+        void *fn = dlsym(RTLD_DEFAULT, name);
+        REQUIRE(fn != nullptr);
+        g_hits = 0;
+        auto h = breakpoint_hook<none_policies>::create(fn, &count_hit, {}, kind);
+        REQUIRE(h.has_value());
+        for (int i = 1; i <= 3; ++i) {
+            call();
+            CHECK(g_hits.load() >= i);
+        }
+    }
+
+    void call_libc_used_by_the_handler(breakpoint_kind kind) {
+        SECTION("syscall") {
+            hook_libc_and_call("syscall", kind, [] { CHECK(syscall(SYS_getppid) == getppid()); });
+        }
+        SECTION("pthread_sigmask") {
+            hook_libc_and_call("pthread_sigmask", kind, [] {
+                sigset_t old;
+                CHECK(pthread_sigmask(SIG_BLOCK, nullptr, &old) == 0);
+            });
+        }
+    }
+} // namespace
+
+TEST_CASE("a breakpoint hook on syscall or pthread_sigmask does not recurse", "[breakpoint]") {
+    call_libc_used_by_the_handler(breakpoint_kind::software);
+}
+
+TEST_CASE("a hardware breakpoint hook on syscall or pthread_sigmask does not recurse",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    call_libc_used_by_the_handler(breakpoint_kind::hardware);
+}
 
 TEST_CASE("child: a hardware breakpoint hit while SIGTRAP is blocked", "[.breakpoint_child]") {
     auto code = test::make_code(k_plus1);
