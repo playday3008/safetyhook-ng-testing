@@ -47,10 +47,10 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)
     )
 endif()
 # Where software breakpoint hooks have a trap handler to test: Linux and Windows on x86 and
-# x64, Linux on ARM64 and RV64 (Windows ARM64 is built, not run).
+# x64, Linux on ARM64, RV64 and ARM32 (Windows ARM64 is built, not run).
 if((CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64)$" AND
     (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR WIN32)) OR
-   (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|AARCH64|arm64|ARM64|riscv64|RISCV64)$" AND
+   (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|AARCH64|arm64|ARM64|riscv64|RISCV64|arm|armv[0-9]+[a-z]*)$" AND
     CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     target_sources(safetyhook-ng.tests PRIVATE
         test_breakpoint_hook.cpp
@@ -59,6 +59,14 @@ if((CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86|X86|i[3-6]86|x86_64|X86_64|AMD64|amd64
     # Every breakpoint hook test in one process, sharing one trap handler and registry, so
     # `ctest -R breakpoint` selects all of them.
     add_test(NAME breakpoint.hooks COMMAND safetyhook-ng.tests "[breakpoint]")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|armv[0-9]+[a-z]*)$")
+        # The same with every hooked code buffer in Thumb state; without the variable they are
+        # A32.
+        add_test(NAME breakpoint.hooks.thumb COMMAND safetyhook-ng.tests "[breakpoint]")
+        set_tests_properties(breakpoint.hooks.thumb PROPERTIES
+            ENVIRONMENT "SHNG_TEST_BREAKPOINT_THUMB=1"
+        )
+    endif()
 endif()
 
 if(WIN32)

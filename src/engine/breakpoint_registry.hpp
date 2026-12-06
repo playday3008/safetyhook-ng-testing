@@ -14,7 +14,7 @@
 // Whether this OS and architecture have a trap handler and a context conversion.
 #if ((defined(SHNG_OS_LINUX) || defined(SHNG_OS_WINDOWS)) &&                            \
      (defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64) || defined(SHNG_ARCH_ARM64))) || \
-    (defined(SHNG_OS_LINUX) && defined(SHNG_ARCH_RV64))
+    (defined(SHNG_OS_LINUX) && (defined(SHNG_ARCH_RV64) || defined(SHNG_ARCH_ARM32)))
 // Selects code at preprocessing time.
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #    define SHNG_DETAIL_BP_HANDLER 1
@@ -93,6 +93,17 @@ namespace shng::detail::bp {
         record *rec {};
     };
 
+    /// The address of the trap instruction a trap address names: on ARM32, where bit 0 of a
+    /// trap address is the state the trap was taken in (set for Thumb), with that bit clear;
+    /// elsewhere the address itself.
+    constexpr auto trap_code(std::uintptr_t trap_address) -> std::uintptr_t {
+#ifdef SHNG_ARCH_ARM32
+        return trap_address & ~std::uintptr_t {1};
+#else
+        return trap_address;
+#endif
+    }
+
     /// Decides what a trap taken at `trap_address`, which must be readable, is. Looks the
     /// address up twice around reading the instruction there, since a hook is armed before
     /// its trap is written; a trap byte no armed hook owned at either look is passed on only
@@ -119,7 +130,8 @@ namespace shng::detail::bp {
 
 #endif
 
-    /// Whether the bytes at `address` are this architecture's breakpoint trap.
+    /// Whether the bytes at `address` are this architecture's breakpoint trap, anybody's (ARM32:
+    /// any UDF, decoded in the state bit 0 of `address` names).
     auto is_trap(std::uintptr_t address) -> bool;
 
 #ifdef SHNG_DETAIL_BP_RETURN_TRAPS

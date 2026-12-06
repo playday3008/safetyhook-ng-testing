@@ -23,4 +23,9 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(riscv64|RISCV64)$")
         "${CMAKE_CURRENT_SOURCE_DIR}/src/os/linux/breakpoint_context_rv64.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/os/posix/breakpoint_signal.cpp"
     )
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|armv[0-9]+[a-z]*)$")
+    list(APPEND SHNG_SOURCES
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/os/linux/breakpoint_context_arm32.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/os/posix/breakpoint_signal.cpp"
+    )
 endif()

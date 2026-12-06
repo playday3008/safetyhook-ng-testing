@@ -1024,3 +1024,553 @@ namespace {
     } // namespace rv
 } // namespace
 #endif
+
+// The ARM32 planner likewise, on every host whose Capstone carries the ARM module. Inputs are
+// llvm-mc encodings (--triple=armv7a-linux-gnueabihf or thumbv7a-linux-gnueabihf); a T32
+// instruction is given in decode::insn::raw layout, first halfword in bits 15:0.
+#ifdef SHNG_CAPSTONE_ARM32
+#    include <cstddef>
+#    include <cstdint>
+
+#    include <array>
+#    include <span>
+#    include <vector>
+
+#    include <catch2/catch_test_macros.hpp>
+
+#    include <safetyhook-ng/detail/engine.hpp>
+#    include <safetyhook-ng/error.hpp>
+#    include <safetyhook-ng/policy/alloc.hpp>
+
+#    include "arch/arm32/breakpoint.hpp"
+#    include "arch/arm32/jumps.hpp"
+#    include "arch/arm32/relocate.hpp"
+#    include "decode/decoder.hpp"
+
+namespace {
+    namespace a32 {
+        using namespace shng::detail;
+
+        constexpr std::uintptr_t k_src = 0x1000'0000;
+        // Inside every branch field but CBZ's.
+        constexpr std::uintptr_t k_near = k_src + 0x1000;
+        // 1.75 GiB away: out of reach of every ARM32 branch.
+        constexpr std::uintptr_t k_far = 0x8000'0000;
+
+        // A32.
+        constexpr std::uint32_t k_a_add     = 0xE280'0001U; // add r0, r0, #1
+        constexpr std::uint32_t k_a_nop     = 0xE320'F000U; // nop
+        constexpr std::uint32_t k_a_ldr_r1  = 0xE59F'1008U; // ldr r1, [pc, #8]
+        constexpr std::uint32_t k_a_adr_r0  = 0xE28F'0008U; // adr r0, #8
+        constexpr std::uint32_t k_a_bl      = 0xEB00'0040U; // bl #0x100
+        constexpr std::uint32_t k_a_blne    = 0x1B00'0040U; // blne #0x100
+        constexpr std::uint32_t k_a_blx_imm = 0xFA00'0040U; // blx #0x100
+        constexpr std::uint32_t k_a_bne     = 0x1A00'0010U; // bne #64
+        constexpr std::uint32_t k_a_b_self  = 0xEAFF'FFFEU; // b .
+        constexpr std::uint32_t k_a_blx_r3  = 0xE12F'FF33U; // blx r3
+        constexpr std::uint32_t k_a_bx_lr   = 0xE12F'FF1EU; // bx lr
+        // A32 `ldr<c> pc, [pc, #-4]`, condition in bits 31:28.
+        constexpr std::uint32_t k_a_ldr_pc = 0x051F'F004U;
+
+        // T32.
+        constexpr std::uint32_t k_t_add_w   = 0x0001'F100U; // add.w r0, r0, #1
+        constexpr std::uint32_t k_t_adds    = 0x1840U;      // adds r0, r0, r1
+        constexpr std::uint32_t k_t_nop_w   = 0x8000'F3AFU; // nop.w
+        constexpr std::uint32_t k_t_ldr_r1  = 0x4902U;      // ldr r1, [pc, #8]
+        constexpr std::uint32_t k_t_adr_r0  = 0xA002U;      // adr r0, #8
+        constexpr std::uint32_t k_t_bl      = 0xF880'F000U; // bl #0x100
+        constexpr std::uint32_t k_t_blx_imm = 0xE880'F000U; // blx #0x100
+        constexpr std::uint32_t k_t_bne_n   = 0xD120U;      // bne.n #64
+        constexpr std::uint32_t k_t_cbz     = 0xB143U;      // cbz r3, #16
+        constexpr std::uint32_t k_t_b_self  = 0xE7FEU;      // b.n .
+        constexpr std::uint32_t k_t_blx_r3  = 0x4798U;      // blx r3
+        constexpr std::uint32_t k_t_it_eq   = 0xBF08U;      // it eq
+        constexpr std::uint32_t k_t_ldr_w   = 0xF8DFU;      // ldr.w rt, [pc, #imm], first half
+
+        constexpr std::uint8_t k_lr = 14;
+        constexpr std::uint8_t k_pc = 15;
+        /// The literal every literal load in these cases reads.
+        constexpr std::uint32_t k_literal = 0x1234'5678U;
+
+        auto t32_length(std::uint32_t raw) -> std::size_t {
+            return ((raw & 0xFFFFU) >> 11) >= 0x1DU ? 4 : 2;
+        }
+
+        auto decode_at(std::uint32_t raw, std::uintptr_t pc, bool thumb) -> decode::insn {
+            auto d = decode::decoder::open(thumb ? decode::isa::thumb : decode::isa::arm);
+            REQUIRE(d.has_value());
+            const std::array<std::uint8_t, 4> b {static_cast<std::uint8_t>(raw),
+                                                 static_cast<std::uint8_t>(raw >> 8),
+                                                 static_cast<std::uint8_t>(raw >> 16),
+                                                 static_cast<std::uint8_t>(raw >> 24)};
+            auto i = d->decode(pc, std::span {b}.first(thumb ? t32_length(raw) : 4));
+            REQUIRE(i.has_value());
+            return *i;
+        }
+
+        /// The bytes literal_window_of(i) covers, each a byte of k_literal repeated.
+        auto literals_for(const decode::insn &i) -> std::vector<std::uint8_t> {
+            const auto                window = arm32::literal_window_of(std::span {&i, 1});
+            std::vector<std::uint8_t> out(window.size);
+            for (std::size_t n = 0; n < out.size(); ++n) {
+                out.at(n) = static_cast<std::uint8_t>(k_literal >> (8 * (n % 4)));
+            }
+            return out;
+        }
+
+        struct planned {
+            breakpoint_analysis a;
+            breakpoint_plan     p;
+            bool                thumb {};
+        };
+
+        void check_fall_through(const planned &s);
+
+        /// Plans a breakpoint on `raw` at `at` in the given state into a slot at `slot_at`.
+        auto plan(std::uint32_t raw, std::uintptr_t slot_at, bool thumb, std::uintptr_t at = k_src)
+            -> planned {
+            const decode::insn i        = decode_at(raw, at, thumb);
+            const auto         literals = literals_for(i);
+            const auto         a        = arm32::analyze_breakpoint(i, literals);
+            REQUIRE(a.has_value());
+            const auto p = arm32::plan_breakpoint(
+                *a,
+                shng::alloc::allocation {.exec = slot_at, .write = slot_at, .size = a->slot_size},
+                literals);
+            REQUIRE(p.has_value());
+            CHECK(p->slot_size <= a->slot_size);
+            const planned out {.a = *a, .p = *p, .thumb = thumb};
+            check_fall_through(out);
+            return out;
+        }
+
+        auto half(const planned &s, std::size_t off) -> std::uint32_t {
+            REQUIRE(off + 2 <= s.p.slot_size);
+            return static_cast<std::uint32_t>(s.p.slot.at(off)) |
+                   (static_cast<std::uint32_t>(s.p.slot.at(off + 1)) << 8);
+        }
+
+        auto word(const planned &s, std::size_t off) -> std::uint32_t {
+            return half(s, off) | (half(s, off + 2) << 16);
+        }
+
+        /// Where the slot runs.
+        auto base(const planned &s) -> std::uintptr_t {
+            return s.p.slot_entry & ~std::uintptr_t {1};
+        }
+
+        /// The slot instruction at `off`, decoded where it runs, in the slot's state.
+        auto slot_insn(const planned &s, std::size_t off) -> decode::insn {
+            const std::uint32_t h = half(s, off);
+            if (s.thumb && t32_length(h) == 2) {
+                return decode_at(h, base(s) + off, true);
+            }
+            return decode_at(word(s, off), base(s) + off, s.thumb);
+        }
+
+        /// The word a literal load at slot offset `off` reads.
+        auto loaded(const planned &s, std::size_t off) -> std::uint32_t {
+            const decode::insn i = slot_insn(s, off);
+            REQUIRE(i.kind == decode::kind::pc_rel_load);
+            REQUIRE(i.target >= base(s));
+            return word(s, i.target - base(s));
+        }
+
+        /// The address `from` maps back to, or 0 if it has no map.
+        auto back_of(const planned &s, std::uintptr_t from) -> std::uintptr_t {
+            for (const auto &m : std::span {s.p.back_maps}.first(s.p.back_count)) {
+                if (m.from == from) {
+                    return m.to;
+                }
+            }
+            return 0;
+        }
+
+        /// The way back at slot offset `off` to `to` (bit 0 clear): `B`/`B.W` when `branch`,
+        /// else `LDR pc` from a literal holding `to` with the slot's state, all mapped to `to`.
+        void check_jump(const planned &s, std::size_t off, std::uintptr_t to, bool branch) {
+            const std::uintptr_t state = s.thumb ? 1U : 0U;
+            if (branch) {
+                const decode::insn b = slot_insn(s, off);
+                CHECK(b.kind == decode::kind::rel_jump);
+                CHECK(b.length == 4);
+                CHECK(b.target == to);
+                CHECK(back_of(s, base(s) + off) == to);
+                return;
+            }
+            if (s.thumb && (base(s) + off) % 4 != 0) {
+                CHECK(half(s, off) == arm32::k_nop_t16);
+                CHECK(back_of(s, base(s) + off) == to);
+                off += 2;
+            }
+            const decode::insn ldr = slot_insn(s, off);
+            CHECK(ldr.kind == decode::kind::pc_rel_load);
+            CHECK(ldr.reg == k_pc);
+            CHECK(loaded(s, off) == (to | state));
+            CHECK(back_of(s, base(s) + off) == to);
+        }
+
+        auto contains(const shng::alloc::near_range &r, std::uintptr_t at, std::size_t size)
+            -> bool {
+            return r.lo <= at && at + size <= r.hi;
+        }
+
+        /// Walks the slot from its entry as a thread whose every condition fails would, up to
+        /// the first unconditional pc write, and checks that it never executes a literal: a
+        /// word a load it passed reads.
+        void check_fall_through(const planned &s) {
+            std::vector<std::size_t> literals;
+            for (std::size_t off = 0; off < s.p.slot_size;) {
+                CAPTURE(off);
+                for (const std::size_t l : literals) {
+                    REQUIRE((off < l || off >= l + 4));
+                }
+                const decode::insn i = slot_insn(s, off);
+                if (i.kind == decode::kind::pc_rel_load) {
+                    literals.push_back(i.target - base(s));
+                }
+                if (i.ends_flow) {
+                    return;
+                }
+                off += i.length;
+            }
+            FAIL("the slot runs off its end");
+        }
+
+        TEST_CASE("a32 trap is the step-7 UDF", "[breakpoint]") {
+            const auto s = plan(k_a_add, k_near, false);
+            CHECK(s.a.trap_size == 4);
+            CHECK(s.p.trap_address == k_src);
+            CHECK(s.p.trap_size == 4);
+            CHECK(s.p.trap == std::array<std::uint8_t, 4> {0xF8, 0x34, 0xF5, 0xE7});
+            CHECK(s.p.original == std::array<std::uint8_t, 4> {0x01, 0x00, 0x80, 0xE2});
+            CHECK(s.p.resume == k_src + 4);
+            CHECK(s.p.slot_entry == k_near);
+            CHECK(arm32::is_udf_a32(arm32::k_trap_a32));
+            // Claimed by Linux (ptrace and uprobes, with any condition), by FreeBSD, or emitted by
+            // compilers and the kernel's BUG.
+            for (const std::uint32_t claimed : {0x07F0'01F0U,
+                                                0x07F0'01F9U,
+                                                0x07F0'01FAU,
+                                                0x07F0'01F8U,
+                                                0x07F0'01F2U,
+                                                0x07FF'DEFEU,
+                                                0x07FF'DEFFU,
+                                                0x07FF'FFF0U,
+                                                0x07FF'FFFFU,
+                                                0x07F0'00F0U}) {
+                CHECK((arm32::k_trap_a32 & 0x0FFF'FFFFU) != claimed);
+            }
+            CHECK_FALSE(arm32::is_udf_a32(k_a_add));
+            // An A32 instruction is word-aligned.
+            auto odd = decode_at(k_a_nop, k_src, false);
+            odd.address += 2;
+            CHECK(arm32::analyze_breakpoint(odd, {}).error().code == shng::errc::invalid_argument);
+        }
+
+        TEST_CASE("t32 trap is the 16-bit UDF over the first halfword of a 32-bit instruction",
+                  "[breakpoint]") {
+            // 4-aligned and 2 mod 4.
+            for (const std::uintptr_t at : {k_src, k_src + 2}) {
+                const auto s = plan(k_t_add_w, k_near, true, at);
+                CHECK(s.a.trap_size == 2);
+                CHECK(s.p.trap_address == at);
+                CHECK(s.p.trap_size == 2);
+                CHECK(s.p.trap[0] == 0x53);
+                CHECK(s.p.trap[1] == 0xDE);
+                // The first halfword only; the second stays and is never reached.
+                CHECK(s.p.original[0] == 0x00);
+                CHECK(s.p.original[1] == 0xF1);
+                CHECK(s.p.resume == at + 4);
+                CHECK(s.p.slot_entry == (k_near | 1U));
+                CHECK(word(s, 0) == k_t_add_w);
+            }
+            {
+                const auto s = plan(k_t_adds, k_near, true);
+                CHECK(s.p.trap_size == 2);
+                CHECK(s.p.resume == k_src + 2);
+                CHECK(half(s, 0) == k_t_adds);
+            }
+            CHECK(arm32::is_udf_t16(arm32::k_trap_t16));
+            for (const std::uint16_t claimed :
+                 {0xDE00U, 0xDE01U, 0xDE02U, 0xDE18U, 0xDEFEU, 0xDEFFU}) {
+                CHECK(arm32::k_trap_t16 != claimed);
+            }
+            CHECK(arm32::is_udf_t32(0xF7F0U, 0xA000U));
+            CHECK_FALSE(arm32::is_udf_t32(0xF7F0U, 0x8000U));
+            CHECK_FALSE(arm32::is_udf_t16(static_cast<std::uint16_t>(k_t_adds)));
+        }
+
+        TEST_CASE("IT instruction is refused", "[breakpoint]") {
+            const auto i = decode_at(k_t_it_eq, k_src, true);
+            REQUIRE(i.it_mask != 0);
+            CHECK(arm32::analyze_breakpoint(i, {}).error().code ==
+                  shng::errc::unsupported_instruction);
+            // So is the ADD of a Thumb PIC pair, whose value depends on where it runs.
+            CHECK(arm32::analyze_breakpoint(decode_at(0x4478U, k_src, true), {}).error().code ==
+                  shng::errc::unsupported_instruction);
+        }
+
+        TEST_CASE("slot ends in B/B.W, else LDR pc, in the target's state", "[breakpoint]") {
+            SECTION("A32") {
+                {
+                    const auto s = plan(k_a_nop, k_near, false);
+                    CHECK(word(s, 0) == k_a_nop);
+                    check_jump(s, 4, k_src + 4, true);
+                    CHECK(s.p.slot_size == 8);
+                    CHECK(s.p.return_trap == 0);
+                    CHECK(s.p.branch_trap == 0);
+                    CHECK_FALSE(s.p.slot_pinned);
+                    CHECK(back_of(s, k_near) == k_src);
+                    CHECK(contains(s.a.preferred_range, k_near, s.a.slot_size));
+                    CHECK_FALSE(contains(s.a.preferred_range, k_far, s.a.slot_size));
+                    CHECK(contains(s.a.slot_range, k_far, s.a.slot_size));
+                }
+                {
+                    const auto s = plan(k_a_nop, k_far, false);
+                    CHECK(word(s, 0) == k_a_nop);
+                    CHECK(word(s, 4) == (0xE000'0000U | k_a_ldr_pc));
+                    check_jump(s, 4, k_src + 4, false);
+                    CHECK(s.p.slot_size == 12);
+                    CHECK(s.p.return_trap == 0);
+                }
+            }
+            SECTION("T32, the slot at both alignments") {
+                for (const std::uintptr_t off : {0U, 2U}) {
+                    CAPTURE(off);
+                    {
+                        const auto s = plan(k_t_nop_w, k_near + off, true);
+                        CHECK(s.p.slot_entry == ((k_near + off) | 1U));
+                        CHECK(word(s, 0) == k_t_nop_w);
+                        check_jump(s, 4, k_src + 4, true);
+                        CHECK(s.p.slot_size == 8);
+                        CHECK(back_of(s, k_near + off) == k_src);
+                    }
+                    {
+                        const auto s = plan(k_t_nop_w, k_far + off, true);
+                        CHECK(word(s, 0) == k_t_nop_w);
+                        check_jump(s, 4, k_src + 4, false);
+                        // LDR.W pc and its literal, after a NOP that word-aligns the literal.
+                        CHECK(s.p.slot_size == (off == 0 ? 12U : 14U));
+                        CHECK(s.p.return_trap == 0);
+                    }
+                }
+            }
+        }
+
+        TEST_CASE("slot relocates a literal load and ADR", "[breakpoint]") {
+            SECTION("A32") {
+                const auto ldr = plan(k_a_ldr_r1, k_far, false);
+                CHECK(slot_insn(ldr, 0).reg == 1);
+                CHECK(loaded(ldr, 0) == k_literal);
+                check_jump(ldr, 4, k_src + 4, false);
+                CHECK(back_of(ldr, k_far) == k_src);
+
+                const auto adr = plan(k_a_adr_r0, k_far, false);
+                CHECK(slot_insn(adr, 0).reg == 0);
+                CHECK(loaded(adr, 0) == k_src + 16);
+                check_jump(adr, 4, k_src + 4, false);
+            }
+            SECTION("T32") {
+                for (const std::uintptr_t at : {k_src, k_src + 2}) {
+                    CAPTURE(at);
+                    // A 16-bit literal load becomes LDR.W.
+                    const auto ldr = plan(k_t_ldr_r1, k_far, true, at);
+                    CHECK(half(ldr, 0) == k_t_ldr_w);
+                    CHECK(slot_insn(ldr, 0).reg == 1);
+                    CHECK(loaded(ldr, 0) == k_literal);
+                    check_jump(ldr, 4, at + 2, false);
+
+                    const auto adr = plan(k_t_adr_r0, k_far, true, at);
+                    CHECK(slot_insn(adr, 0).reg == 0);
+                    CHECK(loaded(adr, 0) == ((at + 4) & ~std::uintptr_t {3}) + 8);
+                }
+            }
+        }
+
+        TEST_CASE("slot emulates BL and BLX imm so lr holds the original return address",
+                  "[breakpoint]") {
+            SECTION("A32 BL, BL<c> and BLX imm") {
+                const std::uintptr_t callee = k_src + 8 + 0x100;
+                {
+                    // ldr lr, =ret; b callee; b ret; .word ret
+                    const auto s = plan(k_a_bl, k_near, false);
+                    CHECK(slot_insn(s, 0).reg == k_lr);
+                    CHECK(loaded(s, 0) == k_src + 4);
+                    const decode::insn b = slot_insn(s, 4);
+                    CHECK(b.kind == decode::kind::rel_jump);
+                    CHECK(b.target == callee);
+                    check_jump(s, 8, k_src + 4, true);
+                    // Stopped before or after the lr load, a thread re-runs the call.
+                    CHECK(back_of(s, k_near) == k_src);
+                    CHECK(back_of(s, k_near + 4) == k_src);
+                    CHECK_FALSE(s.p.slot_pinned);
+                    CHECK(contains(s.a.preferred_range, k_near, s.a.slot_size));
+                }
+                {
+                    // Out of reach: ldr pc, =callee instead of the B.
+                    const auto s = plan(k_a_bl, k_far, false);
+                    CHECK(loaded(s, 0) == k_src + 4);
+                    CHECK(word(s, 4) == (0xE000'0000U | k_a_ldr_pc));
+                    CHECK(word(s, 8) == callee);
+                    CHECK(back_of(s, k_far + 4) == k_src);
+                    check_jump(s, 12, k_src + 4, false);
+                }
+                {
+                    // Conditional: both halves keep the condition, and the way back follows.
+                    const auto s = plan(k_a_blne, k_near, false);
+                    CHECK((word(s, 0) >> 28) == 1U);
+                    CHECK(loaded(s, 0) == k_src + 4);
+                    CHECK((word(s, 4) >> 28) == 1U);
+                    CHECK(slot_insn(s, 4).target == callee);
+                    check_jump(s, 8, k_src + 4, true);
+                    // Out of reach: beq over ldr lr, =ret; ldr pc, =callee, never into the literal.
+                    const auto         f    = plan(k_a_blne, k_far, false);
+                    const decode::insn skip = slot_insn(f, 0);
+                    CHECK(skip.kind == decode::kind::cond_jump);
+                    CHECK(skip.cond == 0);
+                    CHECK(skip.target == k_far + 16);
+                    CHECK((word(f, 4) >> 28) == 0xEU);
+                    CHECK(loaded(f, 4) == k_src + 4);
+                    CHECK(word(f, 8) == (0xE000'0000U | k_a_ldr_pc));
+                    CHECK(word(f, 12) == callee);
+                    for (const std::uintptr_t at : {k_far, k_far + 4, k_far + 8}) {
+                        CHECK(back_of(f, at) == k_src);
+                    }
+                    check_jump(f, 16, k_src + 4, false);
+                }
+                {
+                    // To Thumb: the literal carries the callee's state.
+                    const auto s = plan(k_a_blx_imm, k_near, false);
+                    CHECK(loaded(s, 0) == k_src + 4);
+                    CHECK(word(s, 4) == (0xE000'0000U | k_a_ldr_pc));
+                    CHECK(word(s, 8) == (callee | 1U));
+                    CHECK(back_of(s, k_near + 4) == k_src);
+                }
+            }
+            SECTION("T32 BL and BLX imm") {
+                for (const std::uintptr_t at : {k_src, k_src + 2}) {
+                    CAPTURE(at);
+                    const std::uintptr_t callee = at + 4 + 0x100;
+                    {
+                        // ldr.w lr, =ret | 1; b.w callee; b.w ret; .word ret | 1
+                        const auto s = plan(k_t_bl, k_near, true, at);
+                        CHECK(slot_insn(s, 0).reg == k_lr);
+                        CHECK(loaded(s, 0) == ((at + 4) | 1U));
+                        const decode::insn b = slot_insn(s, 4);
+                        CHECK(b.kind == decode::kind::rel_jump);
+                        CHECK(b.target == callee);
+                        CHECK(back_of(s, k_near) == at);
+                        CHECK(back_of(s, k_near + 4) == at);
+                        check_jump(s, 8, at + 4, true);
+                    }
+                    {
+                        const auto s = plan(k_t_bl, k_far + 2, true, at);
+                        CHECK(loaded(s, 0) == ((at + 4) | 1U));
+                        // nop; ldr.w pc, =callee | 1, both mapped to the call.
+                        CHECK(half(s, 4) == arm32::k_nop_t16);
+                        CHECK(back_of(s, k_far + 6) == at);
+                        CHECK(slot_insn(s, 6).reg == k_pc);
+                        CHECK(loaded(s, 6) == (callee | 1U));
+                        CHECK(back_of(s, k_far + 8) == at);
+                    }
+                    {
+                        // To A32: the literal is word-aligned and has bit 0 clear.
+                        const auto           s  = plan(k_t_blx_imm, k_near, true, at);
+                        const std::uintptr_t to = ((at + 4) & ~std::uintptr_t {3}) + 0x100;
+                        CHECK(loaded(s, 0) == ((at + 4) | 1U));
+                        CHECK(slot_insn(s, 4).reg == k_pc);
+                        CHECK(loaded(s, 4) == to);
+                    }
+                }
+            }
+        }
+
+        TEST_CASE("slot re-encodes branches to their original targets", "[breakpoint]") {
+            SECTION("A32 B<c>, and b . back to the trap") {
+                const std::uintptr_t to = k_src + 8 + 0x40;
+                {
+                    const auto         s = plan(k_a_bne, k_near, false);
+                    const decode::insn b = slot_insn(s, 0);
+                    CHECK(b.kind == decode::kind::cond_jump);
+                    CHECK(b.cond == 1);
+                    CHECK(b.target == to);
+                    CHECK(back_of(s, k_near) == k_src);
+                    check_jump(s, 4, k_src + 4, true);
+                }
+                {
+                    // beq over ldr pc, =target, never into the literal.
+                    const auto         s    = plan(k_a_bne, k_far, false);
+                    const decode::insn skip = slot_insn(s, 0);
+                    CHECK(skip.kind == decode::kind::cond_jump);
+                    CHECK(skip.cond == 0);
+                    CHECK(skip.target == k_far + 12);
+                    CHECK(back_of(s, k_far) == k_src);
+                    check_jump(s, 4, to, false);
+                    check_jump(s, 12, k_src + 4, false);
+                }
+                {
+                    // Taken again, it reaches the trap again.
+                    const auto s = plan(k_a_b_self, k_near, false);
+                    CHECK(slot_insn(s, 0).target == k_src);
+                }
+            }
+            SECTION("T32 B<c>, CBZ, and b . back to the trap") {
+                const std::uintptr_t to = k_src + 4 + 0x40;
+                {
+                    const auto         s = plan(k_t_bne_n, k_near, true);
+                    const decode::insn b = slot_insn(s, 0);
+                    CHECK(b.length == 4);
+                    CHECK(b.kind == decode::kind::cond_jump);
+                    CHECK(b.cond == 1);
+                    CHECK(b.target == to);
+                    check_jump(s, 4, k_src + 2, true);
+                }
+                for (const std::uintptr_t off : {0U, 2U}) {
+                    CAPTURE(off);
+                    // beq.n over the far form, which goes to the branch target.
+                    const auto         s   = plan(k_t_bne_n, k_far + off, true);
+                    const decode::insn inv = slot_insn(s, 0);
+                    CHECK(inv.length == 2);
+                    CHECK(inv.cond == 0);
+                    CHECK(back_of(s, k_far + off) == k_src);
+                    check_jump(s, 2, to, false);
+                    const std::size_t after = 2 + arm32::abs_jump_size(k_far + off + 2, true);
+                    CHECK(inv.target == k_far + off + after);
+                    check_jump(s, after, k_src + 2, false);
+                }
+                {
+                    // cbnz r3 over b.w to cbz's target.
+                    const std::uintptr_t cbz_to = k_src + 4 + 16;
+                    const auto           s      = plan(k_t_cbz, k_near, true);
+                    const decode::insn   inv    = slot_insn(s, 0);
+                    CHECK(half(s, 0) == 0xB90BU);
+                    CHECK(inv.reg == 3);
+                    CHECK(inv.target == k_near + 6);
+                    CHECK(back_of(s, k_near) == k_src);
+                    check_jump(s, 2, cbz_to, true);
+                    check_jump(s, 6, k_src + 2, true);
+                    const auto f = plan(k_t_cbz, k_far, true);
+                    check_jump(f, 2, cbz_to, false);
+                }
+                {
+                    const auto s = plan(k_t_b_self, k_near, true);
+                    check_jump(s, 0, k_src, true);
+                }
+            }
+        }
+
+        TEST_CASE("slot of BLX register is pinned", "[breakpoint]") {
+            // Its return address is the slot's.
+            const auto a = plan(k_a_blx_r3, k_near, false);
+            CHECK(a.p.slot_pinned);
+            CHECK(word(a, 0) == k_a_blx_r3);
+            const auto t = plan(k_t_blx_r3, k_near, true);
+            CHECK(t.p.slot_pinned);
+            CHECK(half(t, 0) == k_t_blx_r3);
+            // A return is no call.
+            CHECK_FALSE(plan(k_a_bx_lr, k_near, false).p.slot_pinned);
+        }
+    } // namespace a32
+} // namespace
+#endif

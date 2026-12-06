@@ -75,6 +75,10 @@ namespace shng::detail::arm32 {
     void force_vfp_d16(bool on) {
         g_force_d16.store(on, std::memory_order_relaxed);
     }
+
+    auto saves_d32() -> bool {
+        return vfp_d32() && !g_force_d16.load(std::memory_order_relaxed);
+    }
 } // namespace shng::detail::arm32
 #endif
 
@@ -152,8 +156,7 @@ namespace shng::detail {
 #ifdef SHNG_ARCH_ARM32
         // ctx.pc carries the code address; the state comes from the entry the patch lands on.
         put(k_native.slot_resume, resume & ~std::uintptr_t {1});
-        put(k_native.slot_d32,
-            arm32::vfp_d32() && !arm32::g_force_d16.load(std::memory_order_relaxed) ? 1 : 0);
+        put(k_native.slot_d32, arm32::saves_d32() ? 1 : 0);
 #else
         put(k_native.slot_resume, resume);
 #endif

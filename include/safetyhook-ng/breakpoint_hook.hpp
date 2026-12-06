@@ -44,9 +44,10 @@ namespace shng {
     /// otherwise.
     ///
     /// The trap is taken by one process-wide handler, installed the first time a breakpoint
-    /// hook is enabled and kept for the life of the process. On POSIX it is the SIGTRAP action,
-    /// with SA_SIGINFO | SA_ONSTACK | SA_NODEFER; every SIGTRAP that is not a breakpoint hook's
-    /// is passed to the action it replaced. Consequences:
+    /// hook is enabled and kept for the life of the process. On POSIX it is the SIGTRAP action
+    /// (on ARM32 the SIGILL action as well), with SA_SIGINFO | SA_ONSTACK | SA_NODEFER; every
+    /// such signal that is not a breakpoint hook's is passed to the action it replaced.
+    /// Consequences:
     /// - An application that replaces the SIGTRAP action afterwards loses its breakpoint hooks:
     ///   a hit then reaches that action instead.
     /// - A thread that has SIGTRAP blocked (pthread_sigmask) when it hits a breakpoint kills
@@ -62,6 +63,16 @@ namespace shng {
     /// - On Linux ARM64 the trap is `BRK #0x5348`, an immediate the kernel delivers as SIGTRAP
     ///   with TRAP_BRKPT and the pc on the BRK, and the same rules apply to every BRK
     ///   (`BRK #0` of a debugger, `__builtin_trap`, ...) as to `INT3` above.
+    /// - On Linux ARM32 the trap is an undefined instruction, A32 `UDF #0x5348` or, over the first
+    ///   halfword of a Thumb instruction, T16 `UDF #0x53`, which the kernel delivers as SIGILL
+    ///   with ILL_ILLOPC and the pc on it (qemu-user: ILL_ILLOPN); what is said of SIGTRAP above
+    ///   holds for SIGILL there, and the rules for `INT3` apply to every UDF, read in the state
+    ///   the thread executes it in. A hooked instruction that the CPU does not implement, and
+    ///   so raises SIGILL itself without being a UDF, is taken for a stale trap once its hook is
+    ///   disabled or destroyed and run again, once per thread for each change of the hook (or,
+    ///   for a destroyed one, of the set of hooks); when it faults again it reaches the previous
+    ///   action. A thread beyond the 1024 tracked ones retries it for as long as the hook's
+    ///   address is remembered.
     /// - On Linux RV64 the trap is `EBREAK`, or `C.EBREAK` over a compressed instruction, which
     ///   the kernel delivers as SIGTRAP with TRAP_BRKPT (SI_KERNEL while the process has
     ///   uprobes) and the pc on the trap; the same rules apply to every EBREAK and C.EBREAK
@@ -87,6 +98,23 @@ namespace shng {
     /// The handler knows a slot's return and branch traps from the trapping thread's own
     /// tracking entry, which it filled when it sent that thread into the slot, never from the
     /// hook or the slot, so a thread that takes one is safe however late it is.
+    ///
+    /// ARM32 slots run in the target's state and never need a return trap: the way back is
+    /// `B` (A32) or `B.W` (T32) when it reaches, else `LDR pc` from a literal, which clobbers
+    /// nothing; the slot is allocated within that reach if the allocation policy finds memory
+    /// there. A hooked branch is re-encoded to its target (`B<c>`, `LDR<c> pc`, T32 `B<c>.W` or
+    /// its inverse, and `CBZ`/`CBNZ` as its inverse, over `B.W` or `LDR.W pc`), so a branch to
+    /// itself goes back to the trap. A hooked `BL` or `BLX` (immediate) is emulated: lr is
+    /// loaded from a literal with target + length, bit 0 set for a Thumb caller, and the
+    /// callee is branched to or loaded into pc with its own state; an A32 call keeps its
+    /// condition. A hooked `BLX` (register) is copied and its slot never freed. An `IT`
+    /// instruction is refused (errc::unsupported_instruction), and so is the `ADD rX, pc` of a
+    /// Thumb PIC pair (`LDR rX, =literal; ADD rX, pc`), whose value depends on where it runs
+    /// (hook the `LDR` instead, which is relocated); an instruction inside an IT
+    /// block cannot be told from outside it and must not be hooked, as for mid hooks. The
+    /// callback's `cpsr` holds the target's state in its T bit, and the thread resumes at `pc`
+    /// in the state that bit then names. As on ARM64, a breakpoint between `LDREX` and `STREX`
+    /// makes the `STREX` fail every time.
     ///
     /// RV64 slots work the same way with `JAL x0` (+/-1 MiB) in place of `B`: the slot is
     /// allocated within JAL reach of the target (and of a hooked jump's, branch's or call's
@@ -150,7 +178,9 @@ namespace shng {
     /// sees the general-purpose registers, flags and xmm0-xmm15 (xmm0-xmm7 on x86); the rest of
     /// the FPU state is whatever the callback leaves, restored by the kernel on return. On ARM64
     /// it sees x0-x30, sp (not written back), nzcv, fpsr, fpcr and q0-q31; on Linux the SVE
-    /// bits above 128 of each Z register come back as they were. On RV64 it sees x1-x31 (sp
+    /// bits above 128 of each Z register come back as they were. On ARM32 it sees r0-r12, sp
+    /// (not written back), lr, pc, cpsr (N, Z, C, V, Q, GE and T), fpscr and d0-d31, d16-d31
+    /// only on a CPU with 32 D registers. On RV64 it sees x1-x31 (sp
     /// not written back; gp and tp written back like the rest), f0-f31 as 64-bit values and
     /// fcsr; the vector state is not converted. A slot that ends in a return trap (or holds a
     /// branch trap) traps again with the gp and tp the callback left, and the handler needs the
@@ -194,10 +224,10 @@ namespace shng {
     ///   breakpoint traps;
     /// - a failed freeze;
     /// - a hooked instruction that is a call through a register or memory, or a far call (ARM64:
-    ///   `BLR`; RV64: `JALR` or `C.JALR` with a link): it runs from the slot, so its return
-    ///   address is the slot's. A relative call (ARM64: `BL`; RV64: `JAL` with a link) does not:
-    ///   the slot pushes (loads into x30, or into the link register) the original return address
-    ///   and jumps to the callee.
+    ///   `BLR`; RV64: `JALR` or `C.JALR` with a link; ARM32: `BLX` register): it runs from the
+    ///   slot, so its return address is the slot's. A relative call (ARM64: `BL`; RV64: `JAL`
+    ///   with a link; ARM32: `BL`, `BLX` immediate) does not: the slot pushes (loads into x30,
+    ///   the link register or lr) the original return address and jumps to the callee.
     ///
     /// Not covered, as for every hook type: a thread that was interrupted in the slot by a
     /// signal handler of the application and is still inside that handler. Neither the probe

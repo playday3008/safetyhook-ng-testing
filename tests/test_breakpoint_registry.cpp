@@ -2,7 +2,8 @@
 
 #if ((defined(SHNG_OS_LINUX) || defined(SHNG_OS_WINDOWS)) && \
      (defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64))) ||  \
-    (defined(SHNG_OS_LINUX) && (defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)))
+    (defined(SHNG_OS_LINUX) &&                               \
+     (defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64) || defined(SHNG_ARCH_ARM32)))
 
 #    include <csignal>
 #    include <cstddef>
@@ -166,7 +167,7 @@ namespace {
         return true;
     }
 
-#    if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
+#    if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64) || defined(SHNG_ARCH_ARM32)
     /// 32-bit instruction words as the bytes the CPU fetches.
     template<std::size_t N>
     constexpr auto words(const std::array<std::uint32_t, N> &w) -> std::array<std::uint8_t, 4 * N> {
@@ -228,6 +229,29 @@ namespace {
     constexpr std::uint32_t k_spin_word = 0x0000'006FU;
     /// li a0, 9; ret
     constexpr auto k_return9 = words<2>({0x0090'0513U, k_ret_word});
+#    elifdef SHNG_ARCH_ARM32
+    // A32: the state the registry and the handler are tested in. The Thumb paths are tested
+    // through the hooks.
+    constexpr std::uint32_t k_ret_word = 0xE12F'FF1EU;
+    constexpr std::uint32_t k_nop_word = 0xE320'F000U;
+
+    /// nop; mov r0, #1; bx lr. The nop is where the trap goes.
+    constexpr auto k_target = words<3>({k_nop_word, 0xE3A0'0001U, k_ret_word});
+    /// b .; mov r0, #9; bx lr; mov r0, #7; bx lr. A slot a thread never leaves by itself, then
+    /// where it ends up if the slot is taken away under it, then where the slot's map leads.
+    constexpr auto k_slot =
+        words<5>({0xEAFF'FFFEU, 0xE3A0'0009U, k_ret_word, 0xE3A0'0007U, k_ret_word});
+    constexpr std::size_t k_slot_size   = 4;
+    constexpr std::size_t k_slot_mapped = 12;
+    /// mov r0, #0; add r0, r0, #1; bx lr. Returns 1, or 0 if the add is skipped; the add is
+    /// where the trap goes.
+    constexpr auto        k_carry    = words<3>({0xE3A0'0000U, 0xE280'0001U, k_ret_word});
+    constexpr std::size_t k_carry_at = 4;
+    /// udf #0x5348, a breakpoint hook's trap.
+    constexpr std::uint32_t k_int3 = 0xE7F5'34F8U;
+    /// What turns the slot's `b .` into a fall-through.
+    constexpr std::uint32_t k_unspin  = k_nop_word;
+    constexpr std::size_t   k_spin_at = 0;
 #    else
     /// nop; mov eax, 1; ret. The nop is where the trap goes.
     constexpr std::array<std::uint8_t, 7> k_target {0x90, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
@@ -250,10 +274,10 @@ namespace {
 
     void SHNG_MID_CC no_callback(shng::context & /*ctx*/, void * /*user*/) {}
 
-    /// Writes one instruction's worth (x86: the low byte of `code`, ARM64 and RV64: the word)
+    /// Writes one instruction's worth (x86: the low byte of `code`, otherwise the word)
     /// at `address`, as one store, and makes it visible to instruction fetch.
     void poke(std::uintptr_t address, std::uint32_t code) {
-#    if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
+#    if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64) || defined(SHNG_ARCH_ARM32)
         *reinterpret_cast<volatile std::uint32_t *>(address) = code;
         __builtin___clear_cache(reinterpret_cast<char *>(address),
                                 reinterpret_cast<char *>(address + sizeof(code)));
@@ -265,7 +289,7 @@ namespace {
     /// The instruction (x86: the byte) at `at` in `code`, as poke() takes it.
     template<std::size_t N>
     auto code_at(const std::array<std::uint8_t, N> &code, std::size_t at) -> std::uint32_t {
-#    if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
+#    if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64) || defined(SHNG_ARCH_ARM32)
         return static_cast<std::uint32_t>(code.at(at)) |
                (static_cast<std::uint32_t>(code.at(at + 1)) << 8) |
                (static_cast<std::uint32_t>(code.at(at + 2)) << 16) |
@@ -1022,6 +1046,48 @@ TEST_CASE("a return trap resumes from the thread's own entry, not the slot", "[b
 }
 #    endif
 
+TEST_CASE("a stale trap is retried once per hook state, then passed on", "[breakpoint]") {
+    // What a thread that faults at a hook's address over the restored instruction sees: the
+    // first time it runs the instruction again; the same thread faulting there again in the same
+    // state means the instruction itself faulted (ARM32: one the CPU does not implement).
+    auto code = shng::test::make_code(k_target);
+    REQUIRE(code.address() != 0);
+    const std::uintptr_t at = code.address();
+    bp::record           first {};
+    first.fn           = &no_callback;
+    first.trap_address = at;
+    REQUIRE(bp::publish(first).has_value());
+    CHECK(bp::resolve(at).what == bp::verdict::resume);
+    CHECK(bp::resolve(at).what == bp::verdict::pass);
+
+    // Another hook at the address, whose own count starts from zero as the first one's did:
+    // still a new state, so a trap of the first one that this thread took late is retried.
+    bp::retract(first);
+    bp::record second {};
+    second.fn           = &no_callback;
+    second.trap_address = at;
+    REQUIRE(bp::publish(second).has_value());
+    CHECK(bp::resolve(at).what == bp::verdict::resume);
+    CHECK(bp::resolve(at).what == bp::verdict::pass);
+    CHECK(bp::resolve(at).what == bp::verdict::pass);
+
+    // The hook enabled and disabled meanwhile: a new state.
+    second.trap_writes.fetch_add(2);
+    CHECK(bp::resolve(at).what == bp::verdict::resume);
+    CHECK(bp::resolve(at).what == bp::verdict::pass);
+
+    // Destroyed: a new state again.
+    bp::retract(second);
+    CHECK(bp::resolve(at).what == bp::verdict::resume);
+    CHECK(bp::resolve(at).what == bp::verdict::pass);
+
+    // For another thread it is a first time.
+    std::atomic<int> other {-1};
+    std::thread      t {[&] { other.store(static_cast<int>(bp::resolve(at).what)); }};
+    t.join();
+    CHECK(other.load() == static_cast<int>(bp::verdict::resume));
+}
+
 TEST_CASE("a hook's own trap in flight is retried and never passed on", "[breakpoint]") {
     auto code = shng::test::make_code(k_carry);
     REQUIRE(code.address() != 0);
@@ -1057,5 +1123,22 @@ TEST_CASE("a hook's own trap in flight is retried and never passed on", "[breakp
     CHECK(result.load() == 1);
     bp::retract(r);
 }
+
+#    ifdef SHNG_ARCH_ARM32
+TEST_CASE("an ARM32 trap is read in the state it was taken in", "[breakpoint]") {
+    // sub sp, sp, #0x530: an A32 word whose low halfword is a T16 UDF. The hook's A32 trap,
+    // whose halfwords are adds r4, #0xf8 and a b.n. T32 udf.w #0.
+    constexpr auto k_words = words<3>({0xE24D'DE53U, 0xE7F5'34F8U, 0xA000'F7F0U});
+    auto           code    = shng::test::make_code(k_words);
+    REQUIRE(code.address() != 0);
+    const std::uintptr_t a = code.address();
+    CHECK_FALSE(bp::is_trap(a));
+    CHECK(bp::is_trap(a | 1U));
+    CHECK(bp::is_trap(a + 4));
+    CHECK_FALSE(bp::is_trap((a + 4) | 1U));
+    CHECK(bp::is_trap((a + 8) | 1U));
+    CHECK(bp::trap_code((a + 8) | 1U) == a + 8);
+}
+#    endif
 
 #endif

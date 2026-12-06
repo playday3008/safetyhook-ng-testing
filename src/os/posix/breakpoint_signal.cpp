@@ -18,13 +18,21 @@
 #include <safetyhook-ng/error.hpp>
 
 #include "engine/breakpoint_registry.hpp"
+#ifdef SHNG_ARCH_ARM32
+#    include "engine/mid_engine.hpp"
+#endif
 #include "os/posix/pid.hpp"
 #include "policy/posix/signal_freeze.hpp"
 
 namespace shng::detail::bp {
     namespace {
-        /// The signals a breakpoint trap arrives as.
+        /// The signals a breakpoint trap arrives as: SIGTRAP, and on ARM32, whose trap is an
+        /// undefined instruction, SIGILL.
+#ifdef SHNG_ARCH_ARM32
+        constexpr std::array k_signals {SIGTRAP, SIGILL};
+#else
         constexpr std::array k_signals {SIGTRAP};
+#endif
 
         enum class install_state : std::uint8_t { none, installing, installed };
 
@@ -85,7 +93,7 @@ namespace shng::detail::bp {
             sigemptyset(&dfl.sa_mask);
             sigaction(sig, &dfl, nullptr);
             if (trap != 0 && is_trap(trap)) {
-                freeze::set_ip(uc, trap);
+                freeze::set_ip(uc, trap_code(trap));
                 return;
             }
             // Not blocked, as the handler runs with SA_NODEFER, so this does not return when
@@ -182,7 +190,7 @@ namespace shng::detail::bp {
                     run(*what.rec, uc);
                     break;
                 case verdict::resume:
-                    freeze::set_ip(uc, trap);
+                    freeze::set_ip(uc, trap_code(trap));
                     break;
                 case verdict::pass:
                     chain(sig, info, uc, trap);
@@ -268,6 +276,10 @@ namespace shng::detail::bp {
             }
         }
 
+#ifdef SHNG_ARCH_ARM32
+        // Read once here, so the handler's conversion never reads the auxiliary vector.
+        static_cast<void>(arm32::vfp_d32());
+#endif
         struct sigaction ours {};
         ours.sa_sigaction = &on_trap;
         // SA_NODEFER: a callback may itself hit a breakpoint, and a trap taken while its signal

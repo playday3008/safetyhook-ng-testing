@@ -145,7 +145,8 @@ namespace shng::detail::bp {
     SHNG_API auto inside_own_callback(const record &r) -> bool;
 
     /// Installs the process-wide trap handler, once; later calls only report the first
-    /// result's success. POSIX: sigaction(SIGTRAP) with SA_SIGINFO | SA_ONSTACK | SA_NODEFER,
+    /// result's success. POSIX: sigaction(SIGTRAP), and on ARM32 sigaction(SIGILL), with
+    /// SA_SIGINFO | SA_ONSTACK | SA_NODEFER,
     /// chaining to the action it replaced for every trap that is not a breakpoint hook's.
     /// Windows: AddVectoredExceptionHandler(1, ...), answering EXCEPTION_CONTINUE_SEARCH to
     /// every exception that is not a breakpoint hook's trap, and the memory for the threads'

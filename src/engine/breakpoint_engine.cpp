@@ -28,6 +28,15 @@
 #    include "arch/rv64/jumps.hpp"
 #    include "decode/decoder.hpp"
 #    include "engine/readable.hpp"
+#elifdef SHNG_ARCH_ARM32
+#    include <array>
+#    include <span>
+
+#    include "arch/arm32/breakpoint.hpp"
+#    include "arch/arm32/jumps.hpp"
+#    include "arch/arm32/relocate.hpp"
+#    include "decode/decoder.hpp"
+#    include "engine/readable.hpp"
 #endif
 
 namespace shng::detail {
@@ -103,6 +112,55 @@ namespace shng::detail {
         -> std::expected<breakpoint_plan, error> {
         return rv64::plan_breakpoint(a, slot);
     }
+#elifdef SHNG_ARCH_ARM32
+    namespace {
+        /// The literal bytes a load at `i` reads, as they are now: nothing is patched yet.
+        auto literals_of(const decode::insn &i)
+            -> std::expected<std::span<const std::uint8_t>, error> {
+            const auto window = arm32::literal_window_of(std::span {&i, 1});
+            if (window.size != 0 && readable(window.address, window.size) != window.size) {
+                return make_error(errc::failed_to_query, window.address);
+            }
+            return std::span {reinterpret_cast<const std::uint8_t *>(window.address), window.size};
+        }
+    } // namespace
+
+    auto analyze_breakpoint(std::uintptr_t target) -> std::expected<breakpoint_analysis, error> {
+        // Bit 0 selects the instruction set; the code starts at the address without it.
+        const bool           thumb = (target & 1U) != 0;
+        const std::uintptr_t at    = target & ~std::uintptr_t {1};
+        if (at == 0 || (!thumb && at % arm32::k_a32_size != 0)) {
+            return make_error(errc::invalid_argument, target);
+        }
+        std::array<std::uint8_t, arm32::k_a32_size> bytes {};
+        const std::size_t                           avail = readable(at, bytes.size());
+        if (avail < (thumb ? arm32::k_t16_size : arm32::k_a32_size)) {
+            return make_error(errc::failed_to_query, target);
+        }
+        std::memcpy(bytes.data(), reinterpret_cast<const void *>(at), avail);
+        auto dec = decode::decoder::open(thumb ? decode::isa::thumb : decode::isa::arm);
+        if (!dec) {
+            return std::unexpected {dec.error()};
+        }
+        const auto i = dec->decode(at, std::span {bytes}.first(avail));
+        if (!i) {
+            return std::unexpected {i.error()};
+        }
+        const auto literals = literals_of(*i);
+        if (!literals) {
+            return std::unexpected {literals.error()};
+        }
+        return arm32::analyze_breakpoint(*i, *literals);
+    }
+
+    auto plan_breakpoint(const breakpoint_analysis &a, const alloc::allocation &slot)
+        -> std::expected<breakpoint_plan, error> {
+        const auto literals = literals_of(a.insn);
+        if (!literals) {
+            return std::unexpected {literals.error()};
+        }
+        return arm32::plan_breakpoint(a, slot, *literals);
+    }
 #else
     auto analyze_breakpoint(std::uintptr_t target) -> std::expected<breakpoint_analysis, error> {
         if (target == 0) {
@@ -138,6 +196,27 @@ namespace shng::detail::bp {
         std::uint16_t next = 0;
         std::memcpy(&next, reinterpret_cast<const void *>(address + sizeof(h)), sizeof(next));
         return rv64::is_ebreak(h, next);
+#elifdef SHNG_ARCH_ARM32
+        // Any UDF, the hooks' and everybody else's, read in the state bit 0 names: each one
+        // traps the same way. The second halfword of a T32 one is read only after the first
+        // says the instruction is 32 bits long, so it was fetched too.
+        const std::uintptr_t at = address & ~std::uintptr_t {1};
+        if ((address & 1U) == 0) {
+            std::uint32_t w = 0;
+            std::memcpy(&w, reinterpret_cast<const void *>(at), sizeof(w));
+            return arm32::is_udf_a32(w);
+        }
+        std::uint16_t h = 0;
+        std::memcpy(&h, reinterpret_cast<const void *>(at), sizeof(h));
+        if (arm32::is_udf_t16(h)) {
+            return true;
+        }
+        if (!arm32::is_udf_t32(h, 0xA000U)) {
+            return false;
+        }
+        std::uint16_t next = 0;
+        std::memcpy(&next, reinterpret_cast<const void *>(at + sizeof(h)), sizeof(next));
+        return arm32::is_udf_t32(h, next);
 #else
         return false;
 #endif

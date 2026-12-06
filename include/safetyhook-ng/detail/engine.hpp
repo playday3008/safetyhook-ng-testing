@@ -151,7 +151,8 @@ namespace shng::detail {
         /// Where the slot must live so every pc-relative field in the copy reaches.
         alloc::near_range slot_range {};
         /// Where the slot is tried first, inside slot_range: ARM64 within `B` reach (RV64: `JAL`
-        /// reach) of the way back and of a branch's target, so the slot needs no return trap. Empty
+        /// reach) of the way back and of a branch's target, so the slot needs no return trap
+        /// (ARM32: `B`/`B.W` reach, so it needs no `LDR pc`). Empty
         /// (hi <= lo) when slot_range is the only choice.
         alloc::near_range preferred_range {};
         /// Upper bound on the slot, whatever address it ends up at.
@@ -192,7 +193,10 @@ namespace shng::detail {
     /// errc::failed_to_query if it is unreadable, the decoder's error, and
     /// errc::ip_relative_out_of_range on x64 when no address is in reach of a rip-relative
     /// operand; ARM64 fails with errc::invalid_argument for a target that is not 4-byte
-    /// aligned, RV64 for an odd one. Architectures without a breakpoint planner fail with
+    /// aligned, RV64 for an odd one; ARM32 (bit 0 of `target` selects Thumb) for an A32 target
+    /// that is not 4-byte aligned, and with errc::unsupported_instruction for an `IT`, and
+    /// with the relocator's error for an instruction it refuses. Architectures without a
+    /// breakpoint planner fail with
     /// errc::not_supported.
     SHNG_API auto analyze_breakpoint(std::uintptr_t target)
         -> std::expected<breakpoint_analysis, error>;
@@ -228,6 +232,18 @@ namespace shng::detail {
     /// and the slot pinned. AUIPC goes through the relocator, which rebuilds its value from
     /// the slot (`AUIPC; ADDI`, or a literal beyond +/-2 GiB) and refuses one whose partner
     /// after it addresses the hooked instruction.
+    ///
+    /// ARM32: the trap is A32 `UDF #0x5348`, or T16 `UDF #0x53` over the first halfword of a
+    /// Thumb instruction (arm32::k_trap_a32, k_trap_t16), and the slot runs in the target's
+    /// state (`slot_entry` has bit 0 set for Thumb). The way back is `B`/`B.W` when it reaches,
+    /// else `LDR pc` from a literal holding `resume` with the state bit; there is no return
+    /// trap. Branches are re-encoded to their original targets: A32 `B<c>` or `LDR<c> pc`; T32
+    /// `B<c>.W`, or the inverse condition (`CBZ`/`CBNZ` inverted) over `B.W` or `LDR.W pc`. `BL`
+    /// and `BLX` (immediate) are not copied: the slot loads lr from a literal with `resume`
+    /// (bit 0 set for a Thumb caller), then branches to the callee or loads it into pc with its
+    /// state, keeping an A32 call's condition, and every instruction of that maps back to the
+    /// call. `BLX` (register) is copied and the slot pinned. Literal loads and ADR go through
+    /// the relocator, whose pool follows the way back.
     /// Fails with the relocator's errors, and errc::not_enough_space if the slot is too small.
     SHNG_API auto plan_breakpoint(const breakpoint_analysis &a, const alloc::allocation &slot)
         -> std::expected<breakpoint_plan, error>;

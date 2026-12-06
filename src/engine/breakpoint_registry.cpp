@@ -112,6 +112,14 @@ namespace shng::detail::bp {
             /// Probes the thread has taken; see ask_marked().
             std::atomic<std::uint32_t> probes_taken {0};
 #endif
+#ifdef SHNG_DETAIL_BP_HANDLER
+            /// The last stale trap the thread was sent back to retry, and the state of the
+            /// hook (or the registry) it was judged in; see retry_stale(). Used only by the
+            /// thread itself.
+            std::atomic<std::uintptr_t> stale_at {0};
+            std::atomic<std::uint32_t>  stale_publications {0};
+            std::atomic<std::uint32_t>  stale_writes {0};
+#endif
 #ifdef SHNG_DETAIL_BP_RETURN_TRAPS
             /// The return and branch traps of that slot, copied from the record, and where
             /// each continues; see return_destination(). Used only by the thread itself.
@@ -173,6 +181,7 @@ namespace shng::detail::bp {
                     // Whatever the dead thread left behind means nothing now.
                     t.top = nullptr;
                     t.leaving.store(nullptr);
+                    t.stale_at.store(0);
 #    ifdef SHNG_DETAIL_BP_RETURN_TRAPS
                     for (auto &x : t.exits) {
                         x.at.store(0);
@@ -599,16 +608,51 @@ namespace shng::detail::bp {
             // none wrote it; one that was there then may have, before it was removed.
             return first.state != lookup::unarmed;
         }
+
+        /// Whether a thread that took a trap at `code`, where a hook's trap was (`first`
+        /// unarmed or retired) and is no longer, should run the restored instruction again.
+        /// Once per state: an instruction that faults by itself (ARM32: one the CPU does not
+        /// implement) would otherwise be retried for ever. The state is publications() and,
+        /// for an unarmed hook, its trap_writes; each is even while nothing is being published
+        /// and the trap is neither in memory nor about to be, and they tell apart every record
+        /// that has been at the address (the hook's counters alone do not: a new hook's start
+        /// from zero). The thread records the address and the state when it is sent back; the
+        /// same thread faulting there again in the same state means the instruction itself
+        /// faulted, and it is passed on. While the state is changing, and for a thread with no
+        /// tracking entry, the trap is retried as before.
+        auto retry_stale(std::uintptr_t code, const found &first) -> bool {
+            const std::uint32_t published = publications();
+            // A retired hook has no count of its own; an odd value stands for it, which no
+            // even trap_writes equals.
+            const std::uint32_t writes = first.state == lookup::retired ? ~std::uint32_t {0}
+                                                                        : first.trap_writes;
+            if ((published & 1U) != 0 || (first.state != lookup::retired && (writes & 1U) != 0)) {
+                return true;
+            }
+            thread_state *t = own_or_claim_state();
+            if (t == nullptr) {
+                return true;
+            }
+            if (t->stale_at.load() == code && t->stale_publications.load() == published &&
+                t->stale_writes.load() == writes) {
+                return false;
+            }
+            t->stale_at.store(code);
+            t->stale_publications.store(published);
+            t->stale_writes.store(writes);
+            return true;
+        }
     } // namespace
 
     auto resolve(std::uintptr_t trap_address) -> resolution {
-        const std::uint32_t before = publications();
-        const found         first  = acquire(trap_address);
+        const std::uintptr_t code   = trap_code(trap_address);
+        const std::uint32_t  before = publications();
+        const found          first  = acquire(code);
         if (first.state == lookup::dispatch) {
             return {.what = verdict::run, .rec = first.rec};
         }
 #    ifdef SHNG_OS_WINDOWS
-        if (readable(trap_address, 1) == 0) {
+        if (readable(code, 1) == 0) {
             // A breakpoint exception raised by software can carry any address, and reading an
             // unmapped one would fault in here. No thread can resume at it either.
             return {.what = verdict::pass};
@@ -617,13 +661,17 @@ namespace shng::detail::bp {
         if (!is_trap(trap_address)) {
             // Never a hook's address: some other trap that only looks like a breakpoint from
             // what the OS reports (x86: the two-byte `INT 3`). Otherwise stale: the hook was
-            // disabled or removed after this thread trapped, and the instruction is back.
-            return {.what = first.state == lookup::unknown ? verdict::pass : verdict::resume};
+            // disabled or removed after this thread trapped, and the instruction is back; it
+            // runs again, unless it is what faulted.
+            if (first.state == lookup::unknown) {
+                return {.what = verdict::pass};
+            }
+            return {.what = retry_stale(code, first) ? verdict::resume : verdict::pass};
         }
         // A trap byte no armed hook owned at the first lookup. It may belong to a hook armed
         // since, which the second lookup finds, because a hook is armed before its trap is
         // written.
-        const found second = acquire(trap_address);
+        const found second = acquire(code);
         if (second.state == lookup::dispatch) {
             return {.what = verdict::run, .rec = second.rec};
         }
