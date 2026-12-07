@@ -24,6 +24,8 @@ Build-order step 3 from `2026-11-28-safetyhook-ng-design.md`. It adds AArch64 to
 
 ## Decisions (controller calls under the standing goal; recorded for the user)
 
+Reviewed with the user on 2026-12-07: the x16 absolute form stays behind `allow_scratch_clobber`, `win_trap` delegates to `win_suspend_all` on ARM64, and FP/SIMD literal loads without a scratch stay `errc::unsupported_instruction`; all confirmed.
+
 - **Reach and patch forms.**
   - **Target side:** the patch is `B imm26`, 4 bytes, +/-128 MiB, branching into the trampoline. That is the default form, named by `jump_form::rel32`, documented per arch as the "short direct branch".
   - **Return side:** the jump back from the trampoline to `target + stolen` must also be a direct `B`. So the trampoline must lie within +/-128 MiB of the target for every form, which makes `alloc::nearby` / `pool` mandatory in practice.

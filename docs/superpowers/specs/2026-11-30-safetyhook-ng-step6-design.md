@@ -23,6 +23,8 @@ Build-order step 6 from `2026-11-28-safetyhook-ng-design.md`. It adds 32-bit ARM
 
 ## Decisions (controller calls under the standing goal; recorded for the user)
 
+Reviewed with the user on 2026-12-07: no step 6 decision was changed.
+
 ### Instruction sets and the Thumb bit
 
 - **State comes from bit 0.** The engine clears bit 0 to get the code address and keeps the state alongside it. `original()` returns the trampoline with bit 0 set for a Thumb target. Every jump the library emits that may change state is an interworking one (`LDR pc`, `BX`, `BLX`); `B`, `B.W` and `BL` are used only when the destination is in the same state.

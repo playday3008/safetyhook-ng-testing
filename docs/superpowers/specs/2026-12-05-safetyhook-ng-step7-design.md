@@ -24,6 +24,8 @@ Build-order step 7 from `2026-11-28-safetyhook-ng-design.md`: breakpoint hooks, 
 
 ## Decisions (controller calls under the standing goal; recorded for the user)
 
+Reviewed with the user on 2026-12-07: one breakpoint hook per target, manual `refresh()` for Windows hardware breakpoints, shadow stacks documented rather than detected, leak-on-doubt slot lifetime, and UDF/SIGILL on ARM32; all confirmed.
+
 ### The hook
 
 - **Create.** `breakpoint_hook<P>::create(void *target, callback, const options &o = {}, breakpoint_kind kind = breakpoint_kind::software)`, in the three callback forms. A null target or callback is `errc::invalid_argument`. On ARM32 bit 0 of `target` selects Thumb, as for every other hook type. Unless `o.start_disabled`, the hook is enabled once, and an enable failure is returned as is.

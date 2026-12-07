@@ -23,6 +23,8 @@ Build-order step 5 from `2026-11-28-safetyhook-ng-design.md`. It adds RV64 (RV64
 
 ## Decisions (controller calls under the standing goal; recorded for the user)
 
+Reviewed with the user on 2026-12-07: t1 as the default inline-hook scratch register confirmed.
+
 ### Reach, scratch register and patch forms
 
 RV64 has no direct branch with practical reach (`JAL` reaches +/-1 MiB, conditional branches +/-4 KiB) and no indirect branch without a register. So unlike ARM64, the default inline patch clobbers a register, under the same rule the parent spec gives for ARM64 veneers: only where the psABI makes it dead.

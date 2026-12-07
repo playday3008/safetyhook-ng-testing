@@ -19,6 +19,8 @@ Build-order step 2 from `2026-11-28-safetyhook-ng-design.md`. These hooks patch 
 
 ## Decisions (controller calls, made under the standing goal; recorded for the user)
 
+Reviewed with the user on 2026-12-07: compare-exchange removal (stacked slots are reset in reverse order) confirmed.
+
 - **Writes go through the memory policy.** Slots may be read-only, as with full RELRO or an IAT after the loader re-protects it. The value itself is stored with `std::atomic_ref<std::uintptr_t>` (release). `P::memory::protect` makes the slot writable first, and `P::memory::restore` puts the protection back. Slot hooks do not freeze threads: a pointer-sized aligned store is atomic on every target, and a reader sees either the old or the new pointer.
 - **Removal uses compare-exchange.** Reset restores the original value only if the slot still holds our destination. Otherwise someone else replaced the slot, so we leave it alone; this is documented as reverse-order removal for stacked slot hooks.
 - **Call-site hooks freeze threads.** They overwrite 4 bytes inside an instruction, so they go through `P::threads::run_frozen` with an empty map set: no instruction is stolen, so no IP needs remapping. When the destination is out of rel32 reach, the displacement targets a thunk allocated with `P::alloc` within reach. The thunk is an absolute jump. `original()` returns the old branch target.
