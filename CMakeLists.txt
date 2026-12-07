@@ -17,6 +17,25 @@ if(PROJECT_IS_TOP_LEVEL)
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
     set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
     set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+
+    # Preset builds live in build/<preset>. Point build/compile_commands.json, which .clangd reads,
+    # at the most recently configured or built one, see cmake/compile-db-link.cmake. Only Ninja and
+    # Makefile generators write a compile database. Container builds (tools/container-run.sh) skip
+    # it: their database names /src paths that do not exist on the host.
+    cmake_path(GET CMAKE_BINARY_DIR PARENT_PATH SHNG_BUILD_ROOT)
+    if(CMAKE_GENERATOR MATCHES "Ninja|Makefiles" AND SHNG_BUILD_ROOT STREQUAL "${CMAKE_SOURCE_DIR}/build"
+       AND NOT DEFINED ENV{SHNG_NO_COMPILE_DB_LINK})
+        cmake_path(GET CMAKE_BINARY_DIR FILENAME SHNG_BUILD_PRESET_DIR)
+        set(COMPILE_DB_TARGET "${SHNG_BUILD_PRESET_DIR}/compile_commands.json")
+        set(COMPILE_DB_LINK "${SHNG_BUILD_ROOT}/compile_commands.json")
+        include(cmake/compile-db-link.cmake)
+        add_custom_target(safetyhook-ng.compile_db_link ALL
+            COMMAND "${CMAKE_COMMAND}"
+                "-DCOMPILE_DB_TARGET=${COMPILE_DB_TARGET}" "-DCOMPILE_DB_LINK=${COMPILE_DB_LINK}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/compile-db-link.cmake"
+            VERBATIM
+        )
+    endif()
 endif()
 
 option(SHNG_BUILD_TESTS "Build unit tests" OFF)

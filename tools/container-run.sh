@@ -38,9 +38,11 @@ shng_container_run() {
 
     # SHNG_TEST_UNDER_QEMU tells the tests that they run under qemu-user (see
     # tests/test_threads_linux.cpp).
-    local env=()
+    # SHNG_NO_COMPILE_DB_LINK keeps build/compile_commands.json pointing at a host build: a
+    # container's database names /src paths.
+    local env=(-e SHNG_NO_COMPILE_DB_LINK=1)
     if [[ $emulation == qemu ]]; then
-        env=(-e SHNG_TEST_UNDER_QEMU=1)
+        env+=(-e SHNG_TEST_UNDER_QEMU=1)
     fi
 
     # keep-id maps the host user into the container, so build/ stays owned by them.
