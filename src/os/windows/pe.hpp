@@ -8,7 +8,7 @@
 #include <expected>
 #include <string_view>
 
-#include <safetyhook-ng/error.hpp>
+#include <shng/error.hpp>
 
 namespace shng::detail::pe {
     /// One data directory entry, already checked to lie inside the image.

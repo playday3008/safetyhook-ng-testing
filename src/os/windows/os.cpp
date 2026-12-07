@@ -1,6 +1,6 @@
 #include <windows.h>
 
-#include <safetyhook-ng/os.hpp>
+#include <shng/os.hpp>
 
 namespace shng::os {
     namespace {

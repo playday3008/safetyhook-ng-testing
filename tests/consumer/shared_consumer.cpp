@@ -1,7 +1,8 @@
 // Linked against the shared library: installs one inline hook, one mid hook and one pointer hook
 // through the exported entry points and checks each diverts the call.
-#include <safetyhook-ng.hpp>
 #include <utility>
+
+#include <shng.hpp>
 
 namespace {
     volatile int g_sink;

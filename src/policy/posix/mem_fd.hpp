@@ -6,7 +6,7 @@
 #include <expected>
 #include <span>
 
-#include <safetyhook-ng/error.hpp>
+#include <shng/error.hpp>
 
 namespace shng::detail::mem_fd {
     /// A descriptor on a procfs memory file of the process, opened on first use and kept for the

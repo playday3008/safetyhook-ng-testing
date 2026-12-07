@@ -16,7 +16,7 @@
 #    include <utility>
 #    include <vector>
 
-#    include <safetyhook-ng/error.hpp>
+#    include <shng/error.hpp>
 
 #    include "arch/rv64/jumps.hpp"
 #    include "arch/rv64/relocate.hpp"

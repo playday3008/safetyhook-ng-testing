@@ -20,9 +20,9 @@
 #include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/os.hpp>
-#include <safetyhook-ng/policy/memory.hpp>
+#include <shng/error.hpp>
+#include <shng/os.hpp>
+#include <shng/policy/memory.hpp>
 
 #include "os/linux/maps.hpp"
 #include "support/code_buffer.hpp"

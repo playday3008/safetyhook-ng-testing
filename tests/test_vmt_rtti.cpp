@@ -4,8 +4,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/vmt_hook.hpp>
+#include <shng/config.hpp>
+#include <shng/vmt_hook.hpp>
 
 #if defined(SHNG_ARCH_X86) && defined(_MSC_VER)
 #    define SHNG_TEST_THISCALL __thiscall

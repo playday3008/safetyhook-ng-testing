@@ -7,8 +7,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/os.hpp>
+#include <shng/error.hpp>
+#include <shng/os.hpp>
 
 #include "os/freebsd/vmmap.hpp"
 #include "os/posix/regions.hpp"

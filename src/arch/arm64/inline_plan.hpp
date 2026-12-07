@@ -6,10 +6,10 @@
 #include <expected>
 #include <span>
 
-#include <safetyhook-ng/detail/engine.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/policy/alloc.hpp>
-#include <safetyhook-ng/policy/patch.hpp>
+#include <shng/detail/engine.hpp>
+#include <shng/error.hpp>
+#include <shng/policy/alloc.hpp>
+#include <shng/policy/patch.hpp>
 
 // The AArch64 half of the inline engine, as pure computation on bytes already read, so test
 // builds run it on every host. detail::analyze_inline and detail::plan_inline call it on ARM64.

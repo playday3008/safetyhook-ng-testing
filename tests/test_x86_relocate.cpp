@@ -9,9 +9,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/os.hpp>
+#include <shng/config.hpp>
+#include <shng/error.hpp>
+#include <shng/os.hpp>
 
 #include "arch/x86/jumps.hpp"
 #include "arch/x86/relocate.hpp"

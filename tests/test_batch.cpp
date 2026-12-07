@@ -13,12 +13,12 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <safetyhook-ng/batch.hpp>
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/detail/engine.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/inline_hook.hpp>
-#include <safetyhook-ng/policy/default_policies.hpp>
+#include <shng/batch.hpp>
+#include <shng/config.hpp>
+#include <shng/detail/engine.hpp>
+#include <shng/error.hpp>
+#include <shng/inline_hook.hpp>
+#include <shng/policy/default_policies.hpp>
 
 #include "support/code_buffer.hpp"
 #include "support/counting_threads.hpp"

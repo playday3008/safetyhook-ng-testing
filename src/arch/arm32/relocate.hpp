@@ -7,8 +7,8 @@
 #include <expected>
 #include <span>
 
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/policy/threads.hpp>
+#include <shng/error.hpp>
+#include <shng/policy/threads.hpp>
 
 #include "arch/arm32/jumps.hpp"
 #include "decode/decoder.hpp"

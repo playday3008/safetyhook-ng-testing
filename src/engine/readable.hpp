@@ -5,7 +5,7 @@
 
 #include <algorithm>
 
-#include <safetyhook-ng/os.hpp>
+#include <shng/os.hpp>
 
 namespace shng::detail {
     /// Number of bytes from `address` (at most `max`) that lie in readable pages.

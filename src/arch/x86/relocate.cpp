@@ -6,7 +6,7 @@
 #include <optional>
 #include <tuple>
 
-#include <safetyhook-ng/os.hpp>
+#include <shng/os.hpp>
 
 #include "arch/x86/jumps.hpp"
 

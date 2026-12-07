@@ -4,7 +4,7 @@
 
 #include <atomic>
 
-#include <safetyhook-ng/heap.hpp>
+#include <shng/heap.hpp>
 
 namespace shng::test {
     /// Forwards to the heap that was current at first use and counts calls.

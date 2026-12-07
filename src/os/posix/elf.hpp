@@ -6,7 +6,7 @@
 #include <array>
 #include <expected>
 
-#include <safetyhook-ng/error.hpp>
+#include <shng/error.hpp>
 
 namespace shng::detail::elf {
     /// One PT_LOAD segment as mapped: `start` is rounded down to a page.

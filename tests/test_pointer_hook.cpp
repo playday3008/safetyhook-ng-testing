@@ -14,13 +14,13 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <safetyhook-ng/detail/slot.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/os.hpp>
-#include <safetyhook-ng/pointer_hook.hpp>
-#include <safetyhook-ng/policy/default_policies.hpp>
-#include <safetyhook-ng/policy/memory.hpp>
-#include <safetyhook-ng/policy/observer.hpp>
+#include <shng/detail/slot.hpp>
+#include <shng/error.hpp>
+#include <shng/os.hpp>
+#include <shng/pointer_hook.hpp>
+#include <shng/policy/default_policies.hpp>
+#include <shng/policy/memory.hpp>
+#include <shng/policy/observer.hpp>
 
 #if defined(_MSC_VER)
 #    define SHNG_TEST_NOINLINE __declspec(noinline)

@@ -4,10 +4,10 @@
 
 #include <expected>
 
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/mid_hook.hpp>
-#include <safetyhook-ng/os.hpp>
+#include <shng/config.hpp>
+#include <shng/error.hpp>
+#include <shng/mid_hook.hpp>
+#include <shng/os.hpp>
 
 #if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
 #    include "arch/x86/stubs/mid_stubs.inc"

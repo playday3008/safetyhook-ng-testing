@@ -17,11 +17,11 @@
 #include <ucontext.h>
 #include <unistd.h>
 
-#include <safetyhook-ng/detail/freeze_lock.hpp>
-#include <safetyhook-ng/detail/function_ref.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/options.hpp>
-#include <safetyhook-ng/policy/threads.hpp>
+#include <shng/detail/freeze_lock.hpp>
+#include <shng/detail/function_ref.hpp>
+#include <shng/error.hpp>
+#include <shng/options.hpp>
+#include <shng/policy/threads.hpp>
 
 #include "os/posix/pid.hpp"
 

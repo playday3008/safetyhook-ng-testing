@@ -17,12 +17,12 @@
 #include <unistd.h>
 #include <vector>
 
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/os.hpp>
-#include <safetyhook-ng/policy/default_policies.hpp>
-#include <safetyhook-ng/policy/memory.hpp>
-#include <safetyhook-ng/policy/patch.hpp>
+#include <shng/config.hpp>
+#include <shng/error.hpp>
+#include <shng/os.hpp>
+#include <shng/policy/default_policies.hpp>
+#include <shng/policy/memory.hpp>
+#include <shng/policy/patch.hpp>
 
 /// Targets and helpers shared by the signal_stop thread policy tests of each POSIX OS.
 namespace shng::test {

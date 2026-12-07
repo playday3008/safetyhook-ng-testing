@@ -7,9 +7,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/heap.hpp>
+#include <shng/config.hpp>
+#include <shng/error.hpp>
+#include <shng/heap.hpp>
 
 #include "decode/decoder.hpp"
 #include "support/counting_heap.hpp"

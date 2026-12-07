@@ -6,7 +6,7 @@
 #include <array>
 #include <expected>
 
-#include <safetyhook-ng/error.hpp>
+#include <shng/error.hpp>
 
 // Pure computation on instruction words: compiled on every host for the unit tests, so nothing
 // here depends on the build architecture. Addresses are code addresses with bit 0 clear, the

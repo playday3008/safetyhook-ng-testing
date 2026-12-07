@@ -18,10 +18,10 @@
 #include <unistd.h>
 #include <utility>
 
-#include <safetyhook-ng/detail/function_ref.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/options.hpp>
-#include <safetyhook-ng/policy/threads.hpp>
+#include <shng/detail/function_ref.hpp>
+#include <shng/error.hpp>
+#include <shng/options.hpp>
+#include <shng/policy/threads.hpp>
 
 #include "policy/posix/signal_freeze.hpp"
 

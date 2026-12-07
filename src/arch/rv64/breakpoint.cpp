@@ -8,10 +8,10 @@
 #include <span>
 #include <tuple>
 
-#include <safetyhook-ng/detail/engine.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/policy/alloc.hpp>
-#include <safetyhook-ng/policy/threads.hpp>
+#include <shng/detail/engine.hpp>
+#include <shng/error.hpp>
+#include <shng/policy/alloc.hpp>
+#include <shng/policy/threads.hpp>
 
 #include "arch/rv64/jumps.hpp"
 #include "arch/rv64/relocate.hpp"

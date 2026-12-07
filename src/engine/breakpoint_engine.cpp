@@ -3,9 +3,9 @@
 
 #include <expected>
 
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/detail/engine.hpp>
-#include <safetyhook-ng/error.hpp>
+#include <shng/config.hpp>
+#include <shng/detail/engine.hpp>
+#include <shng/error.hpp>
 
 #include "engine/breakpoint_registry.hpp"
 

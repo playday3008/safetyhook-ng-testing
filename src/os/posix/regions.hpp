@@ -7,9 +7,9 @@
 #include <expected>
 #include <sys/mman.h>
 
-#include <safetyhook-ng/detail/function_ref.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/os.hpp>
+#include <shng/detail/function_ref.hpp>
+#include <shng/error.hpp>
+#include <shng/os.hpp>
 
 namespace shng::detail {
     /// PROT_* bits for an access set.

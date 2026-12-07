@@ -11,11 +11,11 @@
 
 #include <windows.h>
 
-#include <safetyhook-ng/eat_hook.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/iat_hook.hpp>
-#include <safetyhook-ng/os.hpp>
-#include <safetyhook-ng/policy/alloc.hpp>
+#include <shng/eat_hook.hpp>
+#include <shng/error.hpp>
+#include <shng/iat_hook.hpp>
+#include <shng/os.hpp>
+#include <shng/policy/alloc.hpp>
 
 #ifdef SHNG_ARCH_ARM64
 #    include "arch/arm64/jumps.hpp"

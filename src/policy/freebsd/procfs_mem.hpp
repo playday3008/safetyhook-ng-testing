@@ -2,7 +2,7 @@
 
 #include <expected>
 
-#include <safetyhook-ng/error.hpp>
+#include <shng/error.hpp>
 
 #include "policy/posix/mem_fd.hpp"
 

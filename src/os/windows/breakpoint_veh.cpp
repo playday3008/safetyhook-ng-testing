@@ -14,11 +14,11 @@
 
 #include <windows.h>
 
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/detail/breakpoint.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/options.hpp>
-#include <safetyhook-ng/policy/threads.hpp>
+#include <shng/config.hpp>
+#include <shng/detail/breakpoint.hpp>
+#include <shng/error.hpp>
+#include <shng/options.hpp>
+#include <shng/policy/threads.hpp>
 
 #include "engine/breakpoint_registry.hpp"
 #include "os/windows/teb.hpp"

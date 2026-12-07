@@ -10,11 +10,11 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/heap.hpp>
-#include <safetyhook-ng/policy/default_policies.hpp>
-#include <safetyhook-ng/vmt_hook.hpp>
+#include <shng/config.hpp>
+#include <shng/error.hpp>
+#include <shng/heap.hpp>
+#include <shng/policy/default_policies.hpp>
+#include <shng/vmt_hook.hpp>
 
 #include "support/counting_heap.hpp"
 

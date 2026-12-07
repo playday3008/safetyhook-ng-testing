@@ -7,8 +7,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/context.hpp>
+#include <shng/config.hpp>
+#include <shng/context.hpp>
 
 #include "arch/x86/stubs/mid_stubs.inc"
 

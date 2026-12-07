@@ -9,9 +9,9 @@
 #include <expected>
 #include <new>
 
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/os.hpp>
-#include <safetyhook-ng/policy/alloc.hpp>
+#include <shng/error.hpp>
+#include <shng/os.hpp>
+#include <shng/policy/alloc.hpp>
 
 namespace shng::detail {
     namespace {

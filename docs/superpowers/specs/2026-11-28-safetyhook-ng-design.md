@@ -2,7 +2,7 @@
 
 Naming:
 - The project and CMake target are `safetyhook-ng`, with the alias `safetyhook-ng::safetyhook-ng`.
-- Headers live under `<safetyhook-ng/...>`.
+- Headers live under `<shng/...>`.
 - The C++ namespace is `shng::` and macros use the `SHNG_` prefix (for example `SHNG_API`).
 - These names are distinct from upstream, so both can coexist in one process during a migration.
 - The local directory is still `SafetyHook++` and may be renamed by the user.
@@ -127,15 +127,15 @@ The user prefers policy templates for zero overhead. With compatibility dropped,
 ### Layout
 
 ```
-include/safetyhook-ng.hpp                    umbrella
-include/safetyhook-ng/                       inline_hook, mid_hook, vmt_hook, easy, context, error, os, options
-include/safetyhook-ng/policy/                protect, threads, alloc, patch, observer, default_policies
-include/safetyhook-ng/arch/<arch>/context.hpp per-arch Context
+include/shng.hpp                    umbrella
+include/shng/                       inline_hook, mid_hook, vmt_hook, easy, context, error, os, options
+include/shng/policy/                protect, threads, alloc, patch, observer, default_policies
+include/shng/arch/<arch>/context.hpp per-arch Context
 src/engine/                                  non-template hook engines (exported in shared builds)
 src/decode/                                  internal decoder interface + capstone backend
 src/arch/x86/                                relocator, jump emitters, stubs/*.S + generated *.inc
 src/os/{windows,posix,linux,freebsd}/        OS backends (posix = shared bits)
-module/                                      safetyhook-ng.cppm, module name `shng`
+module/                                      shng.cppm, module name `shng`
 tools/                                       stub generator
 tests/                                       Catch2
 cmake/deps/                                  capstone.cmake, catch2.cmake

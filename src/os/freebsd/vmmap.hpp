@@ -4,8 +4,8 @@
 
 #include <expected>
 
-#include <safetyhook-ng/detail/function_ref.hpp>
-#include <safetyhook-ng/error.hpp>
+#include <shng/detail/function_ref.hpp>
+#include <shng/error.hpp>
 
 #include "os/posix/regions.hpp"
 

@@ -21,19 +21,19 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
-#include <safetyhook-ng/breakpoint_hook.hpp>
-#include <safetyhook-ng/call_site_hook.hpp>
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/context.hpp>
-#include <safetyhook-ng/detail/freeze_lock.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/inline_hook.hpp>
-#include <safetyhook-ng/mid_hook.hpp>
-#include <safetyhook-ng/options.hpp>
-#include <safetyhook-ng/os.hpp>
-#include <safetyhook-ng/policy/alloc.hpp>
-#include <safetyhook-ng/policy/default_policies.hpp>
-#include <safetyhook-ng/policy/observer.hpp>
+#include <shng/breakpoint_hook.hpp>
+#include <shng/call_site_hook.hpp>
+#include <shng/config.hpp>
+#include <shng/context.hpp>
+#include <shng/detail/freeze_lock.hpp>
+#include <shng/error.hpp>
+#include <shng/inline_hook.hpp>
+#include <shng/mid_hook.hpp>
+#include <shng/options.hpp>
+#include <shng/os.hpp>
+#include <shng/policy/alloc.hpp>
+#include <shng/policy/default_policies.hpp>
+#include <shng/policy/observer.hpp>
 
 #ifdef SHNG_OS_WINDOWS
 #    include <windows.h>

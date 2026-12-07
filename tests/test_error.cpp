@@ -6,9 +6,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <safetyhook-ng/detail/engine.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/policy/patch.hpp>
+#include <shng/detail/engine.hpp>
+#include <shng/error.hpp>
+#include <shng/policy/patch.hpp>
 
 TEST_CASE("every errc has a distinct non-empty string") {
     std::set<std::string_view> seen;

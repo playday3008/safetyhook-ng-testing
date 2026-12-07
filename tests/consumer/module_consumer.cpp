@@ -8,7 +8,7 @@
 #include <type_traits>
 #include <utility>
 
-#include <safetyhook-ng/config.hpp>
+#include <shng/config.hpp>
 
 import shng;
 

@@ -7,10 +7,10 @@
 #include <expected>
 #include <span>
 
-#include <safetyhook-ng/call_site_hook.hpp>
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/os.hpp>
+#include <shng/call_site_hook.hpp>
+#include <shng/config.hpp>
+#include <shng/error.hpp>
+#include <shng/os.hpp>
 
 #if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
 #    include "arch/x86/jumps.hpp"

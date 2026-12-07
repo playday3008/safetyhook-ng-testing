@@ -17,8 +17,8 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/os.hpp>
+#include <shng/error.hpp>
+#include <shng/os.hpp>
 
 #include "os/posix/pid.hpp"
 

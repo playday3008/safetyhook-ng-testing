@@ -11,15 +11,15 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/eat_hook.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/iat_hook.hpp>
-#include <safetyhook-ng/options.hpp>
-#include <safetyhook-ng/os.hpp>
-#include <safetyhook-ng/policy/alloc.hpp>
-#include <safetyhook-ng/policy/default_policies.hpp>
-#include <safetyhook-ng/policy/observer.hpp>
+#include <shng/config.hpp>
+#include <shng/eat_hook.hpp>
+#include <shng/error.hpp>
+#include <shng/iat_hook.hpp>
+#include <shng/options.hpp>
+#include <shng/os.hpp>
+#include <shng/policy/alloc.hpp>
+#include <shng/policy/default_policies.hpp>
+#include <shng/policy/observer.hpp>
 
 namespace {
     using namespace shng;

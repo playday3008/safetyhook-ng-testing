@@ -8,8 +8,8 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/os.hpp>
+#include <shng/error.hpp>
+#include <shng/os.hpp>
 
 #include "os/linux/maps.hpp"
 #include "os/posix/regions.hpp"

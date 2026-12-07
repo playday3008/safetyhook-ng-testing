@@ -3,8 +3,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/heap.hpp>
+#include <shng/error.hpp>
+#include <shng/heap.hpp>
 
 #include "engine/heap_internal.hpp"
 #include "support/counting_heap.hpp"

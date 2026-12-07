@@ -2,7 +2,7 @@
 // included, and every hook template is instantiated with the default and a custom policy pack.
 #include <cstdint>
 
-#include <safetyhook-ng.hpp>
+#include <shng.hpp>
 
 namespace {
     using custom_policies = shng::with_threads<shng::default_policies, shng::threads::none>;

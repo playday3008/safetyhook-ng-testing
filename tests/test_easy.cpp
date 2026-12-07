@@ -7,12 +7,12 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <safetyhook-ng/breakpoint_hook.hpp>
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/context.hpp>
-#include <safetyhook-ng/easy.hpp>
-#include <safetyhook-ng/inline_hook.hpp>
-#include <safetyhook-ng/mid_hook.hpp>
+#include <shng/breakpoint_hook.hpp>
+#include <shng/config.hpp>
+#include <shng/context.hpp>
+#include <shng/easy.hpp>
+#include <shng/inline_hook.hpp>
+#include <shng/mid_hook.hpp>
 
 #include "support/code_buffer.hpp"
 #include "support/sample_code.hpp"

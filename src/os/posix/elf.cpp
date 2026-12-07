@@ -12,9 +12,9 @@
 #include <span>
 #include <string_view>
 
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/got_hook.hpp>
-#include <safetyhook-ng/os.hpp>
+#include <shng/error.hpp>
+#include <shng/got_hook.hpp>
+#include <shng/os.hpp>
 
 namespace shng::detail::elf {
     namespace {

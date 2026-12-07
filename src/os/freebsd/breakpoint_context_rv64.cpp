@@ -38,8 +38,8 @@
 #include <machine/pcb.h>
 #include <ucontext.h>
 
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/context.hpp>
+#include <shng/config.hpp>
+#include <shng/context.hpp>
 
 #include "engine/breakpoint_registry.hpp"
 #include "os/posix/breakpoint_signal.hpp"

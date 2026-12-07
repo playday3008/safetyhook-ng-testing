@@ -3,7 +3,7 @@
 
 #include <atomic>
 
-#include <safetyhook-ng/config.hpp>
+#include <shng/config.hpp>
 
 #if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
 #    include <immintrin.h>
@@ -24,7 +24,7 @@
 #    include <sys/thr.h>
 #endif
 
-#include <safetyhook-ng/detail/freeze_lock.hpp>
+#include <shng/detail/freeze_lock.hpp>
 
 namespace shng::detail {
     namespace {

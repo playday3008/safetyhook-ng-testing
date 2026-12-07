@@ -14,10 +14,10 @@
 
 #include <windows.h>
 
-#include <safetyhook-ng/detail/freeze_lock.hpp>
-#include <safetyhook-ng/heap.hpp>
-#include <safetyhook-ng/os.hpp>
-#include <safetyhook-ng/policy/threads.hpp>
+#include <shng/detail/freeze_lock.hpp>
+#include <shng/heap.hpp>
+#include <shng/os.hpp>
+#include <shng/policy/threads.hpp>
 
 namespace shng::detail {
     namespace {

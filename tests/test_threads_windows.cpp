@@ -16,16 +16,16 @@
 #include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 
-#include <safetyhook-ng/call_site_hook.hpp>
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/detail/freeze_lock.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/inline_hook.hpp>
-#include <safetyhook-ng/options.hpp>
-#include <safetyhook-ng/policy/default_policies.hpp>
-#include <safetyhook-ng/policy/memory.hpp>
-#include <safetyhook-ng/policy/patch.hpp>
-#include <safetyhook-ng/policy/threads.hpp>
+#include <shng/call_site_hook.hpp>
+#include <shng/config.hpp>
+#include <shng/detail/freeze_lock.hpp>
+#include <shng/error.hpp>
+#include <shng/inline_hook.hpp>
+#include <shng/options.hpp>
+#include <shng/policy/default_policies.hpp>
+#include <shng/policy/memory.hpp>
+#include <shng/policy/patch.hpp>
+#include <shng/policy/threads.hpp>
 
 #include "support/code_buffer.hpp"
 #include "support/sample_code.hpp"

@@ -14,7 +14,7 @@
 
 #include <capstone/capstone.h>
 
-#include <safetyhook-ng/heap.hpp>
+#include <shng/heap.hpp>
 
 #include "engine/heap_internal.hpp"
 

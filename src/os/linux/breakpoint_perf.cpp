@@ -19,10 +19,10 @@
 #include <unistd.h>
 #include <utility>
 
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/detail/breakpoint.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/heap.hpp>
+#include <shng/config.hpp>
+#include <shng/detail/breakpoint.hpp>
+#include <shng/error.hpp>
+#include <shng/heap.hpp>
 
 #include "os/posix/breakpoint_signal.hpp"
 #include "policy/posix/signal_freeze.hpp"

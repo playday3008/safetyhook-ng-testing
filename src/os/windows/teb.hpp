@@ -6,7 +6,7 @@
 
 #include <windows.h>
 
-#include <safetyhook-ng/config.hpp>
+#include <shng/config.hpp>
 
 /// The calling thread's id and last error, read and written in its thread environment
 /// block. The breakpoint handler uses these instead of GetCurrentThreadId, GetLastError and

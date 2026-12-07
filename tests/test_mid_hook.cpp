@@ -11,15 +11,15 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/context.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/heap.hpp>
-#include <safetyhook-ng/mid_hook.hpp>
-#include <safetyhook-ng/options.hpp>
-#include <safetyhook-ng/os.hpp>
-#include <safetyhook-ng/policy/alloc.hpp>
-#include <safetyhook-ng/policy/default_policies.hpp>
+#include <shng/config.hpp>
+#include <shng/context.hpp>
+#include <shng/error.hpp>
+#include <shng/heap.hpp>
+#include <shng/mid_hook.hpp>
+#include <shng/options.hpp>
+#include <shng/os.hpp>
+#include <shng/policy/alloc.hpp>
+#include <shng/policy/default_policies.hpp>
 
 #ifdef SHNG_ARCH_RV64
 #    include "arch/rv64/jumps.hpp"

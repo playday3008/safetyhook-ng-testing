@@ -6,9 +6,9 @@
 #include <expected>
 #include <span>
 
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/detail/insn.hpp>
-#include <safetyhook-ng/error.hpp>
+#include <shng/config.hpp>
+#include <shng/detail/insn.hpp>
+#include <shng/error.hpp>
 
 namespace shng::detail::decode {
     enum class isa : std::uint8_t { x86_32, x86_64, aarch64, rv64, arm, thumb };

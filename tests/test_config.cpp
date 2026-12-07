@@ -1,6 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
-#include <safetyhook-ng/config.hpp>
+#include <shng/config.hpp>
 
 TEST_CASE("exactly one architecture macro matches the pointer size") {
     constexpr int matches = 0

@@ -4,7 +4,7 @@
 
 #include <windows.h>
 
-#include <safetyhook-ng/policy/memory.hpp>
+#include <shng/policy/memory.hpp>
 
 namespace shng::memory {
     namespace {

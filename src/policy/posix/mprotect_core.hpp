@@ -10,9 +10,9 @@
 #include <span>
 #include <sys/mman.h>
 
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/os.hpp>
-#include <safetyhook-ng/policy/memory.hpp>
+#include <shng/error.hpp>
+#include <shng/os.hpp>
+#include <shng/policy/memory.hpp>
 
 #include "os/posix/regions.hpp"
 

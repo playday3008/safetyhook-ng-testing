@@ -6,7 +6,7 @@
 #include <optional>
 #include <ucontext.h>
 
-#include <safetyhook-ng/config.hpp>
+#include <shng/config.hpp>
 
 /// What the POSIX trap handler needs from each OS and architecture.
 namespace shng::detail::bp {

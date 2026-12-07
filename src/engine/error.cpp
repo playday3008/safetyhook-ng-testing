@@ -2,8 +2,8 @@
 
 #include <utility>
 
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/policy/patch.hpp>
+#include <shng/error.hpp>
+#include <shng/policy/patch.hpp>
 
 namespace shng {
     auto to_string(errc code) -> std::string_view {

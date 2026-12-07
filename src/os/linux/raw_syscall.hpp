@@ -5,7 +5,7 @@
 
 #include <sys/syscall.h>
 
-#include <safetyhook-ng/config.hpp>
+#include <shng/config.hpp>
 
 /// System calls issued straight to the kernel, for the breakpoint trap handler's hit path: a
 /// breakpoint hook on libc's syscall() or pthread_sigmask() would otherwise trap inside the

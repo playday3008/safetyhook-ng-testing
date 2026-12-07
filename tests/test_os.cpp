@@ -11,9 +11,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/os.hpp>
+#include <shng/config.hpp>
+#include <shng/error.hpp>
+#include <shng/os.hpp>
 
 #ifdef SHNG_OS_LINUX
 #    include "os/linux/maps.hpp"

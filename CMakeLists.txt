@@ -216,7 +216,7 @@ if(SHNG_BUILD_MODULE)
         PUBLIC
             FILE_SET CXX_MODULES
             BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/module"
-            FILES "${CMAKE_CURRENT_SOURCE_DIR}/module/safetyhook-ng.cppm"
+            FILES "${CMAKE_CURRENT_SOURCE_DIR}/module/shng.cppm"
     )
     target_link_libraries(safetyhook-ng.module PUBLIC safetyhook-ng)
     # CMake passes both --precompile and -c when it builds a consumer's BMI, and clang reports

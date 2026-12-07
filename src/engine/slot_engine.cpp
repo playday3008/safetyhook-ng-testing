@@ -9,11 +9,11 @@
 #    include <intrin.h>
 #endif
 
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/detail/freeze_lock.hpp>
-#include <safetyhook-ng/detail/slot.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/os.hpp>
+#include <shng/config.hpp>
+#include <shng/detail/freeze_lock.hpp>
+#include <shng/detail/slot.hpp>
+#include <shng/error.hpp>
+#include <shng/os.hpp>
 
 namespace shng::detail {
     namespace {

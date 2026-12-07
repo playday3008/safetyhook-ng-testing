@@ -64,6 +64,9 @@ ReflowComments: Always
 SortIncludes: CaseSensitive
 IncludeBlocks: Regroup
 IncludeCategories:
+  # Project public headers, first: the C++ standard library pattern below would also match them
+  - Regex: '^<shng(/|\.hpp>)'
+    Priority: 50
   # C standard library
   - Regex: '^<c(assert|ctype|errno|fenv|float|inttypes|limits|locale|math|setjmp|signal|stdarg|stddef|stdint|stdio|stdlib|string|time|uchar|wchar|wctype)>'
     Priority: 10
@@ -85,9 +88,6 @@ IncludeCategories:
   # External libraries
   - Regex: '^<(capstone|catch2)/'
     Priority: 40
-  # Project public headers
-  - Regex: '^<safetyhook-ng/'
-    Priority: 50
   # Angle-bracket fallback
   - Regex: '^<'
     Priority: 25

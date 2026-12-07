@@ -5,11 +5,11 @@
 
 #include <optional>
 
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/context.hpp>
-#include <safetyhook-ng/detail/breakpoint.hpp>
-#include <safetyhook-ng/detail/function_ref.hpp>
-#include <safetyhook-ng/options.hpp>
+#include <shng/config.hpp>
+#include <shng/context.hpp>
+#include <shng/detail/breakpoint.hpp>
+#include <shng/detail/function_ref.hpp>
+#include <shng/options.hpp>
 
 // Whether this OS and architecture have a trap handler and a context conversion.
 #if ((defined(SHNG_OS_LINUX) || defined(SHNG_OS_FREEBSD) || defined(SHNG_OS_WINDOWS)) && \

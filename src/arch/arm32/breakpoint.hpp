@@ -6,9 +6,9 @@
 #include <expected>
 #include <span>
 
-#include <safetyhook-ng/detail/engine.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/policy/alloc.hpp>
+#include <shng/detail/engine.hpp>
+#include <shng/error.hpp>
+#include <shng/policy/alloc.hpp>
 
 #include "decode/decoder.hpp"
 

@@ -5,7 +5,7 @@
 
 #include <array>
 
-#include <safetyhook-ng/config.hpp>
+#include <shng/config.hpp>
 
 namespace shng::test {
     /// 32-bit instruction words (AArch64, A32, or uncompressed RV64) as the little-endian bytes

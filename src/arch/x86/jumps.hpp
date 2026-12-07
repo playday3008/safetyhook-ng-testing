@@ -6,8 +6,8 @@
 #include <array>
 #include <expected>
 
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/error.hpp>
+#include <shng/config.hpp>
+#include <shng/error.hpp>
 
 namespace shng::detail::x86 {
     inline constexpr std::size_t k_rel32_size = 5;

@@ -13,9 +13,9 @@
 #include <ucontext.h>
 #include <unistd.h>
 
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/detail/breakpoint.hpp>
-#include <safetyhook-ng/error.hpp>
+#include <shng/config.hpp>
+#include <shng/detail/breakpoint.hpp>
+#include <shng/error.hpp>
 
 #include "engine/breakpoint_registry.hpp"
 #ifdef SHNG_ARCH_ARM32

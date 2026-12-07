@@ -6,8 +6,8 @@
 #include <bit>
 #include <expected>
 
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/os.hpp>
+#include <shng/error.hpp>
+#include <shng/os.hpp>
 
 #include "os/posix/regions.hpp"
 

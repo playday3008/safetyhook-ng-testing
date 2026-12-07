@@ -5,11 +5,11 @@
 #include <span>
 #include <vector>
 
-#include <safetyhook-ng/detail/function_ref.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/options.hpp>
-#include <safetyhook-ng/policy/memory.hpp>
-#include <safetyhook-ng/policy/threads.hpp>
+#include <shng/detail/function_ref.hpp>
+#include <shng/error.hpp>
+#include <shng/options.hpp>
+#include <shng/policy/memory.hpp>
+#include <shng/policy/threads.hpp>
 
 namespace shng::test {
     /// Thread policy that freezes nothing, counts run_frozen calls and keeps the maps of the

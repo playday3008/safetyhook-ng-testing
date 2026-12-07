@@ -5,9 +5,9 @@
 #include <algorithm>
 #include <expected>
 
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/os.hpp>
+#include <shng/config.hpp>
+#include <shng/error.hpp>
+#include <shng/os.hpp>
 
 namespace shng::test {
     void code_buffer::reset() {

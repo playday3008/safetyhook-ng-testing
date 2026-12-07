@@ -1,0 +1,109 @@
+#pragma once
+
+/// Linux thread policies.
+
+#include <expected>
+#include <span>
+
+#include <shng/config.hpp>
+#include <shng/detail/function_ref.hpp>
+#include <shng/error.hpp>
+#include <shng/options.hpp>
+#include <shng/os.hpp>
+#include <shng/policy/memory.hpp>
+// Only reached from threads.hpp, whose include guard makes this a no-op.
+// NOLINTNEXTLINE(misc-header-include-cycle)
+#include <shng/policy/threads.hpp>
+
+namespace shng::detail {
+    /// Non-template part of threads::linux_signal_stop. `offset` is added to SIGRTMIN.
+    SHNG_API auto signal_stop_run(int                                                offset,
+                                  std::span<const threads::ip_map>                   maps,
+                                  detail::function_ref<std::expected<void, error>()> fn,
+                                  const options &o) -> std::expected<void, error>;
+} // namespace shng::detail
+
+namespace shng::threads {
+    /// Parks every other thread of the process in a signal handler while `fn` runs.
+    ///
+    /// Takes the first real-time signal in [SIGRTMIN + Offset, SIGRTMAX] whose disposition is
+    /// SIG_DFL, so a signal the host uses is never touched, and installs a handler on it with
+    /// SA_SIGINFO | SA_RESTART. Every thread listed in /proc/self/task is sent the signal and
+    /// waits in the handler on a futex; the list is read again after each wave until a pass
+    /// finds no new thread and lists as many threads as /proc/self/status counts before and
+    /// after it (a thread that exits while the listing stands on it ends the listing early).
+    /// A thread that has exited but is still listed, such as a zombie thread-group leader, is
+    /// skipped. Once `fn` succeeds, a parked thread whose instruction pointer equals some
+    /// `maps[i].from` resumes at `maps[i].to`; if `fn` fails, no thread is moved. The old
+    /// action is restored, with any undelivered instance of the signal discarded, before
+    /// returning.
+    ///
+    /// Every thread is sent the signal, and one that has it blocked takes it the moment it unblocks
+    /// it. A thread whose SigBlk mask in /proc/self/task/<tid>/status already had the signal when
+    /// it was found, and still has it, is waited for only briefly: once every thread still awaited
+    /// is such a thread, the freeze waits a grace of a few milliseconds (never past
+    /// `o.freeze_timeout_ms`) and goes on without them, their signal still queued (if one unblocks
+    /// it while `fn` runs, it parks then; otherwise the final SIG_IGN discards it). A thread that
+    /// blocks the signal only after it was sent it is not left behind in that pass, as it may be
+    /// taking the signal (one under qemu-user that is taking it shows it blocked) or have taken it
+    /// in sigwaitinfo. If such a thread is among them once the grace has passed, the freeze gives
+    /// the pass up: it lets every parked thread go, discards the signals it sent, leaves every
+    /// thread running for about 2 ms and starts over from a fresh listing, all within
+    /// `o.freeze_timeout_ms`. If the thread still has the signal blocked when the fresh listing
+    /// finds it, it reads blocked when found in that pass and the rule above applies to it: once
+    /// the grace ends, the freeze goes on without it and `fn` runs while it runs. The grace before
+    /// a pass is given up doubles with each retry, so a
+    /// thread that is only slow to take the signal is waited for longer each time. This frees a
+    /// thread that waits, with the signal blocked, for one the pass parked. musl's pthread_create
+    /// waits for the thread-list lock with application signals blocked, and a thread exit releases
+    /// that lock with a single wake, which pthread_join's __tl_sync passes on to the next waiter; a
+    /// joiner parked before it does so would leave the creator asleep until the freeze timed out.
+    /// The grace covers threads being created: glibc's pthread_create blocks every signal around
+    /// the clone, and the new thread starts with all of them blocked until it is scheduled and
+    /// restores its mask, at which point it parks; the thread that creates it is inside the same
+    /// window meanwhile. The remaining risk is a thread that was blocked when found and stays
+    /// blocked past the grace: it is not stopped, so if it runs the code being patched meanwhile,
+    /// it can execute a partly written patch, and any thread it creates after the last pass is
+    /// never sent the signal and runs freely. That includes a thread caught inside pthread_create
+    /// past the grace and the thread it is creating, a thread running a signal handler whose
+    /// sa_mask includes the stop signal (it reads blocked when found and is left behind once the
+    /// grace ends, though it may run any code from the handler meanwhile), and threads that block
+    /// every signal (some runtimes' helper threads, the RCU thread of qemu-user). A thread that
+    /// waits for real-time signals with sigwaitinfo or a signalfd while blocking them can receive
+    /// the stop signal. sigwaitinfo unblocks them for the wait, so such a thread can take one
+    /// instance of the stop signal per pass and the pass is given up; the freeze fails by timeout
+    /// if every pass finds that thread back in sigwaitinfo. Under qemu-user the status file shows
+    /// the emulator's host mask, in which the guest's real-time signals have other numbers, so a
+    /// guest thread that blocks the signal is not seen as blocked and fails the freeze by timeout
+    /// as below.
+    ///
+    /// Fails with errc::thread_freeze_failed, without calling `fn` and after releasing every
+    /// parked thread, if no signal in the range is free, if some thread has not reached the
+    /// handler within `o.freeze_timeout_ms` (for example because it sleeps uninterruptibly),
+    /// or if the process has more than 4096 threads. Holds the freeze lock throughout, and
+    /// allocates nothing and takes no other lock while any thread is parked.
+    template<int Offset = 0>
+    struct linux_signal_stop {
+        static_assert(Offset >= 0);
+
+        /// `Offset`, for what else takes a signal by this policy's rule: a breakpoint hook's
+        /// reset() does, for as long as it waits for threads to leave the trap handler.
+        static constexpr int signal_offset = Offset;
+
+        template<memory::memory_policy M>
+        static auto run_frozen(std::span<const ip_map>                            maps,
+                               detail::function_ref<std::expected<void, error>()> fn,
+                               const options &o) -> std::expected<void, error> {
+            if constexpr (requires { M::prepare(); }) {
+                M::prepare();
+            }
+            static_cast<void>(os::info());
+            return detail::signal_stop_run(Offset, maps, fn, o);
+        }
+    };
+
+    /// The thread policy default_policies uses on Linux.
+    using platform_default = linux_signal_stop<>;
+
+    static_assert(thread_policy<linux_signal_stop<>>);
+} // namespace shng::threads

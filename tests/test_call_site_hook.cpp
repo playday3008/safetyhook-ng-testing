@@ -13,17 +13,17 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <safetyhook-ng/call_site_hook.hpp>
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/detail/function_ref.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/options.hpp>
-#include <safetyhook-ng/os.hpp>
-#include <safetyhook-ng/policy/alloc.hpp>
-#include <safetyhook-ng/policy/default_policies.hpp>
-#include <safetyhook-ng/policy/memory.hpp>
-#include <safetyhook-ng/policy/observer.hpp>
-#include <safetyhook-ng/policy/threads.hpp>
+#include <shng/call_site_hook.hpp>
+#include <shng/config.hpp>
+#include <shng/detail/function_ref.hpp>
+#include <shng/error.hpp>
+#include <shng/options.hpp>
+#include <shng/os.hpp>
+#include <shng/policy/alloc.hpp>
+#include <shng/policy/default_policies.hpp>
+#include <shng/policy/memory.hpp>
+#include <shng/policy/observer.hpp>
+#include <shng/policy/threads.hpp>
 
 #ifdef SHNG_ARCH_RV64
 #    include <sys/mman.h>

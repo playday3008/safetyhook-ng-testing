@@ -7,10 +7,10 @@
 #include <memory>
 #include <new>
 
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/heap.hpp>
-#include <safetyhook-ng/os.hpp>
-#include <safetyhook-ng/vmt_hook.hpp>
+#include <shng/error.hpp>
+#include <shng/heap.hpp>
+#include <shng/os.hpp>
+#include <shng/vmt_hook.hpp>
 
 #include "engine/heap_internal.hpp"
 

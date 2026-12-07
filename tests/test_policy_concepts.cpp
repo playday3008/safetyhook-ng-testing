@@ -8,15 +8,15 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <safetyhook-ng/detail/function_ref.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/options.hpp>
-#include <safetyhook-ng/os.hpp>
-#include <safetyhook-ng/policy/alloc.hpp>
-#include <safetyhook-ng/policy/memory.hpp>
-#include <safetyhook-ng/policy/observer.hpp>
-#include <safetyhook-ng/policy/patch.hpp>
-#include <safetyhook-ng/policy/threads.hpp>
+#include <shng/detail/function_ref.hpp>
+#include <shng/error.hpp>
+#include <shng/options.hpp>
+#include <shng/os.hpp>
+#include <shng/policy/alloc.hpp>
+#include <shng/policy/memory.hpp>
+#include <shng/policy/observer.hpp>
+#include <shng/policy/patch.hpp>
+#include <shng/policy/threads.hpp>
 
 namespace {
     using namespace shng;

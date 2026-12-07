@@ -1,4 +1,4 @@
-#include <safetyhook-ng/config.hpp>
+#include <shng/config.hpp>
 
 #if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
 
@@ -12,9 +12,9 @@
 
 #    include <catch2/catch_test_macros.hpp>
 
-#    include <safetyhook-ng/detail/engine.hpp>
-#    include <safetyhook-ng/error.hpp>
-#    include <safetyhook-ng/policy/alloc.hpp>
+#    include <shng/detail/engine.hpp>
+#    include <shng/error.hpp>
+#    include <shng/policy/alloc.hpp>
 
 #    include "decode/decoder.hpp"
 #    include "support/code_buffer.hpp"
@@ -293,9 +293,9 @@ TEST_CASE("breakpoint back_maps cover the slot", "[breakpoint]") {
 
 #    include <catch2/catch_test_macros.hpp>
 
-#    include <safetyhook-ng/detail/engine.hpp>
-#    include <safetyhook-ng/error.hpp>
-#    include <safetyhook-ng/policy/alloc.hpp>
+#    include <shng/detail/engine.hpp>
+#    include <shng/error.hpp>
+#    include <shng/policy/alloc.hpp>
 
 #    include "arch/arm64/breakpoint.hpp"
 #    include "arch/arm64/jumps.hpp"
@@ -635,9 +635,9 @@ namespace {
 
 #    include <catch2/catch_test_macros.hpp>
 
-#    include <safetyhook-ng/detail/engine.hpp>
-#    include <safetyhook-ng/error.hpp>
-#    include <safetyhook-ng/policy/alloc.hpp>
+#    include <shng/detail/engine.hpp>
+#    include <shng/error.hpp>
+#    include <shng/policy/alloc.hpp>
 
 #    include "arch/rv64/breakpoint.hpp"
 #    include "arch/rv64/jumps.hpp"
@@ -1089,9 +1089,9 @@ namespace {
 
 #    include <catch2/catch_test_macros.hpp>
 
-#    include <safetyhook-ng/detail/engine.hpp>
-#    include <safetyhook-ng/error.hpp>
-#    include <safetyhook-ng/policy/alloc.hpp>
+#    include <shng/detail/engine.hpp>
+#    include <shng/error.hpp>
+#    include <shng/policy/alloc.hpp>
 
 #    include "arch/arm32/breakpoint.hpp"
 #    include "arch/arm32/jumps.hpp"

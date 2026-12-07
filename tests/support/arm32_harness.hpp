@@ -4,7 +4,7 @@
 // state, and a harness that loads every register the context carries, runs one hooked nop and
 // stores them all again.
 
-#include <safetyhook-ng/config.hpp>
+#include <shng/config.hpp>
 
 #ifdef SHNG_ARCH_ARM32
 #    include <cstddef>
@@ -18,7 +18,7 @@
 
 #    include <catch2/catch_test_macros.hpp>
 
-#    include <safetyhook-ng/context.hpp>
+#    include <shng/context.hpp>
 
 #    include "engine/mid_engine.hpp"
 #    include "support/code_buffer.hpp"

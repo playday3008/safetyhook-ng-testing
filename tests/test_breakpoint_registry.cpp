@@ -1,4 +1,4 @@
-#include <safetyhook-ng/config.hpp>
+#include <shng/config.hpp>
 
 #if ((defined(SHNG_OS_LINUX) || defined(SHNG_OS_FREEBSD) || defined(SHNG_OS_WINDOWS)) && \
      (defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64))) ||                              \
@@ -35,13 +35,13 @@
 
 #    include <catch2/catch_test_macros.hpp>
 
-#    include <safetyhook-ng/context.hpp>
-#    include <safetyhook-ng/detail/breakpoint.hpp>
-#    include <safetyhook-ng/mid_hook.hpp>
-#    include <safetyhook-ng/options.hpp>
-#    include <safetyhook-ng/os.hpp>
-#    include <safetyhook-ng/policy/default_policies.hpp>
-#    include <safetyhook-ng/policy/threads.hpp>
+#    include <shng/context.hpp>
+#    include <shng/detail/breakpoint.hpp>
+#    include <shng/mid_hook.hpp>
+#    include <shng/options.hpp>
+#    include <shng/os.hpp>
+#    include <shng/policy/default_policies.hpp>
+#    include <shng/policy/threads.hpp>
 
 #    include "engine/breakpoint_registry.hpp"
 #    ifdef SHNG_OS_WINDOWS

@@ -10,14 +10,14 @@
 #include <optional>
 #include <thread>
 
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/context.hpp>
-#include <safetyhook-ng/detail/breakpoint.hpp>
-#include <safetyhook-ng/detail/freeze_lock.hpp>
-#include <safetyhook-ng/detail/function_ref.hpp>
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/options.hpp>
-#include <safetyhook-ng/policy/threads.hpp>
+#include <shng/config.hpp>
+#include <shng/context.hpp>
+#include <shng/detail/breakpoint.hpp>
+#include <shng/detail/freeze_lock.hpp>
+#include <shng/detail/function_ref.hpp>
+#include <shng/error.hpp>
+#include <shng/options.hpp>
+#include <shng/policy/threads.hpp>
 
 #ifdef SHNG_OS_WINDOWS
 #    include <windows.h>

@@ -6,9 +6,9 @@
 #include <span>
 #include <sys/syscall.h>
 
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/os.hpp>
-#include <safetyhook-ng/policy/memory.hpp>
+#include <shng/error.hpp>
+#include <shng/os.hpp>
+#include <shng/policy/memory.hpp>
 
 #include "policy/freebsd/procfs_mem.hpp"
 #include "policy/posix/mem_fd.hpp"

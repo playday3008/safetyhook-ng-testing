@@ -7,8 +7,8 @@
 #include <expected>
 #include <span>
 
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/policy/alloc.hpp>
+#include <shng/error.hpp>
+#include <shng/policy/alloc.hpp>
 
 namespace shng::detail {
     inline constexpr std::size_t granule = 16;

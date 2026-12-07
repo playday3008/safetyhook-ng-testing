@@ -4,9 +4,9 @@
 #include <algorithm>
 #include <expected>
 
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/options.hpp>
-#include <safetyhook-ng/policy/alloc.hpp>
+#include <shng/error.hpp>
+#include <shng/options.hpp>
+#include <shng/policy/alloc.hpp>
 
 #include "engine/block_heap.hpp"
 

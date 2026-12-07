@@ -9,10 +9,10 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <safetyhook-ng/arch/arm32/context.hpp>
-#include <safetyhook-ng/config.hpp>
-#include <safetyhook-ng/context.hpp>
-#include <safetyhook-ng/mid_hook.hpp>
+#include <shng/arch/arm32/context.hpp>
+#include <shng/config.hpp>
+#include <shng/context.hpp>
+#include <shng/mid_hook.hpp>
 
 #include "arch/arm32/stubs/mid_stubs.inc"
 

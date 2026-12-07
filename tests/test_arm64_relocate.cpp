@@ -12,7 +12,7 @@
 #    include <span>
 #    include <vector>
 
-#    include <safetyhook-ng/error.hpp>
+#    include <shng/error.hpp>
 
 #    include "arch/arm64/jumps.hpp"
 #    include "arch/arm64/relocate.hpp"

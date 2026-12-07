@@ -1,6 +1,6 @@
 #pragma once
 
-#include <safetyhook-ng/config.hpp>
+#include <shng/config.hpp>
 
 #ifdef SHNG_ARCH_ARM32
 namespace shng::detail::arm32 {

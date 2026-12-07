@@ -10,10 +10,10 @@
 #include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 
-#include <safetyhook-ng/inline_hook.hpp>
-#include <safetyhook-ng/os.hpp>
-#include <safetyhook-ng/policy/default_policies.hpp>
-#include <safetyhook-ng/policy/memory.hpp>
+#include <shng/inline_hook.hpp>
+#include <shng/os.hpp>
+#include <shng/policy/default_policies.hpp>
+#include <shng/policy/memory.hpp>
 
 #include "support/code_buffer.hpp"
 

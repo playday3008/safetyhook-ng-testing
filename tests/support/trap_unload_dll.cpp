@@ -5,8 +5,8 @@
 
 #include <windows.h>
 
-#include <safetyhook-ng/inline_hook.hpp>
-#include <safetyhook-ng/policy/default_policies.hpp>
+#include <shng/inline_hook.hpp>
+#include <shng/policy/default_policies.hpp>
 
 // A DLL that statically links the library, so its win_trap state, and its vectored handler,
 // go away when the host unloads it.

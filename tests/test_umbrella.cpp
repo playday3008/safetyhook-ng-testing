@@ -1,1 +1,1 @@
-#include <safetyhook-ng.hpp>
+#include <shng.hpp>

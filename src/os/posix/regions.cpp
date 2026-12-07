@@ -5,8 +5,8 @@
 #include <algorithm>
 #include <expected>
 
-#include <safetyhook-ng/error.hpp>
-#include <safetyhook-ng/os.hpp>
+#include <shng/error.hpp>
+#include <shng/os.hpp>
 
 namespace shng::detail::regions {
     auto find(std::uintptr_t address) -> std::expected<os::region, error> {

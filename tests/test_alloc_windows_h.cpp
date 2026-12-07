@@ -2,6 +2,6 @@
 // has to stay usable after it.
 #include <windows.h>
 
-#include <safetyhook-ng/policy/alloc.hpp>
+#include <shng/policy/alloc.hpp>
 
 static_assert(shng::alloc::alloc_policy<shng::alloc::nearby>);
