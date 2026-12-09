@@ -704,9 +704,6 @@ namespace {
         /// Whether the handler only counts the exception and leaves it to the handlers after
         /// it.
         std::atomic<bool> pass_on {false};
-        /// Where the handler continues execution with the context otherwise as it is; 0 if it
-        /// does not.
-        std::atomic<std::uintptr_t> resume_at {0};
         /// The exception address of the last breakpoint exception the handler was handed.
         std::atomic<std::uintptr_t> last_address {0};
         /// Access violations the handler was handed, which it always passes on.
@@ -763,10 +760,6 @@ namespace {
                 reinterpret_cast<std::uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
             auto &ip      = ip_of(*ep->ContextRecord);
             using ip_type = std::remove_reference_t<decltype(ip)>;
-            if (const auto to = resume_at.load(); to != 0) {
-                ip = static_cast<ip_type>(to);
-                return EXCEPTION_CONTINUE_EXECUTION;
-            }
             if (const auto planted = planted_at.load(); planted != 0 && address == planted) {
                 // As a debugger would: the instruction back, and the thread onto it.
                 put_code(planted, planted_over.load());
@@ -2475,25 +2468,29 @@ namespace {
 
     /// Raises a breakpoint exception whose record says `address`, as a hand-built record
     /// passed to NtRaiseException; RtlRaiseException would replace the address with its
-    /// caller's. A handler that continues execution at previous::resume_at, which this sets,
-    /// makes it return.
-    SHNG_TEST_NOINLINE void raise_breakpoint_at(std::uintptr_t address) {
-        const auto raise = reinterpret_cast<nt_raise_exception_fn>(
-            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtRaiseException"));
-        REQUIRE(raise != nullptr);
-        CONTEXT       ctx {};
-        volatile bool raised = false;
-        RtlCaptureContext(&ctx);
-        // A handler that continues execution resumes here, from the captured context.
-        if (raised) {
-            return;
-        }
-        raised = true;
-        previous::resume_at.store(ip_of(ctx));
-        EXCEPTION_RECORD rec = {};
+    /// caller's. The exception ends in this function's own handler once the vectored ones
+    /// pass it on.
+    SHNG_TEST_NOINLINE void
+        raise_breakpoint_at(nt_raise_exception_fn raise, std::uintptr_t address) {
+        CONTEXT          ctx {};
+        EXCEPTION_RECORD rec {};
         rec.ExceptionCode    = EXCEPTION_BREAKPOINT;
         rec.ExceptionAddress = reinterpret_cast<void *>(address);
-        static_cast<void>(raise(&rec, &ctx, TRUE));
+        __try {
+            RtlCaptureContext(&ctx);
+#    ifdef SHNG_ARCH_X86
+            // The x86 capture is of the caller's frame, and the dispatcher builds its own
+            // frame below Esp: below this frame, or it lands on live stack.
+            DWORD top = 0;
+            __asm {
+                mov top, esp
+            }
+            ctx.Esp = top;
+#    endif
+            static_cast<void>(raise(&rec, &ctx, TRUE));
+        } __except (GetExceptionCode() == EXCEPTION_BREAKPOINT ? EXCEPTION_EXECUTE_HANDLER
+                                                               : EXCEPTION_CONTINUE_SEARCH) {
+        }
     }
 } // namespace
 
@@ -2557,10 +2554,14 @@ TEST_CASE("a raised breakpoint with an unmapped address reaches a later handler"
     REQUIRE(VirtualFree(page, 0, MEM_RELEASE) != 0);
     const auto unmapped = reinterpret_cast<std::uintptr_t>(page);
 
-    const int before = previous::calls.load();
-    const int faults = previous::faults.load();
-    raise_breakpoint_at(unmapped);
-    previous::resume_at.store(0);
+    const int  before = previous::calls.load();
+    const int  faults = previous::faults.load();
+    const auto raise  = reinterpret_cast<nt_raise_exception_fn>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtRaiseException"));
+    REQUIRE(raise != nullptr);
+    previous::pass_on.store(true);
+    raise_breakpoint_at(raise, unmapped);
+    previous::pass_on.store(false);
     // The library's handler did not read the address. A fault there would be fatal on
     // Windows; under Wine a debugger started for it may let it continue.
     CHECK(previous::faults.load() == faults);
