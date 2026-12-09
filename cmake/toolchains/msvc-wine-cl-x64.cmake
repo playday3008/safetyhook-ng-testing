@@ -1,0 +1,3 @@
+set(CMAKE_SYSTEM_PROCESSOR AMD64)
+set(TOOLCHAIN_ARCH x64)
+include("${CMAKE_CURRENT_LIST_DIR}/msvc-wine-cl.cmake")

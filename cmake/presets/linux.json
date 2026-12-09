@@ -64,9 +64,29 @@
             "inherits": ["linux-x86", "gcc", "host-linux", "base"]
         },
         {
+            "name": "linux-x86-gcc-shared",
+            "displayName": "Linux x86 GCC shared",
+            "inherits": ["linux-x86", "gcc", "shared", "host-linux", "base"]
+        },
+        {
+            "name": "linux-x86-gcc-module",
+            "displayName": "Linux x86 GCC module",
+            "inherits": ["linux-x86", "gcc", "module", "host-linux", "base"]
+        },
+        {
             "name": "linux-x86-clang",
             "displayName": "Linux x86 Clang",
             "inherits": ["linux-x86", "clang", "host-linux", "base"]
+        },
+        {
+            "name": "linux-x86-clang-shared",
+            "displayName": "Linux x86 Clang shared",
+            "inherits": ["linux-x86", "clang", "shared", "host-linux", "base"]
+        },
+        {
+            "name": "linux-x86-clang-module",
+            "displayName": "Linux x86 Clang module",
+            "inherits": ["linux-x86", "clang", "module", "host-linux", "base"]
         },
         {
             "name": "linux-arm64-gcc",
@@ -74,9 +94,24 @@
             "inherits": ["linux-arm64", "gcc", "host-linux", "base"]
         },
         {
+            "name": "linux-arm64-gcc-shared",
+            "displayName": "Linux ARM64 GCC shared",
+            "inherits": ["linux-arm64", "gcc", "shared", "host-linux", "base"]
+        },
+        {
+            "name": "linux-arm64-gcc-module",
+            "displayName": "Linux ARM64 GCC module",
+            "inherits": ["linux-arm64", "gcc", "module", "host-linux", "base"]
+        },
+        {
             "name": "linux-arm64-clang",
             "displayName": "Linux ARM64 Clang",
             "inherits": ["linux-arm64", "clang", "host-linux", "base"]
+        },
+        {
+            "name": "linux-arm64-clang-shared",
+            "displayName": "Linux ARM64 Clang shared",
+            "inherits": ["linux-arm64", "clang", "shared", "host-linux", "base"]
         },
         {
             "name": "linux-arm64-clang-module",
@@ -89,9 +124,29 @@
             "inherits": ["linux-rv64", "gcc", "host-linux", "base"]
         },
         {
+            "name": "linux-rv64-gcc-shared",
+            "displayName": "Linux RV64 GCC shared",
+            "inherits": ["linux-rv64", "gcc", "shared", "host-linux", "base"]
+        },
+        {
+            "name": "linux-rv64-gcc-module",
+            "displayName": "Linux RV64 GCC module",
+            "inherits": ["linux-rv64", "gcc", "module", "host-linux", "base"]
+        },
+        {
             "name": "linux-rv64-clang",
             "displayName": "Linux RV64 Clang",
             "inherits": ["linux-rv64", "clang", "host-linux", "base"]
+        },
+        {
+            "name": "linux-rv64-clang-shared",
+            "displayName": "Linux RV64 Clang shared",
+            "inherits": ["linux-rv64", "clang", "shared", "host-linux", "base"]
+        },
+        {
+            "name": "linux-rv64-clang-module",
+            "displayName": "Linux RV64 Clang module",
+            "inherits": ["linux-rv64", "clang", "module", "host-linux", "base"]
         },
         {
             "name": "linux-arm32-gcc",
@@ -99,9 +154,24 @@
             "inherits": ["linux-arm32", "gcc", "host-linux", "base"]
         },
         {
+            "name": "linux-arm32-gcc-shared",
+            "displayName": "Linux ARM32 GCC shared",
+            "inherits": ["linux-arm32", "gcc", "shared", "host-linux", "base"]
+        },
+        {
+            "name": "linux-arm32-gcc-module",
+            "displayName": "Linux ARM32 GCC module",
+            "inherits": ["linux-arm32", "gcc", "module", "host-linux", "base"]
+        },
+        {
             "name": "linux-arm32-clang",
             "displayName": "Linux ARM32 Clang",
             "inherits": ["linux-arm32", "clang", "host-linux", "base"]
+        },
+        {
+            "name": "linux-arm32-clang-shared",
+            "displayName": "Linux ARM32 Clang shared",
+            "inherits": ["linux-arm32", "clang", "shared", "host-linux", "base"]
         },
         {
             "name": "linux-arm32-clang-module",
@@ -114,9 +184,89 @@
             "inherits": ["gcc", "host-linux", "base"]
         },
         {
+            "name": "linux-x64-musl-gcc-shared",
+            "displayName": "Linux x64 musl GCC shared",
+            "inherits": ["gcc", "shared", "host-linux", "base"]
+        },
+        {
+            "name": "linux-x64-musl-gcc-module",
+            "displayName": "Linux x64 musl GCC module",
+            "inherits": ["gcc", "module", "host-linux", "base"]
+        },
+        {
             "name": "linux-x64-musl-clang",
             "displayName": "Linux x64 musl Clang",
             "inherits": ["clang", "host-linux", "base"]
+        },
+        {
+            "name": "linux-x64-musl-clang-shared",
+            "displayName": "Linux x64 musl Clang shared",
+            "inherits": ["clang", "shared", "host-linux", "base"]
+        },
+        {
+            "name": "linux-x64-musl-clang-module",
+            "displayName": "Linux x64 musl Clang module",
+            "inherits": ["clang", "module", "host-linux", "base"]
+        },
+        {
+            "name": "linux-x86-musl-gcc",
+            "displayName": "Linux x86 musl GCC",
+            "inherits": ["linux-x86", "gcc", "host-linux", "base"]
+        },
+        {
+            "name": "linux-x86-musl-gcc-shared",
+            "displayName": "Linux x86 musl GCC shared",
+            "inherits": ["linux-x86", "gcc", "shared", "host-linux", "base"]
+        },
+        {
+            "name": "linux-x86-musl-gcc-module",
+            "displayName": "Linux x86 musl GCC module",
+            "inherits": ["linux-x86", "gcc", "module", "host-linux", "base"]
+        },
+        {
+            "name": "linux-x86-musl-clang",
+            "displayName": "Linux x86 musl Clang",
+            "inherits": ["linux-x86", "clang", "host-linux", "base"]
+        },
+        {
+            "name": "linux-x86-musl-clang-shared",
+            "displayName": "Linux x86 musl Clang shared",
+            "inherits": ["linux-x86", "clang", "shared", "host-linux", "base"]
+        },
+        {
+            "name": "linux-x86-musl-clang-module",
+            "displayName": "Linux x86 musl Clang module",
+            "inherits": ["linux-x86", "clang", "module", "host-linux", "base"]
+        },
+        {
+            "name": "linux-arm64-musl-gcc",
+            "displayName": "Linux ARM64 musl GCC",
+            "inherits": ["linux-arm64", "gcc", "host-linux", "base"]
+        },
+        {
+            "name": "linux-arm64-musl-gcc-shared",
+            "displayName": "Linux ARM64 musl GCC shared",
+            "inherits": ["linux-arm64", "gcc", "shared", "host-linux", "base"]
+        },
+        {
+            "name": "linux-arm64-musl-gcc-module",
+            "displayName": "Linux ARM64 musl GCC module",
+            "inherits": ["linux-arm64", "gcc", "module", "host-linux", "base"]
+        },
+        {
+            "name": "linux-arm64-musl-clang",
+            "displayName": "Linux ARM64 musl Clang",
+            "inherits": ["linux-arm64", "clang", "host-linux", "base"]
+        },
+        {
+            "name": "linux-arm64-musl-clang-shared",
+            "displayName": "Linux ARM64 musl Clang shared",
+            "inherits": ["linux-arm64", "clang", "shared", "host-linux", "base"]
+        },
+        {
+            "name": "linux-arm64-musl-clang-module",
+            "displayName": "Linux ARM64 musl Clang module",
+            "inherits": ["linux-arm64", "clang", "module", "host-linux", "base"]
         },
         {
             "name": "linux-rv64-musl-gcc",
@@ -124,9 +274,59 @@
             "inherits": ["linux-rv64", "gcc", "host-linux", "base"]
         },
         {
+            "name": "linux-rv64-musl-gcc-shared",
+            "displayName": "Linux RV64 musl GCC shared",
+            "inherits": ["linux-rv64", "gcc", "shared", "host-linux", "base"]
+        },
+        {
+            "name": "linux-rv64-musl-gcc-module",
+            "displayName": "Linux RV64 musl GCC module",
+            "inherits": ["linux-rv64", "gcc", "module", "host-linux", "base"]
+        },
+        {
+            "name": "linux-rv64-musl-clang",
+            "displayName": "Linux RV64 musl Clang",
+            "inherits": ["linux-rv64", "clang", "host-linux", "base"]
+        },
+        {
+            "name": "linux-rv64-musl-clang-shared",
+            "displayName": "Linux RV64 musl Clang shared",
+            "inherits": ["linux-rv64", "clang", "shared", "host-linux", "base"]
+        },
+        {
+            "name": "linux-rv64-musl-clang-module",
+            "displayName": "Linux RV64 musl Clang module",
+            "inherits": ["linux-rv64", "clang", "module", "host-linux", "base"]
+        },
+        {
             "name": "linux-arm32-musl-gcc",
             "displayName": "Linux ARM32 musl GCC",
             "inherits": ["linux-arm32", "gcc", "host-linux", "base"]
+        },
+        {
+            "name": "linux-arm32-musl-gcc-shared",
+            "displayName": "Linux ARM32 musl GCC shared",
+            "inherits": ["linux-arm32", "gcc", "shared", "host-linux", "base"]
+        },
+        {
+            "name": "linux-arm32-musl-gcc-module",
+            "displayName": "Linux ARM32 musl GCC module",
+            "inherits": ["linux-arm32", "gcc", "module", "host-linux", "base"]
+        },
+        {
+            "name": "linux-arm32-musl-clang",
+            "displayName": "Linux ARM32 musl Clang",
+            "inherits": ["linux-arm32", "clang", "host-linux", "base"]
+        },
+        {
+            "name": "linux-arm32-musl-clang-shared",
+            "displayName": "Linux ARM32 musl Clang shared",
+            "inherits": ["linux-arm32", "clang", "shared", "host-linux", "base"]
+        },
+        {
+            "name": "linux-arm32-musl-clang-module",
+            "displayName": "Linux ARM32 musl Clang module",
+            "inherits": ["linux-arm32", "clang", "module", "host-linux", "base"]
         }
     ],
     "buildPresets": [
@@ -144,32 +344,112 @@
         {"name": "linux-x64-clang-module-debug", "configurePreset": "linux-x64-clang-module", "configuration": "Debug"},
         {"name": "linux-x86-gcc-release", "configurePreset": "linux-x86-gcc", "configuration": "Release"},
         {"name": "linux-x86-gcc-debug", "configurePreset": "linux-x86-gcc", "configuration": "Debug"},
+        {"name": "linux-x86-gcc-shared-release", "configurePreset": "linux-x86-gcc-shared", "configuration": "Release"},
+        {"name": "linux-x86-gcc-shared-debug", "configurePreset": "linux-x86-gcc-shared", "configuration": "Debug"},
+        {"name": "linux-x86-gcc-module-release", "configurePreset": "linux-x86-gcc-module", "configuration": "Release"},
+        {"name": "linux-x86-gcc-module-debug", "configurePreset": "linux-x86-gcc-module", "configuration": "Debug"},
         {"name": "linux-x86-clang-release", "configurePreset": "linux-x86-clang", "configuration": "Release"},
         {"name": "linux-x86-clang-debug", "configurePreset": "linux-x86-clang", "configuration": "Debug"},
+        {"name": "linux-x86-clang-shared-release", "configurePreset": "linux-x86-clang-shared", "configuration": "Release"},
+        {"name": "linux-x86-clang-shared-debug", "configurePreset": "linux-x86-clang-shared", "configuration": "Debug"},
+        {"name": "linux-x86-clang-module-release", "configurePreset": "linux-x86-clang-module", "configuration": "Release"},
+        {"name": "linux-x86-clang-module-debug", "configurePreset": "linux-x86-clang-module", "configuration": "Debug"},
         {"name": "linux-arm64-gcc-release", "configurePreset": "linux-arm64-gcc", "configuration": "Release"},
         {"name": "linux-arm64-gcc-debug", "configurePreset": "linux-arm64-gcc", "configuration": "Debug"},
+        {"name": "linux-arm64-gcc-shared-release", "configurePreset": "linux-arm64-gcc-shared", "configuration": "Release"},
+        {"name": "linux-arm64-gcc-shared-debug", "configurePreset": "linux-arm64-gcc-shared", "configuration": "Debug"},
+        {"name": "linux-arm64-gcc-module-release", "configurePreset": "linux-arm64-gcc-module", "configuration": "Release"},
+        {"name": "linux-arm64-gcc-module-debug", "configurePreset": "linux-arm64-gcc-module", "configuration": "Debug"},
         {"name": "linux-arm64-clang-release", "configurePreset": "linux-arm64-clang", "configuration": "Release"},
         {"name": "linux-arm64-clang-debug", "configurePreset": "linux-arm64-clang", "configuration": "Debug"},
+        {"name": "linux-arm64-clang-shared-release", "configurePreset": "linux-arm64-clang-shared", "configuration": "Release"},
+        {"name": "linux-arm64-clang-shared-debug", "configurePreset": "linux-arm64-clang-shared", "configuration": "Debug"},
         {"name": "linux-arm64-clang-module-release", "configurePreset": "linux-arm64-clang-module", "configuration": "Release"},
         {"name": "linux-arm64-clang-module-debug", "configurePreset": "linux-arm64-clang-module", "configuration": "Debug"},
         {"name": "linux-rv64-gcc-release", "configurePreset": "linux-rv64-gcc", "configuration": "Release"},
         {"name": "linux-rv64-gcc-debug", "configurePreset": "linux-rv64-gcc", "configuration": "Debug"},
+        {"name": "linux-rv64-gcc-shared-release", "configurePreset": "linux-rv64-gcc-shared", "configuration": "Release"},
+        {"name": "linux-rv64-gcc-shared-debug", "configurePreset": "linux-rv64-gcc-shared", "configuration": "Debug"},
+        {"name": "linux-rv64-gcc-module-release", "configurePreset": "linux-rv64-gcc-module", "configuration": "Release"},
+        {"name": "linux-rv64-gcc-module-debug", "configurePreset": "linux-rv64-gcc-module", "configuration": "Debug"},
         {"name": "linux-rv64-clang-release", "configurePreset": "linux-rv64-clang", "configuration": "Release"},
         {"name": "linux-rv64-clang-debug", "configurePreset": "linux-rv64-clang", "configuration": "Debug"},
+        {"name": "linux-rv64-clang-shared-release", "configurePreset": "linux-rv64-clang-shared", "configuration": "Release"},
+        {"name": "linux-rv64-clang-shared-debug", "configurePreset": "linux-rv64-clang-shared", "configuration": "Debug"},
+        {"name": "linux-rv64-clang-module-release", "configurePreset": "linux-rv64-clang-module", "configuration": "Release"},
+        {"name": "linux-rv64-clang-module-debug", "configurePreset": "linux-rv64-clang-module", "configuration": "Debug"},
         {"name": "linux-arm32-gcc-release", "configurePreset": "linux-arm32-gcc", "configuration": "Release"},
         {"name": "linux-arm32-gcc-debug", "configurePreset": "linux-arm32-gcc", "configuration": "Debug"},
+        {"name": "linux-arm32-gcc-shared-release", "configurePreset": "linux-arm32-gcc-shared", "configuration": "Release"},
+        {"name": "linux-arm32-gcc-shared-debug", "configurePreset": "linux-arm32-gcc-shared", "configuration": "Debug"},
+        {"name": "linux-arm32-gcc-module-release", "configurePreset": "linux-arm32-gcc-module", "configuration": "Release"},
+        {"name": "linux-arm32-gcc-module-debug", "configurePreset": "linux-arm32-gcc-module", "configuration": "Debug"},
         {"name": "linux-arm32-clang-release", "configurePreset": "linux-arm32-clang", "configuration": "Release"},
         {"name": "linux-arm32-clang-debug", "configurePreset": "linux-arm32-clang", "configuration": "Debug"},
+        {"name": "linux-arm32-clang-shared-release", "configurePreset": "linux-arm32-clang-shared", "configuration": "Release"},
+        {"name": "linux-arm32-clang-shared-debug", "configurePreset": "linux-arm32-clang-shared", "configuration": "Debug"},
         {"name": "linux-arm32-clang-module-release", "configurePreset": "linux-arm32-clang-module", "configuration": "Release"},
         {"name": "linux-arm32-clang-module-debug", "configurePreset": "linux-arm32-clang-module", "configuration": "Debug"},
         {"name": "linux-x64-musl-gcc-release", "configurePreset": "linux-x64-musl-gcc", "configuration": "Release"},
         {"name": "linux-x64-musl-gcc-debug", "configurePreset": "linux-x64-musl-gcc", "configuration": "Debug"},
+        {"name": "linux-x64-musl-gcc-shared-release", "configurePreset": "linux-x64-musl-gcc-shared", "configuration": "Release"},
+        {"name": "linux-x64-musl-gcc-shared-debug", "configurePreset": "linux-x64-musl-gcc-shared", "configuration": "Debug"},
+        {"name": "linux-x64-musl-gcc-module-release", "configurePreset": "linux-x64-musl-gcc-module", "configuration": "Release"},
+        {"name": "linux-x64-musl-gcc-module-debug", "configurePreset": "linux-x64-musl-gcc-module", "configuration": "Debug"},
         {"name": "linux-x64-musl-clang-release", "configurePreset": "linux-x64-musl-clang", "configuration": "Release"},
         {"name": "linux-x64-musl-clang-debug", "configurePreset": "linux-x64-musl-clang", "configuration": "Debug"},
+        {"name": "linux-x64-musl-clang-shared-release", "configurePreset": "linux-x64-musl-clang-shared", "configuration": "Release"},
+        {"name": "linux-x64-musl-clang-shared-debug", "configurePreset": "linux-x64-musl-clang-shared", "configuration": "Debug"},
+        {"name": "linux-x64-musl-clang-module-release", "configurePreset": "linux-x64-musl-clang-module", "configuration": "Release"},
+        {"name": "linux-x64-musl-clang-module-debug", "configurePreset": "linux-x64-musl-clang-module", "configuration": "Debug"},
+        {"name": "linux-x86-musl-gcc-release", "configurePreset": "linux-x86-musl-gcc", "configuration": "Release"},
+        {"name": "linux-x86-musl-gcc-debug", "configurePreset": "linux-x86-musl-gcc", "configuration": "Debug"},
+        {"name": "linux-x86-musl-gcc-shared-release", "configurePreset": "linux-x86-musl-gcc-shared", "configuration": "Release"},
+        {"name": "linux-x86-musl-gcc-shared-debug", "configurePreset": "linux-x86-musl-gcc-shared", "configuration": "Debug"},
+        {"name": "linux-x86-musl-gcc-module-release", "configurePreset": "linux-x86-musl-gcc-module", "configuration": "Release"},
+        {"name": "linux-x86-musl-gcc-module-debug", "configurePreset": "linux-x86-musl-gcc-module", "configuration": "Debug"},
+        {"name": "linux-x86-musl-clang-release", "configurePreset": "linux-x86-musl-clang", "configuration": "Release"},
+        {"name": "linux-x86-musl-clang-debug", "configurePreset": "linux-x86-musl-clang", "configuration": "Debug"},
+        {"name": "linux-x86-musl-clang-shared-release", "configurePreset": "linux-x86-musl-clang-shared", "configuration": "Release"},
+        {"name": "linux-x86-musl-clang-shared-debug", "configurePreset": "linux-x86-musl-clang-shared", "configuration": "Debug"},
+        {"name": "linux-x86-musl-clang-module-release", "configurePreset": "linux-x86-musl-clang-module", "configuration": "Release"},
+        {"name": "linux-x86-musl-clang-module-debug", "configurePreset": "linux-x86-musl-clang-module", "configuration": "Debug"},
+        {"name": "linux-arm64-musl-gcc-release", "configurePreset": "linux-arm64-musl-gcc", "configuration": "Release"},
+        {"name": "linux-arm64-musl-gcc-debug", "configurePreset": "linux-arm64-musl-gcc", "configuration": "Debug"},
+        {"name": "linux-arm64-musl-gcc-shared-release", "configurePreset": "linux-arm64-musl-gcc-shared", "configuration": "Release"},
+        {"name": "linux-arm64-musl-gcc-shared-debug", "configurePreset": "linux-arm64-musl-gcc-shared", "configuration": "Debug"},
+        {"name": "linux-arm64-musl-gcc-module-release", "configurePreset": "linux-arm64-musl-gcc-module", "configuration": "Release"},
+        {"name": "linux-arm64-musl-gcc-module-debug", "configurePreset": "linux-arm64-musl-gcc-module", "configuration": "Debug"},
+        {"name": "linux-arm64-musl-clang-release", "configurePreset": "linux-arm64-musl-clang", "configuration": "Release"},
+        {"name": "linux-arm64-musl-clang-debug", "configurePreset": "linux-arm64-musl-clang", "configuration": "Debug"},
+        {"name": "linux-arm64-musl-clang-shared-release", "configurePreset": "linux-arm64-musl-clang-shared", "configuration": "Release"},
+        {"name": "linux-arm64-musl-clang-shared-debug", "configurePreset": "linux-arm64-musl-clang-shared", "configuration": "Debug"},
+        {"name": "linux-arm64-musl-clang-module-release", "configurePreset": "linux-arm64-musl-clang-module", "configuration": "Release"},
+        {"name": "linux-arm64-musl-clang-module-debug", "configurePreset": "linux-arm64-musl-clang-module", "configuration": "Debug"},
         {"name": "linux-rv64-musl-gcc-release", "configurePreset": "linux-rv64-musl-gcc", "configuration": "Release"},
         {"name": "linux-rv64-musl-gcc-debug", "configurePreset": "linux-rv64-musl-gcc", "configuration": "Debug"},
+        {"name": "linux-rv64-musl-gcc-shared-release", "configurePreset": "linux-rv64-musl-gcc-shared", "configuration": "Release"},
+        {"name": "linux-rv64-musl-gcc-shared-debug", "configurePreset": "linux-rv64-musl-gcc-shared", "configuration": "Debug"},
+        {"name": "linux-rv64-musl-gcc-module-release", "configurePreset": "linux-rv64-musl-gcc-module", "configuration": "Release"},
+        {"name": "linux-rv64-musl-gcc-module-debug", "configurePreset": "linux-rv64-musl-gcc-module", "configuration": "Debug"},
+        {"name": "linux-rv64-musl-clang-release", "configurePreset": "linux-rv64-musl-clang", "configuration": "Release"},
+        {"name": "linux-rv64-musl-clang-debug", "configurePreset": "linux-rv64-musl-clang", "configuration": "Debug"},
+        {"name": "linux-rv64-musl-clang-shared-release", "configurePreset": "linux-rv64-musl-clang-shared", "configuration": "Release"},
+        {"name": "linux-rv64-musl-clang-shared-debug", "configurePreset": "linux-rv64-musl-clang-shared", "configuration": "Debug"},
+        {"name": "linux-rv64-musl-clang-module-release", "configurePreset": "linux-rv64-musl-clang-module", "configuration": "Release"},
+        {"name": "linux-rv64-musl-clang-module-debug", "configurePreset": "linux-rv64-musl-clang-module", "configuration": "Debug"},
         {"name": "linux-arm32-musl-gcc-release", "configurePreset": "linux-arm32-musl-gcc", "configuration": "Release"},
-        {"name": "linux-arm32-musl-gcc-debug", "configurePreset": "linux-arm32-musl-gcc", "configuration": "Debug"}
+        {"name": "linux-arm32-musl-gcc-debug", "configurePreset": "linux-arm32-musl-gcc", "configuration": "Debug"},
+        {"name": "linux-arm32-musl-gcc-shared-release", "configurePreset": "linux-arm32-musl-gcc-shared", "configuration": "Release"},
+        {"name": "linux-arm32-musl-gcc-shared-debug", "configurePreset": "linux-arm32-musl-gcc-shared", "configuration": "Debug"},
+        {"name": "linux-arm32-musl-gcc-module-release", "configurePreset": "linux-arm32-musl-gcc-module", "configuration": "Release"},
+        {"name": "linux-arm32-musl-gcc-module-debug", "configurePreset": "linux-arm32-musl-gcc-module", "configuration": "Debug"},
+        {"name": "linux-arm32-musl-clang-release", "configurePreset": "linux-arm32-musl-clang", "configuration": "Release"},
+        {"name": "linux-arm32-musl-clang-debug", "configurePreset": "linux-arm32-musl-clang", "configuration": "Debug"},
+        {"name": "linux-arm32-musl-clang-shared-release", "configurePreset": "linux-arm32-musl-clang-shared", "configuration": "Release"},
+        {"name": "linux-arm32-musl-clang-shared-debug", "configurePreset": "linux-arm32-musl-clang-shared", "configuration": "Debug"},
+        {"name": "linux-arm32-musl-clang-module-release", "configurePreset": "linux-arm32-musl-clang-module", "configuration": "Release"},
+        {"name": "linux-arm32-musl-clang-module-debug", "configurePreset": "linux-arm32-musl-clang-module", "configuration": "Debug"}
     ],
     "testPresets": [
         {"name": "linux-x64-gcc-release", "inherits": ["test"], "configurePreset": "linux-x64-gcc", "configuration": "Release"},
@@ -186,31 +466,111 @@
         {"name": "linux-x64-clang-module-debug", "inherits": ["test"], "configurePreset": "linux-x64-clang-module", "configuration": "Debug"},
         {"name": "linux-x86-gcc-release", "inherits": ["test"], "configurePreset": "linux-x86-gcc", "configuration": "Release"},
         {"name": "linux-x86-gcc-debug", "inherits": ["test"], "configurePreset": "linux-x86-gcc", "configuration": "Debug"},
+        {"name": "linux-x86-gcc-shared-release", "inherits": ["test"], "configurePreset": "linux-x86-gcc-shared", "configuration": "Release"},
+        {"name": "linux-x86-gcc-shared-debug", "inherits": ["test"], "configurePreset": "linux-x86-gcc-shared", "configuration": "Debug"},
+        {"name": "linux-x86-gcc-module-release", "inherits": ["test"], "configurePreset": "linux-x86-gcc-module", "configuration": "Release"},
+        {"name": "linux-x86-gcc-module-debug", "inherits": ["test"], "configurePreset": "linux-x86-gcc-module", "configuration": "Debug"},
         {"name": "linux-x86-clang-release", "inherits": ["test"], "configurePreset": "linux-x86-clang", "configuration": "Release"},
         {"name": "linux-x86-clang-debug", "inherits": ["test"], "configurePreset": "linux-x86-clang", "configuration": "Debug"},
+        {"name": "linux-x86-clang-shared-release", "inherits": ["test"], "configurePreset": "linux-x86-clang-shared", "configuration": "Release"},
+        {"name": "linux-x86-clang-shared-debug", "inherits": ["test"], "configurePreset": "linux-x86-clang-shared", "configuration": "Debug"},
+        {"name": "linux-x86-clang-module-release", "inherits": ["test"], "configurePreset": "linux-x86-clang-module", "configuration": "Release"},
+        {"name": "linux-x86-clang-module-debug", "inherits": ["test"], "configurePreset": "linux-x86-clang-module", "configuration": "Debug"},
         {"name": "linux-arm64-gcc-release", "inherits": ["test"], "configurePreset": "linux-arm64-gcc", "configuration": "Release"},
         {"name": "linux-arm64-gcc-debug", "inherits": ["test"], "configurePreset": "linux-arm64-gcc", "configuration": "Debug"},
+        {"name": "linux-arm64-gcc-shared-release", "inherits": ["test"], "configurePreset": "linux-arm64-gcc-shared", "configuration": "Release"},
+        {"name": "linux-arm64-gcc-shared-debug", "inherits": ["test"], "configurePreset": "linux-arm64-gcc-shared", "configuration": "Debug"},
+        {"name": "linux-arm64-gcc-module-release", "inherits": ["test"], "configurePreset": "linux-arm64-gcc-module", "configuration": "Release"},
+        {"name": "linux-arm64-gcc-module-debug", "inherits": ["test"], "configurePreset": "linux-arm64-gcc-module", "configuration": "Debug"},
         {"name": "linux-arm64-clang-release", "inherits": ["test"], "configurePreset": "linux-arm64-clang", "configuration": "Release"},
         {"name": "linux-arm64-clang-debug", "inherits": ["test"], "configurePreset": "linux-arm64-clang", "configuration": "Debug"},
+        {"name": "linux-arm64-clang-shared-release", "inherits": ["test"], "configurePreset": "linux-arm64-clang-shared", "configuration": "Release"},
+        {"name": "linux-arm64-clang-shared-debug", "inherits": ["test"], "configurePreset": "linux-arm64-clang-shared", "configuration": "Debug"},
         {"name": "linux-arm64-clang-module-release", "inherits": ["test"], "configurePreset": "linux-arm64-clang-module", "configuration": "Release"},
         {"name": "linux-arm64-clang-module-debug", "inherits": ["test"], "configurePreset": "linux-arm64-clang-module", "configuration": "Debug"},
         {"name": "linux-rv64-gcc-release", "inherits": ["test"], "configurePreset": "linux-rv64-gcc", "configuration": "Release"},
         {"name": "linux-rv64-gcc-debug", "inherits": ["test"], "configurePreset": "linux-rv64-gcc", "configuration": "Debug"},
+        {"name": "linux-rv64-gcc-shared-release", "inherits": ["test"], "configurePreset": "linux-rv64-gcc-shared", "configuration": "Release"},
+        {"name": "linux-rv64-gcc-shared-debug", "inherits": ["test"], "configurePreset": "linux-rv64-gcc-shared", "configuration": "Debug"},
+        {"name": "linux-rv64-gcc-module-release", "inherits": ["test"], "configurePreset": "linux-rv64-gcc-module", "configuration": "Release"},
+        {"name": "linux-rv64-gcc-module-debug", "inherits": ["test"], "configurePreset": "linux-rv64-gcc-module", "configuration": "Debug"},
         {"name": "linux-rv64-clang-release", "inherits": ["test"], "configurePreset": "linux-rv64-clang", "configuration": "Release"},
         {"name": "linux-rv64-clang-debug", "inherits": ["test"], "configurePreset": "linux-rv64-clang", "configuration": "Debug"},
+        {"name": "linux-rv64-clang-shared-release", "inherits": ["test"], "configurePreset": "linux-rv64-clang-shared", "configuration": "Release"},
+        {"name": "linux-rv64-clang-shared-debug", "inherits": ["test"], "configurePreset": "linux-rv64-clang-shared", "configuration": "Debug"},
+        {"name": "linux-rv64-clang-module-release", "inherits": ["test"], "configurePreset": "linux-rv64-clang-module", "configuration": "Release"},
+        {"name": "linux-rv64-clang-module-debug", "inherits": ["test"], "configurePreset": "linux-rv64-clang-module", "configuration": "Debug"},
         {"name": "linux-arm32-gcc-release", "inherits": ["test"], "configurePreset": "linux-arm32-gcc", "configuration": "Release"},
         {"name": "linux-arm32-gcc-debug", "inherits": ["test"], "configurePreset": "linux-arm32-gcc", "configuration": "Debug"},
+        {"name": "linux-arm32-gcc-shared-release", "inherits": ["test"], "configurePreset": "linux-arm32-gcc-shared", "configuration": "Release"},
+        {"name": "linux-arm32-gcc-shared-debug", "inherits": ["test"], "configurePreset": "linux-arm32-gcc-shared", "configuration": "Debug"},
+        {"name": "linux-arm32-gcc-module-release", "inherits": ["test"], "configurePreset": "linux-arm32-gcc-module", "configuration": "Release"},
+        {"name": "linux-arm32-gcc-module-debug", "inherits": ["test"], "configurePreset": "linux-arm32-gcc-module", "configuration": "Debug"},
         {"name": "linux-arm32-clang-release", "inherits": ["test"], "configurePreset": "linux-arm32-clang", "configuration": "Release"},
         {"name": "linux-arm32-clang-debug", "inherits": ["test"], "configurePreset": "linux-arm32-clang", "configuration": "Debug"},
+        {"name": "linux-arm32-clang-shared-release", "inherits": ["test"], "configurePreset": "linux-arm32-clang-shared", "configuration": "Release"},
+        {"name": "linux-arm32-clang-shared-debug", "inherits": ["test"], "configurePreset": "linux-arm32-clang-shared", "configuration": "Debug"},
         {"name": "linux-arm32-clang-module-release", "inherits": ["test"], "configurePreset": "linux-arm32-clang-module", "configuration": "Release"},
         {"name": "linux-arm32-clang-module-debug", "inherits": ["test"], "configurePreset": "linux-arm32-clang-module", "configuration": "Debug"},
         {"name": "linux-x64-musl-gcc-release", "inherits": ["test"], "configurePreset": "linux-x64-musl-gcc", "configuration": "Release"},
         {"name": "linux-x64-musl-gcc-debug", "inherits": ["test"], "configurePreset": "linux-x64-musl-gcc", "configuration": "Debug"},
+        {"name": "linux-x64-musl-gcc-shared-release", "inherits": ["test"], "configurePreset": "linux-x64-musl-gcc-shared", "configuration": "Release"},
+        {"name": "linux-x64-musl-gcc-shared-debug", "inherits": ["test"], "configurePreset": "linux-x64-musl-gcc-shared", "configuration": "Debug"},
+        {"name": "linux-x64-musl-gcc-module-release", "inherits": ["test"], "configurePreset": "linux-x64-musl-gcc-module", "configuration": "Release"},
+        {"name": "linux-x64-musl-gcc-module-debug", "inherits": ["test"], "configurePreset": "linux-x64-musl-gcc-module", "configuration": "Debug"},
         {"name": "linux-x64-musl-clang-release", "inherits": ["test"], "configurePreset": "linux-x64-musl-clang", "configuration": "Release"},
         {"name": "linux-x64-musl-clang-debug", "inherits": ["test"], "configurePreset": "linux-x64-musl-clang", "configuration": "Debug"},
+        {"name": "linux-x64-musl-clang-shared-release", "inherits": ["test"], "configurePreset": "linux-x64-musl-clang-shared", "configuration": "Release"},
+        {"name": "linux-x64-musl-clang-shared-debug", "inherits": ["test"], "configurePreset": "linux-x64-musl-clang-shared", "configuration": "Debug"},
+        {"name": "linux-x64-musl-clang-module-release", "inherits": ["test"], "configurePreset": "linux-x64-musl-clang-module", "configuration": "Release"},
+        {"name": "linux-x64-musl-clang-module-debug", "inherits": ["test"], "configurePreset": "linux-x64-musl-clang-module", "configuration": "Debug"},
+        {"name": "linux-x86-musl-gcc-release", "inherits": ["test"], "configurePreset": "linux-x86-musl-gcc", "configuration": "Release"},
+        {"name": "linux-x86-musl-gcc-debug", "inherits": ["test"], "configurePreset": "linux-x86-musl-gcc", "configuration": "Debug"},
+        {"name": "linux-x86-musl-gcc-shared-release", "inherits": ["test"], "configurePreset": "linux-x86-musl-gcc-shared", "configuration": "Release"},
+        {"name": "linux-x86-musl-gcc-shared-debug", "inherits": ["test"], "configurePreset": "linux-x86-musl-gcc-shared", "configuration": "Debug"},
+        {"name": "linux-x86-musl-gcc-module-release", "inherits": ["test"], "configurePreset": "linux-x86-musl-gcc-module", "configuration": "Release"},
+        {"name": "linux-x86-musl-gcc-module-debug", "inherits": ["test"], "configurePreset": "linux-x86-musl-gcc-module", "configuration": "Debug"},
+        {"name": "linux-x86-musl-clang-release", "inherits": ["test"], "configurePreset": "linux-x86-musl-clang", "configuration": "Release"},
+        {"name": "linux-x86-musl-clang-debug", "inherits": ["test"], "configurePreset": "linux-x86-musl-clang", "configuration": "Debug"},
+        {"name": "linux-x86-musl-clang-shared-release", "inherits": ["test"], "configurePreset": "linux-x86-musl-clang-shared", "configuration": "Release"},
+        {"name": "linux-x86-musl-clang-shared-debug", "inherits": ["test"], "configurePreset": "linux-x86-musl-clang-shared", "configuration": "Debug"},
+        {"name": "linux-x86-musl-clang-module-release", "inherits": ["test"], "configurePreset": "linux-x86-musl-clang-module", "configuration": "Release"},
+        {"name": "linux-x86-musl-clang-module-debug", "inherits": ["test"], "configurePreset": "linux-x86-musl-clang-module", "configuration": "Debug"},
+        {"name": "linux-arm64-musl-gcc-release", "inherits": ["test"], "configurePreset": "linux-arm64-musl-gcc", "configuration": "Release"},
+        {"name": "linux-arm64-musl-gcc-debug", "inherits": ["test"], "configurePreset": "linux-arm64-musl-gcc", "configuration": "Debug"},
+        {"name": "linux-arm64-musl-gcc-shared-release", "inherits": ["test"], "configurePreset": "linux-arm64-musl-gcc-shared", "configuration": "Release"},
+        {"name": "linux-arm64-musl-gcc-shared-debug", "inherits": ["test"], "configurePreset": "linux-arm64-musl-gcc-shared", "configuration": "Debug"},
+        {"name": "linux-arm64-musl-gcc-module-release", "inherits": ["test"], "configurePreset": "linux-arm64-musl-gcc-module", "configuration": "Release"},
+        {"name": "linux-arm64-musl-gcc-module-debug", "inherits": ["test"], "configurePreset": "linux-arm64-musl-gcc-module", "configuration": "Debug"},
+        {"name": "linux-arm64-musl-clang-release", "inherits": ["test"], "configurePreset": "linux-arm64-musl-clang", "configuration": "Release"},
+        {"name": "linux-arm64-musl-clang-debug", "inherits": ["test"], "configurePreset": "linux-arm64-musl-clang", "configuration": "Debug"},
+        {"name": "linux-arm64-musl-clang-shared-release", "inherits": ["test"], "configurePreset": "linux-arm64-musl-clang-shared", "configuration": "Release"},
+        {"name": "linux-arm64-musl-clang-shared-debug", "inherits": ["test"], "configurePreset": "linux-arm64-musl-clang-shared", "configuration": "Debug"},
+        {"name": "linux-arm64-musl-clang-module-release", "inherits": ["test"], "configurePreset": "linux-arm64-musl-clang-module", "configuration": "Release"},
+        {"name": "linux-arm64-musl-clang-module-debug", "inherits": ["test"], "configurePreset": "linux-arm64-musl-clang-module", "configuration": "Debug"},
         {"name": "linux-rv64-musl-gcc-release", "inherits": ["test"], "configurePreset": "linux-rv64-musl-gcc", "configuration": "Release"},
         {"name": "linux-rv64-musl-gcc-debug", "inherits": ["test"], "configurePreset": "linux-rv64-musl-gcc", "configuration": "Debug"},
+        {"name": "linux-rv64-musl-gcc-shared-release", "inherits": ["test"], "configurePreset": "linux-rv64-musl-gcc-shared", "configuration": "Release"},
+        {"name": "linux-rv64-musl-gcc-shared-debug", "inherits": ["test"], "configurePreset": "linux-rv64-musl-gcc-shared", "configuration": "Debug"},
+        {"name": "linux-rv64-musl-gcc-module-release", "inherits": ["test"], "configurePreset": "linux-rv64-musl-gcc-module", "configuration": "Release"},
+        {"name": "linux-rv64-musl-gcc-module-debug", "inherits": ["test"], "configurePreset": "linux-rv64-musl-gcc-module", "configuration": "Debug"},
+        {"name": "linux-rv64-musl-clang-release", "inherits": ["test"], "configurePreset": "linux-rv64-musl-clang", "configuration": "Release"},
+        {"name": "linux-rv64-musl-clang-debug", "inherits": ["test"], "configurePreset": "linux-rv64-musl-clang", "configuration": "Debug"},
+        {"name": "linux-rv64-musl-clang-shared-release", "inherits": ["test"], "configurePreset": "linux-rv64-musl-clang-shared", "configuration": "Release"},
+        {"name": "linux-rv64-musl-clang-shared-debug", "inherits": ["test"], "configurePreset": "linux-rv64-musl-clang-shared", "configuration": "Debug"},
+        {"name": "linux-rv64-musl-clang-module-release", "inherits": ["test"], "configurePreset": "linux-rv64-musl-clang-module", "configuration": "Release"},
+        {"name": "linux-rv64-musl-clang-module-debug", "inherits": ["test"], "configurePreset": "linux-rv64-musl-clang-module", "configuration": "Debug"},
         {"name": "linux-arm32-musl-gcc-release", "inherits": ["test"], "configurePreset": "linux-arm32-musl-gcc", "configuration": "Release"},
-        {"name": "linux-arm32-musl-gcc-debug", "inherits": ["test"], "configurePreset": "linux-arm32-musl-gcc", "configuration": "Debug"}
+        {"name": "linux-arm32-musl-gcc-debug", "inherits": ["test"], "configurePreset": "linux-arm32-musl-gcc", "configuration": "Debug"},
+        {"name": "linux-arm32-musl-gcc-shared-release", "inherits": ["test"], "configurePreset": "linux-arm32-musl-gcc-shared", "configuration": "Release"},
+        {"name": "linux-arm32-musl-gcc-shared-debug", "inherits": ["test"], "configurePreset": "linux-arm32-musl-gcc-shared", "configuration": "Debug"},
+        {"name": "linux-arm32-musl-gcc-module-release", "inherits": ["test"], "configurePreset": "linux-arm32-musl-gcc-module", "configuration": "Release"},
+        {"name": "linux-arm32-musl-gcc-module-debug", "inherits": ["test"], "configurePreset": "linux-arm32-musl-gcc-module", "configuration": "Debug"},
+        {"name": "linux-arm32-musl-clang-release", "inherits": ["test"], "configurePreset": "linux-arm32-musl-clang", "configuration": "Release"},
+        {"name": "linux-arm32-musl-clang-debug", "inherits": ["test"], "configurePreset": "linux-arm32-musl-clang", "configuration": "Debug"},
+        {"name": "linux-arm32-musl-clang-shared-release", "inherits": ["test"], "configurePreset": "linux-arm32-musl-clang-shared", "configuration": "Release"},
+        {"name": "linux-arm32-musl-clang-shared-debug", "inherits": ["test"], "configurePreset": "linux-arm32-musl-clang-shared", "configuration": "Debug"},
+        {"name": "linux-arm32-musl-clang-module-release", "inherits": ["test"], "configurePreset": "linux-arm32-musl-clang-module", "configuration": "Release"},
+        {"name": "linux-arm32-musl-clang-module-debug", "inherits": ["test"], "configurePreset": "linux-arm32-musl-clang-module", "configuration": "Debug"}
     ]
 }

@@ -18,6 +18,21 @@
             "toolchainFile": "${sourceDir}/cmake/toolchains/msvc-wine-clang-cl-arm64.cmake"
         },
         {
+            "name": "toolchain-wine-x64-msvc",
+            "hidden": true,
+            "toolchainFile": "${sourceDir}/cmake/toolchains/msvc-wine-cl-x64.cmake"
+        },
+        {
+            "name": "toolchain-wine-x86-msvc",
+            "hidden": true,
+            "toolchainFile": "${sourceDir}/cmake/toolchains/msvc-wine-cl-x86.cmake"
+        },
+        {
+            "name": "toolchain-wine-arm64-msvc",
+            "hidden": true,
+            "toolchainFile": "${sourceDir}/cmake/toolchains/msvc-wine-cl-arm64.cmake"
+        },
+        {
             "name": "wine-x64-clang-cl",
             "displayName": "Wine x64 clang-cl",
             "inherits": ["toolchain-wine-x64-clang-cl", "host-linux", "base"]
@@ -28,15 +43,74 @@
             "inherits": ["toolchain-wine-x64-clang-cl", "shared", "host-linux", "base"]
         },
         {
+            "name": "wine-x64-msvc",
+            "displayName": "Wine x64 MSVC",
+            "inherits": ["toolchain-wine-x64-msvc", "host-linux", "base"]
+        },
+        {
+            "name": "wine-x64-msvc-shared",
+            "displayName": "Wine x64 MSVC shared",
+            "inherits": ["toolchain-wine-x64-msvc", "shared", "host-linux", "base"]
+        },
+        {
+            "name": "wine-x64-msvc-module",
+            "displayName": "Wine x64 MSVC module",
+            "inherits": ["toolchain-wine-x64-msvc", "module", "host-linux", "base"]
+        },
+        {
             "name": "wine-x86-clang-cl",
             "displayName": "Wine x86 clang-cl",
             "inherits": ["toolchain-wine-x86-clang-cl", "host-linux", "base"]
+        },
+        {
+            "name": "wine-x86-clang-cl-shared",
+            "displayName": "Wine x86 clang-cl shared",
+            "inherits": ["toolchain-wine-x86-clang-cl", "shared", "host-linux", "base"]
+        },
+        {
+            "name": "wine-x86-msvc",
+            "displayName": "Wine x86 MSVC",
+            "inherits": ["toolchain-wine-x86-msvc", "host-linux", "base"]
+        },
+        {
+            "name": "wine-x86-msvc-shared",
+            "displayName": "Wine x86 MSVC shared",
+            "inherits": ["toolchain-wine-x86-msvc", "shared", "host-linux", "base"]
+        },
+        {
+            "name": "wine-x86-msvc-module",
+            "displayName": "Wine x86 MSVC module",
+            "inherits": ["toolchain-wine-x86-msvc", "module", "host-linux", "base"]
         },
         {
             "name": "wine-arm64-clang-cl",
             "displayName": "Wine ARM64 clang-cl",
             "description": "Cross-builds Windows ARM64. wine on an x86 host cannot run ARM64 binaries, so there is no runnable test preset.",
             "inherits": ["toolchain-wine-arm64-clang-cl", "host-linux", "base"]
+        },
+        {
+            "name": "wine-arm64-clang-cl-shared",
+            "displayName": "Wine ARM64 clang-cl shared",
+            "description": "Cross-builds Windows ARM64. wine on an x86 host cannot run ARM64 binaries, so there is no runnable test preset.",
+            "inherits": ["toolchain-wine-arm64-clang-cl", "shared", "host-linux", "base"]
+        },
+        {
+            "name": "wine-arm64-msvc",
+            "displayName": "Wine ARM64 MSVC",
+            "description": "Cross-builds Windows ARM64. wine on an x86 host cannot run ARM64 binaries, so there is no runnable test preset.",
+            "inherits": ["toolchain-wine-arm64-msvc", "host-linux", "base"]
+        },
+        {
+            "name": "wine-arm64-msvc-shared",
+            "displayName": "Wine ARM64 MSVC shared",
+            "description": "Cross-builds Windows ARM64. wine on an x86 host cannot run ARM64 binaries, so there is no runnable test preset.",
+            "inherits": ["toolchain-wine-arm64-msvc", "shared", "host-linux", "base"]
+        },
+        {
+            "name": "wine-arm64-msvc-module",
+            "displayName": "Wine ARM64 MSVC module",
+            "description": "Cross-builds Windows ARM64. wine on an x86 host cannot run ARM64 binaries, so there is no runnable test preset.",
+            "inherits": ["toolchain-wine-arm64-msvc", "module", "host-linux", "base"]
         }
     ],
     "buildPresets": [
@@ -44,19 +118,63 @@
         {"name": "wine-x64-clang-cl-debug", "configurePreset": "wine-x64-clang-cl", "configuration": "Debug"},
         {"name": "wine-x64-clang-cl-shared-release", "configurePreset": "wine-x64-clang-cl-shared", "configuration": "Release"},
         {"name": "wine-x64-clang-cl-shared-debug", "configurePreset": "wine-x64-clang-cl-shared", "configuration": "Debug"},
+        {"name": "wine-x64-msvc-release", "configurePreset": "wine-x64-msvc", "configuration": "Release"},
+        {"name": "wine-x64-msvc-debug", "configurePreset": "wine-x64-msvc", "configuration": "Debug"},
+        {"name": "wine-x64-msvc-shared-release", "configurePreset": "wine-x64-msvc-shared", "configuration": "Release"},
+        {"name": "wine-x64-msvc-shared-debug", "configurePreset": "wine-x64-msvc-shared", "configuration": "Debug"},
+        {"name": "wine-x64-msvc-module-release", "configurePreset": "wine-x64-msvc-module", "configuration": "Release"},
+        {"name": "wine-x64-msvc-module-debug", "configurePreset": "wine-x64-msvc-module", "configuration": "Debug"},
         {"name": "wine-x86-clang-cl-release", "configurePreset": "wine-x86-clang-cl", "configuration": "Release"},
         {"name": "wine-x86-clang-cl-debug", "configurePreset": "wine-x86-clang-cl", "configuration": "Debug"},
+        {"name": "wine-x86-clang-cl-shared-release", "configurePreset": "wine-x86-clang-cl-shared", "configuration": "Release"},
+        {"name": "wine-x86-clang-cl-shared-debug", "configurePreset": "wine-x86-clang-cl-shared", "configuration": "Debug"},
+        {"name": "wine-x86-msvc-release", "configurePreset": "wine-x86-msvc", "configuration": "Release"},
+        {"name": "wine-x86-msvc-debug", "configurePreset": "wine-x86-msvc", "configuration": "Debug"},
+        {"name": "wine-x86-msvc-shared-release", "configurePreset": "wine-x86-msvc-shared", "configuration": "Release"},
+        {"name": "wine-x86-msvc-shared-debug", "configurePreset": "wine-x86-msvc-shared", "configuration": "Debug"},
+        {"name": "wine-x86-msvc-module-release", "configurePreset": "wine-x86-msvc-module", "configuration": "Release"},
+        {"name": "wine-x86-msvc-module-debug", "configurePreset": "wine-x86-msvc-module", "configuration": "Debug"},
         {"name": "wine-arm64-clang-cl-release", "configurePreset": "wine-arm64-clang-cl", "configuration": "Release"},
-        {"name": "wine-arm64-clang-cl-debug", "configurePreset": "wine-arm64-clang-cl", "configuration": "Debug"}
+        {"name": "wine-arm64-clang-cl-debug", "configurePreset": "wine-arm64-clang-cl", "configuration": "Debug"},
+        {"name": "wine-arm64-clang-cl-shared-release", "configurePreset": "wine-arm64-clang-cl-shared", "configuration": "Release"},
+        {"name": "wine-arm64-clang-cl-shared-debug", "configurePreset": "wine-arm64-clang-cl-shared", "configuration": "Debug"},
+        {"name": "wine-arm64-msvc-release", "configurePreset": "wine-arm64-msvc", "configuration": "Release"},
+        {"name": "wine-arm64-msvc-debug", "configurePreset": "wine-arm64-msvc", "configuration": "Debug"},
+        {"name": "wine-arm64-msvc-shared-release", "configurePreset": "wine-arm64-msvc-shared", "configuration": "Release"},
+        {"name": "wine-arm64-msvc-shared-debug", "configurePreset": "wine-arm64-msvc-shared", "configuration": "Debug"},
+        {"name": "wine-arm64-msvc-module-release", "configurePreset": "wine-arm64-msvc-module", "configuration": "Release"},
+        {"name": "wine-arm64-msvc-module-debug", "configurePreset": "wine-arm64-msvc-module", "configuration": "Debug"}
     ],
     "testPresets": [
         {"name": "wine-x64-clang-cl-release", "inherits": ["test"], "configurePreset": "wine-x64-clang-cl", "configuration": "Release"},
         {"name": "wine-x64-clang-cl-debug", "inherits": ["test"], "configurePreset": "wine-x64-clang-cl", "configuration": "Debug"},
         {"name": "wine-x64-clang-cl-shared-release", "inherits": ["test"], "configurePreset": "wine-x64-clang-cl-shared", "configuration": "Release"},
         {"name": "wine-x64-clang-cl-shared-debug", "inherits": ["test"], "configurePreset": "wine-x64-clang-cl-shared", "configuration": "Debug"},
+        {"name": "wine-x64-msvc-release", "inherits": ["test"], "configurePreset": "wine-x64-msvc", "configuration": "Release"},
+        {"name": "wine-x64-msvc-debug", "inherits": ["test"], "configurePreset": "wine-x64-msvc", "configuration": "Debug"},
+        {"name": "wine-x64-msvc-shared-release", "inherits": ["test"], "configurePreset": "wine-x64-msvc-shared", "configuration": "Release"},
+        {"name": "wine-x64-msvc-shared-debug", "inherits": ["test"], "configurePreset": "wine-x64-msvc-shared", "configuration": "Debug"},
+        {"name": "wine-x64-msvc-module-release", "inherits": ["test"], "configurePreset": "wine-x64-msvc-module", "configuration": "Release"},
+        {"name": "wine-x64-msvc-module-debug", "inherits": ["test"], "configurePreset": "wine-x64-msvc-module", "configuration": "Debug"},
         {"name": "wine-x86-clang-cl-release", "inherits": ["test"], "configurePreset": "wine-x86-clang-cl", "configuration": "Release"},
         {"name": "wine-x86-clang-cl-debug", "inherits": ["test"], "configurePreset": "wine-x86-clang-cl", "configuration": "Debug"},
+        {"name": "wine-x86-clang-cl-shared-release", "inherits": ["test"], "configurePreset": "wine-x86-clang-cl-shared", "configuration": "Release"},
+        {"name": "wine-x86-clang-cl-shared-debug", "inherits": ["test"], "configurePreset": "wine-x86-clang-cl-shared", "configuration": "Debug"},
+        {"name": "wine-x86-msvc-release", "inherits": ["test"], "configurePreset": "wine-x86-msvc", "configuration": "Release"},
+        {"name": "wine-x86-msvc-debug", "inherits": ["test"], "configurePreset": "wine-x86-msvc", "configuration": "Debug"},
+        {"name": "wine-x86-msvc-shared-release", "inherits": ["test"], "configurePreset": "wine-x86-msvc-shared", "configuration": "Release"},
+        {"name": "wine-x86-msvc-shared-debug", "inherits": ["test"], "configurePreset": "wine-x86-msvc-shared", "configuration": "Debug"},
+        {"name": "wine-x86-msvc-module-release", "inherits": ["test"], "configurePreset": "wine-x86-msvc-module", "configuration": "Release"},
+        {"name": "wine-x86-msvc-module-debug", "inherits": ["test"], "configurePreset": "wine-x86-msvc-module", "configuration": "Debug"},
         {"name": "wine-arm64-clang-cl-release", "inherits": ["test"], "configurePreset": "wine-arm64-clang-cl", "configuration": "Release", "description": "Disabled: wine on an x86 host cannot run ARM64 binaries.", "condition": {"type": "const", "value": false}},
-        {"name": "wine-arm64-clang-cl-debug", "inherits": ["test"], "configurePreset": "wine-arm64-clang-cl", "configuration": "Debug", "description": "Disabled: wine on an x86 host cannot run ARM64 binaries.", "condition": {"type": "const", "value": false}}
+        {"name": "wine-arm64-clang-cl-debug", "inherits": ["test"], "configurePreset": "wine-arm64-clang-cl", "configuration": "Debug", "description": "Disabled: wine on an x86 host cannot run ARM64 binaries.", "condition": {"type": "const", "value": false}},
+        {"name": "wine-arm64-clang-cl-shared-release", "inherits": ["test"], "configurePreset": "wine-arm64-clang-cl-shared", "configuration": "Release", "description": "Disabled: wine on an x86 host cannot run ARM64 binaries.", "condition": {"type": "const", "value": false}},
+        {"name": "wine-arm64-clang-cl-shared-debug", "inherits": ["test"], "configurePreset": "wine-arm64-clang-cl-shared", "configuration": "Debug", "description": "Disabled: wine on an x86 host cannot run ARM64 binaries.", "condition": {"type": "const", "value": false}},
+        {"name": "wine-arm64-msvc-release", "inherits": ["test"], "configurePreset": "wine-arm64-msvc", "configuration": "Release", "description": "Disabled: wine on an x86 host cannot run ARM64 binaries.", "condition": {"type": "const", "value": false}},
+        {"name": "wine-arm64-msvc-debug", "inherits": ["test"], "configurePreset": "wine-arm64-msvc", "configuration": "Debug", "description": "Disabled: wine on an x86 host cannot run ARM64 binaries.", "condition": {"type": "const", "value": false}},
+        {"name": "wine-arm64-msvc-shared-release", "inherits": ["test"], "configurePreset": "wine-arm64-msvc-shared", "configuration": "Release", "description": "Disabled: wine on an x86 host cannot run ARM64 binaries.", "condition": {"type": "const", "value": false}},
+        {"name": "wine-arm64-msvc-shared-debug", "inherits": ["test"], "configurePreset": "wine-arm64-msvc-shared", "configuration": "Debug", "description": "Disabled: wine on an x86 host cannot run ARM64 binaries.", "condition": {"type": "const", "value": false}},
+        {"name": "wine-arm64-msvc-module-release", "inherits": ["test"], "configurePreset": "wine-arm64-msvc-module", "configuration": "Release", "description": "Disabled: wine on an x86 host cannot run ARM64 binaries.", "condition": {"type": "const", "value": false}},
+        {"name": "wine-arm64-msvc-module-debug", "inherits": ["test"], "configurePreset": "wine-arm64-msvc-module", "configuration": "Debug", "description": "Disabled: wine on an x86 host cannot run ARM64 binaries.", "condition": {"type": "const", "value": false}}
     ]
 }
