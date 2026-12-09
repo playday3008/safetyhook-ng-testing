@@ -257,10 +257,11 @@ namespace {
     constexpr std::array<std::uint8_t, 6> k_ret2 {0xB8, 0x02, 0x00, 0x00, 0x00, 0xC3};
     constexpr std::array<std::uint8_t, 6> k_ret3 {0xB8, 0x03, 0x00, 0x00, 0x00, 0xC3};
 
-    // The caller keeps the stack aligned across its call, as the ABI expects at f's entry.
+    // The caller keeps the stack aligned across its call, as the ABI expects at f's entry. On x64
+    // it also reserves the 32-byte home area a Win64 callee may spill its register arguments to.
 #    ifdef SHNG_ARCH_X64
-    constexpr std::array<std::uint8_t, 4> k_prologue {0x48, 0x83, 0xEC, 0x08};   // sub rsp, 8
-    constexpr std::array<std::uint8_t, 5> k_tail {0x48, 0x83, 0xC4, 0x08, 0xC3}; // add rsp, 8; ret
+    constexpr std::array<std::uint8_t, 4> k_prologue {0x48, 0x83, 0xEC, 0x28};   // sub rsp, 40
+    constexpr std::array<std::uint8_t, 5> k_tail {0x48, 0x83, 0xC4, 0x28, 0xC3}; // add rsp, 40; ret
 #    else
     constexpr std::array<std::uint8_t, 3> k_prologue {0x83, 0xEC, 0x0C};   // sub esp, 12
     constexpr std::array<std::uint8_t, 4> k_tail {0x83, 0xC4, 0x0C, 0xC3}; // add esp, 12; ret
