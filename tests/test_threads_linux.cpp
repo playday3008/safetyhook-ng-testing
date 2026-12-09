@@ -135,7 +135,8 @@ namespace {
         auto release() -> bool {
             if (thread_.joinable()) {
                 const char go = 1;
-                static_cast<void>(::write(pipe_[1], &go, 1));
+
+                [[maybe_unused]] const ssize_t sent = ::write(pipe_[1], &go, 1);
                 thread_.join();
                 ::close(pipe_[0]);
                 ::close(pipe_[1]);

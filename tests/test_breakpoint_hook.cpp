@@ -4986,8 +4986,9 @@ TEST_CASE("a forked child closes its copies of a hardware hook's events",
         const int  result = entry<int_fn>(code)(1);
         const auto hits   = g_hits.load();
         char       c      = 0;
-        static_cast<void>(write(ready[1], &c, 1));
-        static_cast<void>(read(pipe_fds[0], &c, 1));
+
+        [[maybe_unused]] const ssize_t sent = write(ready[1], &c, 1);
+        [[maybe_unused]] const ssize_t got  = read(pipe_fds[0], &c, 1);
         _exit(closed && result == 2 && hits == 0 ? 0 : 1);
     }
     close(pipe_fds[0]);
