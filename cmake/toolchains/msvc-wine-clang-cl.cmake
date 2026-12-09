@@ -78,7 +78,9 @@ set(CMAKE_MODULE_LINKER_FLAGS_INIT "${LINK_FLAGS}")
 if(NOT MSVC_WINE_BUILD_ONLY)
     find_program(WINE_EXECUTABLE wine)
     if(WINE_EXECUTABLE)
-        set(CMAKE_CROSSCOMPILING_EMULATOR "${WINE_EXECUTABLE}")
+        # Without winedbg a crash ends the test process, where its crash dialog would wait for a
+        # click and stall the run.
+        set(CMAKE_CROSSCOMPILING_EMULATOR env WINEDLLOVERRIDES=winedbg.exe=d "${WINE_EXECUTABLE}")
     else()
         message(WARNING "wine not found: the cross-compiled tests will build but cannot be run")
     endif()
