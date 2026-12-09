@@ -66,62 +66,179 @@ jobs:
       matrix:
         preset:
           - linux-x86-gcc
+          - linux-x86-gcc-shared
+          - linux-x86-gcc-module
           - linux-x86-clang
+          - linux-x86-clang-shared
+          - linux-x86-clang-module
+          - linux-x86-musl-gcc
+          - linux-x86-musl-gcc-shared
+          - linux-x86-musl-gcc-module
+          - linux-x86-musl-clang
+          - linux-x86-musl-clang-shared
+          - linux-x86-musl-clang-module
           - linux-x64-gcc
           - linux-x64-gcc-shared
           - linux-x64-gcc-module
           - linux-x64-clang
           - linux-x64-clang-shared
           - linux-x64-clang-module
-          - linux-arm64-gcc
-          - linux-arm64-clang
-          - linux-arm64-clang-module
           - linux-x64-musl-gcc
+          - linux-x64-musl-gcc-shared
+          - linux-x64-musl-gcc-module
           - linux-x64-musl-clang
+          - linux-x64-musl-clang-shared
+          - linux-x64-musl-clang-module
+          - linux-arm64-gcc
+          - linux-arm64-gcc-shared
+          - linux-arm64-gcc-module
+          - linux-arm64-clang
+          - linux-arm64-clang-shared
+          - linux-arm64-clang-module
+          - linux-arm64-musl-gcc
+          - linux-arm64-musl-gcc-shared
+          - linux-arm64-musl-gcc-module
+          - linux-arm64-musl-clang
+          - linux-arm64-musl-clang-shared
+          - linux-arm64-musl-clang-module
           - linux-rv64-gcc
+          - linux-rv64-gcc-shared
+          - linux-rv64-gcc-module
           - linux-rv64-clang
+          - linux-rv64-clang-shared
+          - linux-rv64-clang-module
           - linux-rv64-musl-gcc
+          - linux-rv64-musl-gcc-shared
+          - linux-rv64-musl-gcc-module
+          - linux-rv64-musl-clang
+          - linux-rv64-musl-clang-shared
+          - linux-rv64-musl-clang-module
           - linux-arm32-gcc
+          - linux-arm32-gcc-shared
+          - linux-arm32-gcc-module
           - linux-arm32-clang
+          - linux-arm32-clang-shared
           - linux-arm32-clang-module
           - linux-arm32-musl-gcc
+          - linux-arm32-musl-gcc-shared
+          - linux-arm32-musl-gcc-module
+          - linux-arm32-musl-clang
+          - linux-arm32-musl-clang-shared
+          - linux-arm32-musl-clang-module
+          - windows-x86-clang-cl
+          - windows-x86-clang-cl-shared
+          - windows-x86-msvc
+          - windows-x86-msvc-shared
+          - windows-x86-msvc-module
           - windows-x64-clang-cl
           - windows-x64-clang-cl-shared
-          - windows-x86-clang-cl
           - windows-x64-msvc
+          - windows-x64-msvc-shared
+          - windows-x64-msvc-module
           - windows-arm64-clang-cl
+          - windows-arm64-clang-cl-shared
+          - windows-arm64-msvc
+          - windows-arm64-msvc-shared
+          - windows-arm64-msvc-module
         config: [release, debug]
-        # Under qemu these run Debug only.
+        # Under qemu, only the static glibc presets run Release as well.
         exclude:
-          - { preset: linux-rv64-musl-gcc,         config: release }
-          - { preset: linux-arm32-clang-module,    config: release }
-          - { preset: linux-arm32-musl-gcc,        config: release }
+          - { preset: linux-rv64-gcc-shared,         config: release }
+          - { preset: linux-rv64-gcc-module,         config: release }
+          - { preset: linux-rv64-clang-shared,       config: release }
+          - { preset: linux-rv64-clang-module,       config: release }
+          - { preset: linux-rv64-musl-gcc,           config: release }
+          - { preset: linux-rv64-musl-gcc-shared,    config: release }
+          - { preset: linux-rv64-musl-gcc-module,    config: release }
+          - { preset: linux-rv64-musl-clang,         config: release }
+          - { preset: linux-rv64-musl-clang-shared,  config: release }
+          - { preset: linux-rv64-musl-clang-module,  config: release }
+          - { preset: linux-arm32-gcc-shared,        config: release }
+          - { preset: linux-arm32-gcc-module,        config: release }
+          - { preset: linux-arm32-clang-shared,      config: release }
+          - { preset: linux-arm32-clang-module,      config: release }
+          - { preset: linux-arm32-musl-gcc,          config: release }
+          - { preset: linux-arm32-musl-gcc-shared,   config: release }
+          - { preset: linux-arm32-musl-gcc-module,   config: release }
+          - { preset: linux-arm32-musl-clang,        config: release }
+          - { preset: linux-arm32-musl-clang-shared, config: release }
+          - { preset: linux-arm32-musl-clang-module, config: release }
         include:
-          - { preset: linux-x86-gcc,               runner: ubuntu-26.04, toolchain: gcc,  multilib: true }
-          - { preset: linux-x86-clang,             runner: ubuntu-26.04, toolchain: llvm, multilib: true }
-          - { preset: linux-x64-gcc,               runner: ubuntu-26.04, toolchain: gcc,  lib_only: true }
-          - { preset: linux-x64-gcc-shared,        runner: ubuntu-26.04, toolchain: gcc,  exports: true }
-          - { preset: linux-x64-gcc-module,        runner: ubuntu-26.04, toolchain: gcc }
-          - { preset: linux-x64-clang,             runner: ubuntu-26.04, toolchain: llvm, lib_only: true }
-          - { preset: linux-x64-clang-shared,      runner: ubuntu-26.04, toolchain: llvm, exports: true }
-          - { preset: linux-x64-clang-module,      runner: ubuntu-26.04, toolchain: llvm }
-          - { preset: linux-x64-musl-gcc,          runner: ubuntu-26.04, container: musl }
-          - { preset: linux-x64-musl-clang,        runner: ubuntu-26.04, container: musl }
-          - { preset: linux-rv64-gcc,              runner: ubuntu-26.04, container: rv64,  qemu: riscv64 }
-          - { preset: linux-rv64-clang,            runner: ubuntu-26.04, container: rv64,  qemu: riscv64 }
-          - { preset: linux-rv64-musl-gcc,         runner: ubuntu-26.04, container: rv64,  qemu: riscv64 }
-          - { preset: linux-arm32-gcc,             runner: ubuntu-26.04, container: arm32, qemu: arm }
-          - { preset: linux-arm32-clang,           runner: ubuntu-26.04, container: arm32, qemu: arm }
-          - { preset: linux-arm32-clang-module,    runner: ubuntu-26.04, container: arm32, qemu: arm }
-          - { preset: linux-arm32-musl-gcc,        runner: ubuntu-26.04, container: arm32, qemu: arm }
-          - { preset: linux-arm64-gcc,             runner: ubuntu-26.04-arm, toolchain: gcc,  lib_only: true }
-          - { preset: linux-arm64-clang,           runner: ubuntu-26.04-arm, toolchain: llvm, lib_only: true }
-          - { preset: linux-arm64-clang-module,    runner: ubuntu-26.04-arm, toolchain: llvm }
-          - { preset: windows-x64-clang-cl,        runner: windows-2025-vs2026 }
-          - { preset: windows-x64-clang-cl-shared, runner: windows-2025-vs2026 }
-          - { preset: windows-x86-clang-cl,        runner: windows-2025-vs2026 }
-          - { preset: windows-x64-msvc,            runner: windows-2025-vs2026 }
-          - { preset: windows-arm64-clang-cl,      runner: windows-11-vs2026-arm }
+          - { preset: linux-x86-gcc,                 runner: ubuntu-26.04, toolchain: gcc, multilib: true }
+          - { preset: linux-x86-gcc-shared,          runner: ubuntu-26.04, toolchain: gcc, multilib: true, exports: true }
+          - { preset: linux-x86-gcc-module,          runner: ubuntu-26.04, toolchain: gcc, multilib: true }
+          - { preset: linux-x86-clang,               runner: ubuntu-26.04, toolchain: llvm, multilib: true }
+          - { preset: linux-x86-clang-shared,        runner: ubuntu-26.04, toolchain: llvm, multilib: true, exports: true }
+          - { preset: linux-x86-clang-module,        runner: ubuntu-26.04, toolchain: llvm, multilib: true }
+          - { preset: linux-x86-musl-gcc,            runner: ubuntu-26.04, container: musl }
+          - { preset: linux-x86-musl-gcc-shared,     runner: ubuntu-26.04, container: musl }
+          - { preset: linux-x86-musl-gcc-module,     runner: ubuntu-26.04, container: musl }
+          - { preset: linux-x86-musl-clang,          runner: ubuntu-26.04, container: musl }
+          - { preset: linux-x86-musl-clang-shared,   runner: ubuntu-26.04, container: musl }
+          - { preset: linux-x86-musl-clang-module,   runner: ubuntu-26.04, container: musl }
+          - { preset: linux-x64-gcc,                 runner: ubuntu-26.04, toolchain: gcc, lib_only: true }
+          - { preset: linux-x64-gcc-shared,          runner: ubuntu-26.04, toolchain: gcc, exports: true }
+          - { preset: linux-x64-gcc-module,          runner: ubuntu-26.04, toolchain: gcc }
+          - { preset: linux-x64-clang,               runner: ubuntu-26.04, toolchain: llvm, lib_only: true }
+          - { preset: linux-x64-clang-shared,        runner: ubuntu-26.04, toolchain: llvm, exports: true }
+          - { preset: linux-x64-clang-module,        runner: ubuntu-26.04, toolchain: llvm }
+          - { preset: linux-x64-musl-gcc,            runner: ubuntu-26.04, container: musl }
+          - { preset: linux-x64-musl-gcc-shared,     runner: ubuntu-26.04, container: musl }
+          - { preset: linux-x64-musl-gcc-module,     runner: ubuntu-26.04, container: musl }
+          - { preset: linux-x64-musl-clang,          runner: ubuntu-26.04, container: musl }
+          - { preset: linux-x64-musl-clang-shared,   runner: ubuntu-26.04, container: musl }
+          - { preset: linux-x64-musl-clang-module,   runner: ubuntu-26.04, container: musl }
+          - { preset: linux-arm64-gcc,               runner: ubuntu-26.04-arm, toolchain: gcc, lib_only: true }
+          - { preset: linux-arm64-gcc-shared,        runner: ubuntu-26.04-arm, toolchain: gcc, exports: true }
+          - { preset: linux-arm64-gcc-module,        runner: ubuntu-26.04-arm, toolchain: gcc }
+          - { preset: linux-arm64-clang,             runner: ubuntu-26.04-arm, toolchain: llvm, lib_only: true }
+          - { preset: linux-arm64-clang-shared,      runner: ubuntu-26.04-arm, toolchain: llvm, exports: true }
+          - { preset: linux-arm64-clang-module,      runner: ubuntu-26.04-arm, toolchain: llvm }
+          - { preset: linux-arm64-musl-gcc,          runner: ubuntu-26.04-arm, container: arm64 }
+          - { preset: linux-arm64-musl-gcc-shared,   runner: ubuntu-26.04-arm, container: arm64 }
+          - { preset: linux-arm64-musl-gcc-module,   runner: ubuntu-26.04-arm, container: arm64 }
+          - { preset: linux-arm64-musl-clang,        runner: ubuntu-26.04-arm, container: arm64 }
+          - { preset: linux-arm64-musl-clang-shared, runner: ubuntu-26.04-arm, container: arm64 }
+          - { preset: linux-arm64-musl-clang-module, runner: ubuntu-26.04-arm, container: arm64 }
+          - { preset: linux-rv64-gcc,                runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
+          - { preset: linux-rv64-gcc-shared,         runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
+          - { preset: linux-rv64-gcc-module,         runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
+          - { preset: linux-rv64-clang,              runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
+          - { preset: linux-rv64-clang-shared,       runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
+          - { preset: linux-rv64-clang-module,       runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
+          - { preset: linux-rv64-musl-gcc,           runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
+          - { preset: linux-rv64-musl-gcc-shared,    runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
+          - { preset: linux-rv64-musl-gcc-module,    runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
+          - { preset: linux-rv64-musl-clang,         runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
+          - { preset: linux-rv64-musl-clang-shared,  runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
+          - { preset: linux-rv64-musl-clang-module,  runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
+          - { preset: linux-arm32-gcc,               runner: ubuntu-26.04, container: arm32, qemu: arm }
+          - { preset: linux-arm32-gcc-shared,        runner: ubuntu-26.04, container: arm32, qemu: arm }
+          - { preset: linux-arm32-gcc-module,        runner: ubuntu-26.04, container: arm32, qemu: arm }
+          - { preset: linux-arm32-clang,             runner: ubuntu-26.04, container: arm32, qemu: arm }
+          - { preset: linux-arm32-clang-shared,      runner: ubuntu-26.04, container: arm32, qemu: arm }
+          - { preset: linux-arm32-clang-module,      runner: ubuntu-26.04, container: arm32, qemu: arm }
+          - { preset: linux-arm32-musl-gcc,          runner: ubuntu-26.04, container: arm32, qemu: arm }
+          - { preset: linux-arm32-musl-gcc-shared,   runner: ubuntu-26.04, container: arm32, qemu: arm }
+          - { preset: linux-arm32-musl-gcc-module,   runner: ubuntu-26.04, container: arm32, qemu: arm }
+          - { preset: linux-arm32-musl-clang,        runner: ubuntu-26.04, container: arm32, qemu: arm }
+          - { preset: linux-arm32-musl-clang-shared, runner: ubuntu-26.04, container: arm32, qemu: arm }
+          - { preset: linux-arm32-musl-clang-module, runner: ubuntu-26.04, container: arm32, qemu: arm }
+          - { preset: windows-x86-clang-cl,          runner: windows-2025-vs2026 }
+          - { preset: windows-x86-clang-cl-shared,   runner: windows-2025-vs2026 }
+          - { preset: windows-x86-msvc,              runner: windows-2025-vs2026 }
+          - { preset: windows-x86-msvc-shared,       runner: windows-2025-vs2026 }
+          - { preset: windows-x86-msvc-module,       runner: windows-2025-vs2026 }
+          - { preset: windows-x64-clang-cl,          runner: windows-2025-vs2026 }
+          - { preset: windows-x64-clang-cl-shared,   runner: windows-2025-vs2026 }
+          - { preset: windows-x64-msvc,              runner: windows-2025-vs2026 }
+          - { preset: windows-x64-msvc-shared,       runner: windows-2025-vs2026 }
+          - { preset: windows-x64-msvc-module,       runner: windows-2025-vs2026 }
+          - { preset: windows-arm64-clang-cl,        runner: windows-11-vs2026-arm }
+          - { preset: windows-arm64-clang-cl-shared, runner: windows-11-vs2026-arm }
+          - { preset: windows-arm64-msvc,            runner: windows-11-vs2026-arm }
+          - { preset: windows-arm64-msvc-shared,     runner: windows-11-vs2026-arm }
+          - { preset: windows-arm64-msvc-module,     runner: windows-11-vs2026-arm }
     defaults:
       run:
         shell: bash
