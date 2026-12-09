@@ -19,8 +19,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # One job for the three checks: format and stubs take seconds, so separate jobs would only repeat
-  # the checkout and the LLVM install. Each check runs even when an earlier one failed.
   lint:
     name: Lint
     runs-on: ubuntu-26.04
@@ -36,15 +34,15 @@ jobs:
           llvm-version: ${{ env.LLVM_VERSION }}
           extra-tools: clang clang++ clang-format clang-tidy llvm-objcopy
 
+      - name: Check generated mid-hook stubs
+        if: ${{ !cancelled() }}
+        run: python3 -I tools/gen_stubs.py --check
+
       - name: clang-format check
         if: ${{ !cancelled() }}
         run: |
           find $(ls -d include src tests module examples 2>/dev/null) -type f \( -name '*.cpp' -o -name '*.hpp' -o -name '*.cppm' \) -print0 \
             | xargs -0 clang-format --dry-run --Werror
-
-      - name: Check generated mid-hook stubs
-        if: ${{ !cancelled() }}
-        run: python3 -I tools/gen_stubs.py --check
 
       - name: clang-tidy check
         if: ${{ !cancelled() }}
@@ -59,9 +57,6 @@ jobs:
             | sort -u \
             | xargs -r -P "$(nproc)" -n 1 clang-tidy -p "$dir" --warnings-as-errors='*'
 
-  # One job per preset and configuration. A native entry installs its toolchain on the runner and
-  # builds and tests there; a container entry runs tools/<container>-container.sh, whose image
-  # brings the toolchain, under qemu-user when the image is foreign.
   build:
     name: ${{ matrix.preset }} ${{ matrix.config }}
     runs-on: ${{ matrix.runner }}
