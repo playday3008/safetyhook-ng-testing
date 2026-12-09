@@ -403,7 +403,9 @@ namespace shng {
     class inline_hook<R CC(A...), P>             \
         : public detail::typed_inline_hook<inline_hook<R CC(A...), P>, R CC(A...), P> {};
 
-    SHNG_DETAIL_INLINE_HOOK()
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
+#define SHNG_DETAIL_DEFAULT_CC
+    SHNG_DETAIL_INLINE_HOOK(SHNG_DETAIL_DEFAULT_CC)
 #ifdef SHNG_ARCH_X86
 #    ifdef _MSC_VER
     SHNG_DETAIL_INLINE_HOOK(__stdcall)
@@ -424,4 +426,5 @@ namespace shng {
 #endif
 
 #undef SHNG_DETAIL_INLINE_HOOK
+#undef SHNG_DETAIL_DEFAULT_CC
 } // namespace shng
