@@ -33,7 +33,7 @@ namespace shng::detail::maps {
         /// Feeds every byte of `fd` to `step(char)` until it returns false, then closes `fd`.
         /// Reads through a fixed stack buffer, so a line of any length fits.
         template<class Step>
-        auto stream(int fd, const Step &step) -> std::expected<void, error> {
+        auto stream(int fd, Step &step) -> std::expected<void, error> {
             std::array<char, 4096> buf {};
             for (;;) {
                 const ssize_t n = ::read(fd, buf.data(), buf.size());
@@ -68,11 +68,9 @@ namespace shng::detail::maps {
         auto scan_maps(int fd, regions::mapping_fn fn) -> std::expected<std::size_t, error> {
             enum class field : std::uint8_t { start, end, perms, rest };
 
-            std::size_t      lines = 0;
-            field            at    = field::start;
-            std::size_t      perm  = 0;
-            regions::mapping cur {};
-            auto             r = stream(fd, [&](char c) -> bool {
+            std::size_t lines = 0;
+            auto step = [&, at = field::start, perm = std::size_t {0}, cur = regions::mapping {}](
+                            char c) mutable -> bool {
                 switch (at) {
                     case field::start:
                         if (c == '-') {
@@ -113,7 +111,8 @@ namespace shng::detail::maps {
                         break;
                 }
                 return true;
-            });
+            };
+            const auto r = stream(fd, step);
             if (!r) {
                 return std::unexpected {r.error()};
             }
@@ -137,14 +136,14 @@ namespace shng::detail::maps {
             constexpr std::array<char, 8> k_key {'V', 'm', 'F', 'l', 'a', 'g', 's', ':'};
 
             std::size_t entries = 0;
-            field       at      = field::line;
-            smaps_entry cur {};
-            std::size_t key = 0;
-            // The last two characters of the current VmFlags token, and its length.
-            std::uint32_t tok     = 0;
-            std::size_t   tok_len = 0;
+            // tok holds the last two characters of the current VmFlags token, tok_len its length.
             // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-            auto r = stream(fd, [&](char c) -> bool {
+            auto step = [&,
+                         at      = field::line,
+                         cur     = smaps_entry {},
+                         key     = std::size_t {0},
+                         tok     = std::uint32_t {0},
+                         tok_len = std::size_t {0}](char c) mutable -> bool {
                 switch (at) {
                     case field::line:
                         // Entry headers start with the range in lower-case hex, field names
@@ -212,7 +211,8 @@ namespace shng::detail::maps {
                         break;
                 }
                 return true;
-            });
+            };
+            const auto r = stream(fd, step);
             if (!r) {
                 return std::unexpected {r.error()};
             }
