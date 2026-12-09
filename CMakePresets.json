@@ -57,6 +57,25 @@
             }
         },
         {
+            "name": "linux-x64-gcc-shared",
+            "displayName": "Linux x64 GCC shared",
+            "generator": "Ninja Multi-Config",
+            "binaryDir": "${sourceDir}/build/linux-x64-gcc-shared",
+            "cacheVariables": {
+                "CMAKE_CONFIGURATION_TYPES": "Release;Debug",
+                "SHNG_BUILD_TESTS": "ON",
+                "SHNG_WERROR": "ON",
+                "CMAKE_C_COMPILER": "gcc",
+                "CMAKE_CXX_COMPILER": "g++",
+                "SHNG_SHARED": "ON"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            }
+        },
+        {
             "name": "linux-x64-clang-module",
             "displayName": "Linux x64 Clang module",
             "generator": "Ninja Multi-Config",
@@ -67,6 +86,25 @@
                 "SHNG_WERROR": "ON",
                 "CMAKE_C_COMPILER": "clang",
                 "CMAKE_CXX_COMPILER": "clang++",
+                "SHNG_BUILD_MODULE": "ON"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            }
+        },
+        {
+            "name": "linux-x64-gcc-module",
+            "displayName": "Linux x64 GCC module",
+            "generator": "Ninja Multi-Config",
+            "binaryDir": "${sourceDir}/build/linux-x64-gcc-module",
+            "cacheVariables": {
+                "CMAKE_CONFIGURATION_TYPES": "Release;Debug",
+                "SHNG_BUILD_TESTS": "ON",
+                "SHNG_WERROR": "ON",
+                "CMAKE_C_COMPILER": "gcc",
+                "CMAKE_CXX_COMPILER": "g++",
                 "SHNG_BUILD_MODULE": "ON"
             },
             "condition": {
@@ -87,6 +125,25 @@
                 "SHNG_WERROR": "ON",
                 "CMAKE_C_COMPILER": "gcc",
                 "CMAKE_CXX_COMPILER": "g++"
+            },
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            }
+        },
+        {
+            "name": "linux-x86-clang",
+            "displayName": "Linux x86 Clang",
+            "generator": "Ninja Multi-Config",
+            "binaryDir": "${sourceDir}/build/linux-x86-clang",
+            "toolchainFile": "${sourceDir}/cmake/toolchains/linux-x86.cmake",
+            "cacheVariables": {
+                "CMAKE_CONFIGURATION_TYPES": "Release;Debug",
+                "SHNG_BUILD_TESTS": "ON",
+                "SHNG_WERROR": "ON",
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_COMPILER": "clang++"
             },
             "condition": {
                 "type": "equals",
@@ -657,6 +714,16 @@
             "configuration": "Debug"
         },
         {
+            "name": "linux-x64-gcc-shared-release",
+            "configurePreset": "linux-x64-gcc-shared",
+            "configuration": "Release"
+        },
+        {
+            "name": "linux-x64-gcc-shared-debug",
+            "configurePreset": "linux-x64-gcc-shared",
+            "configuration": "Debug"
+        },
+        {
             "name": "linux-x64-clang-module-release",
             "configurePreset": "linux-x64-clang-module",
             "configuration": "Release"
@@ -667,6 +734,16 @@
             "configuration": "Debug"
         },
         {
+            "name": "linux-x64-gcc-module-release",
+            "configurePreset": "linux-x64-gcc-module",
+            "configuration": "Release"
+        },
+        {
+            "name": "linux-x64-gcc-module-debug",
+            "configurePreset": "linux-x64-gcc-module",
+            "configuration": "Debug"
+        },
+        {
             "name": "linux-x86-gcc-release",
             "configurePreset": "linux-x86-gcc",
             "configuration": "Release"
@@ -674,6 +751,16 @@
         {
             "name": "linux-x86-gcc-debug",
             "configurePreset": "linux-x86-gcc",
+            "configuration": "Debug"
+        },
+        {
+            "name": "linux-x86-clang-release",
+            "configurePreset": "linux-x86-clang",
+            "configuration": "Release"
+        },
+        {
+            "name": "linux-x86-clang-debug",
+            "configurePreset": "linux-x86-clang",
             "configuration": "Debug"
         },
         {
@@ -1025,6 +1112,28 @@
             }
         },
         {
+            "name": "linux-x64-gcc-shared-release",
+            "configurePreset": "linux-x64-gcc-shared",
+            "configuration": "Release",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "linux-x64-gcc-shared-debug",
+            "configurePreset": "linux-x64-gcc-shared",
+            "configuration": "Debug",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
             "name": "linux-x64-clang-module-release",
             "configurePreset": "linux-x64-clang-module",
             "configuration": "Release",
@@ -1047,6 +1156,28 @@
             }
         },
         {
+            "name": "linux-x64-gcc-module-release",
+            "configurePreset": "linux-x64-gcc-module",
+            "configuration": "Release",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "linux-x64-gcc-module-debug",
+            "configurePreset": "linux-x64-gcc-module",
+            "configuration": "Debug",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
             "name": "linux-x86-gcc-release",
             "configurePreset": "linux-x86-gcc",
             "configuration": "Release",
@@ -1060,6 +1191,28 @@
         {
             "name": "linux-x86-gcc-debug",
             "configurePreset": "linux-x86-gcc",
+            "configuration": "Debug",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "linux-x86-clang-release",
+            "configurePreset": "linux-x86-clang",
+            "configuration": "Release",
+            "output": {
+                "outputOnFailure": true
+            },
+            "execution": {
+                "noTestsAction": "error"
+            }
+        },
+        {
+            "name": "linux-x86-clang-debug",
+            "configurePreset": "linux-x86-clang",
             "configuration": "Debug",
             "output": {
                 "outputOnFailure": true

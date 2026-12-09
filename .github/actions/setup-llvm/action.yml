@@ -9,6 +9,10 @@ inputs:
     description: Additional tools for update-alternatives (space-separated)
     required: false
     default: ''
+  multilib:
+    description: Also install GCC's 32-bit runtime, which clang -m32 links against ('true' or 'false')
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -20,6 +24,9 @@ runs:
         wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
         sudo bash /tmp/llvm.sh ${{ inputs.llvm-version }} all
         sudo apt-get install -y ninja-build python3 msitools python3-simplejson python3-six
+        if [ "${{ inputs.multilib }}" = true ]; then
+          sudo apt-get install -y gcc-multilib g++-multilib
+        fi
         for tool in clang-cl lld-link llvm-lib llvm-rc llvm-mt ${{ inputs.extra-tools }}; do
           sudo update-alternatives --install /usr/bin/$tool $tool \
             /usr/bin/$tool-${{ inputs.llvm-version }} 1000

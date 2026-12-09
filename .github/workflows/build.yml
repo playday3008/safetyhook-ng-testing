@@ -69,7 +69,10 @@ jobs:
           - linux-x64-clang
           - linux-x64-clang-shared
           - linux-x64-clang-module
+          - linux-x64-gcc-shared
+          - linux-x64-gcc-module
           - linux-x86-gcc
+          - linux-x86-clang
           - linux-arm64-gcc
           - linux-arm64-clang
           - linux-arm64-clang-module
@@ -95,7 +98,10 @@ jobs:
           - { preset: linux-arm32-musl-gcc, config: release }
         include:
           - { preset: linux-x86-gcc,            runner: ubuntu-26.04, toolchain: gcc,  multilib: true }
+          - { preset: linux-x86-clang,          runner: ubuntu-26.04, toolchain: llvm, multilib: true }
           - { preset: linux-x64-gcc,            runner: ubuntu-26.04, toolchain: gcc,  lib_only: true }
+          - { preset: linux-x64-gcc-shared,     runner: ubuntu-26.04, toolchain: gcc,  exports: true }
+          - { preset: linux-x64-gcc-module,     runner: ubuntu-26.04, toolchain: gcc }
           - { preset: linux-x64-clang,          runner: ubuntu-26.04, toolchain: llvm, lib_only: true }
           - { preset: linux-x64-clang-shared,   runner: ubuntu-26.04, toolchain: llvm, exports: true }
           - { preset: linux-x64-clang-module,   runner: ubuntu-26.04, toolchain: llvm }
@@ -127,6 +133,7 @@ jobs:
         with:
           llvm-version: ${{ env.LLVM_VERSION }}
           extra-tools: clang clang++ clang-scan-deps
+          multilib: ${{ matrix.multilib && 'true' || 'false' }}
 
       - uses: ./.github/actions/setup-gcc
         if: matrix.toolchain == 'gcc'
