@@ -57,7 +57,7 @@
 #    include <sys/sysctl.h>
 #endif
 
-#ifdef SHNG_ARCH_ARM32
+#if defined(SHNG_ARCH_ARM32) && defined(SHNG_TEST_INTERNALS)
 #    include "arch/arm32/jumps.hpp"
 #endif
 #include "support/arm32_harness.hpp"
@@ -3683,6 +3683,7 @@ namespace {
 
 // Catch2's assertion macros count as branches.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
+#    ifdef SHNG_TEST_INTERNALS
 TEST_CASE("ARM32 every register round-trips through the breakpoint context", "[breakpoint]") {
     const bool d32 = detail::arm32::vfp_d32();
     // Which D register count the CPU (or qemu's model of it) has.
@@ -3729,9 +3730,11 @@ TEST_CASE("ARM32 every register round-trips through the breakpoint context", "[b
         }
     }
 }
+#    endif
 
 // Catch2's assertion macros count as branches.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
+#    ifdef SHNG_TEST_INTERNALS
 TEST_CASE("ARM32 breakpoint with the D32 flag forced clear leaves d16-d31 alone", "[breakpoint]") {
     const bool d32 = detail::arm32::vfp_d32();
     for (const bool thumb : {false, true}) {
@@ -3762,6 +3765,7 @@ TEST_CASE("ARM32 breakpoint with the D32 flag forced clear leaves d16-d31 alone"
         }
     }
 }
+#    endif
 
 TEST_CASE("ARM32 breakpoint redirects into the other state by flipping cpsr bit 5",
           "[breakpoint]") {
@@ -3992,6 +3996,7 @@ namespace {
 
 // Catch2's assertion macros count as branches.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
+#    ifdef SHNG_TEST_INTERNALS
 TEST_CASE("ARM32 a conditional branch or call through a far slot never runs into a literal",
           "[breakpoint]") {
     using P        = with_alloc<none_policies, far_alloc>;
@@ -4051,6 +4056,7 @@ TEST_CASE("ARM32 a conditional branch or call through a far slot never runs into
         CHECK((out.apsr & ah::k_apsr_flags) == expected_apsr());
     }
 }
+#    endif
 
 TEST_CASE("an undefined instruction under a disabled or destroyed hook reaches the previous "
           "handler once",

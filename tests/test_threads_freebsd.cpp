@@ -38,7 +38,7 @@
 #include "support/code_buffer.hpp"
 #include "support/signal_stop_support.hpp"
 
-#ifdef SHNG_ARCH_ARM32
+#if defined(SHNG_ARCH_ARM32) && defined(SHNG_TEST_INTERNALS)
 #    include "policy/posix/signal_freeze.hpp"
 #endif
 
@@ -295,7 +295,7 @@ TEST_CASE("signal_stop resumes a Thumb thread with its registers and flags", "[t
 }
 #endif
 
-#ifdef SHNG_ARCH_ARM32
+#if defined(SHNG_ARCH_ARM32) && defined(SHNG_TEST_INTERNALS)
 // The A32 return stub in src/policy/freebsd/signal_stop.cpp.
 extern "C" void shng_freebsd_thumb_resume();
 

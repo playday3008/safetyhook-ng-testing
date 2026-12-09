@@ -21,11 +21,11 @@
 #include <shng/policy/alloc.hpp>
 #include <shng/policy/default_policies.hpp>
 
-#ifdef SHNG_ARCH_RV64
+#if defined(SHNG_ARCH_RV64) && defined(SHNG_TEST_INTERNALS)
 #    include "arch/rv64/jumps.hpp"
 #    include "arch/rv64/stubs/mid_stubs.inc"
 #endif
-#ifdef SHNG_ARCH_ARM32
+#if defined(SHNG_ARCH_ARM32) && defined(SHNG_TEST_INTERNALS)
 #    include "engine/mid_engine.hpp"
 #endif
 #include "support/arm32_harness.hpp"
@@ -1135,7 +1135,7 @@ TEST_CASE("ARM64 every register round-trips through the context", "[mid]") {
 }
 #endif
 
-#if defined(SHNG_ARCH_RV64)
+#if defined(SHNG_ARCH_RV64) && defined(SHNG_TEST_INTERNALS)
 namespace {
     namespace rv = shng::detail::rv64;
 
@@ -1748,6 +1748,7 @@ TEST_CASE("ARM32 mid hook redirects through pc, into either state", "[mid]") {
 
 // Catch2's assertion macros count as branches.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
+#    ifdef SHNG_TEST_INTERNALS
 TEST_CASE("ARM32 every register round-trips through the context", "[mid]") {
     const bool d32 = detail::arm32::vfp_d32();
     // Which D register count the CPU (or qemu's model of it) has.
@@ -1786,9 +1787,11 @@ TEST_CASE("ARM32 every register round-trips through the context", "[mid]") {
         }
     }
 }
+#    endif
 
 // Catch2's assertion macros count as branches.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
+#    ifdef SHNG_TEST_INTERNALS
 TEST_CASE("ARM32 mid hook with the D32 flag forced clear leaves d16-d31 alone", "[mid]") {
     const bool d32 = detail::arm32::vfp_d32();
     for (const bool thumb : {false, true}) {
@@ -1823,6 +1826,7 @@ TEST_CASE("ARM32 mid hook with the D32 flag forced clear leaves d16-d31 alone", 
         }
     }
 }
+#    endif
 
 TEST_CASE("ARM32 mid hook runs a capturing lambda in either state", "[mid]") {
     for (const bool thumb : {false, true}) {

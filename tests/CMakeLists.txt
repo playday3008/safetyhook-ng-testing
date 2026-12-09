@@ -91,6 +91,8 @@ target_include_directories(safetyhook-ng.tests PRIVATE
 )
 
 target_compile_options(safetyhook-ng.tests PRIVATE ${SHNG_WARNING_OPTIONS})
+# Cases that reach into src/ for internal symbols build only here, not in the shared-library tests.
+target_compile_definitions(safetyhook-ng.tests PRIVATE SHNG_TEST_INTERNALS)
 if(SHNG_CAPSTONE_AARCH64)
     target_compile_definitions(safetyhook-ng.tests PRIVATE SHNG_CAPSTONE_AARCH64)
 endif()
