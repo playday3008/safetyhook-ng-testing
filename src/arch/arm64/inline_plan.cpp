@@ -170,11 +170,13 @@ namespace shng::detail::arm64 {
         }
         const std::uintptr_t from = target + start;
 
-        inline_analysis out {.target                = target,
-                             .form                  = form,
-                             .patch_size            = want,
-                             .allow_scratch_clobber = allow_scratch_clobber};
-        std::size_t     covered = 0;
+        inline_analysis out {
+            .target                = target,
+            .form                  = form,
+            .patch_size            = want,
+            .allow_scratch_clobber = allow_scratch_clobber,
+        };
+        std::size_t covered = 0;
         while (covered < want) {
             if (start + covered >= code.size()) {
                 return make_error(errc::failed_to_query, from + covered);

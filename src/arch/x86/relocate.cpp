@@ -32,7 +32,7 @@ namespace shng::detail::x86 {
             pc_thunk,
             /// `call $+5`, replaced by `push <original return address>`.
             push_ret,
-#endif
+#endif // NOLINT(readability-trailing-comma)
         };
 
         struct slot {

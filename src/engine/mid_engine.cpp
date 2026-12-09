@@ -124,7 +124,7 @@ namespace shng::detail {
 
     auto build_mid_stub(const alloc::allocation &stub,
                         mid_user_fn              fn,
-                        void                    *user,
+                        void const              *user,
                         std::uintptr_t           resume) -> std::expected<void, error> {
         if (stub.exec == 0 || stub.write == 0 || fn == nullptr || resume == 0) {
             return make_error(errc::invalid_argument, stub.exec);

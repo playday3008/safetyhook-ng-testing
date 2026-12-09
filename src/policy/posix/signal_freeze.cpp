@@ -138,6 +138,7 @@ namespace shng::detail::freeze {
         }
 
         /// Async-signal-safe: atomics and raw syscalls only.
+        // NOLINTNEXTLINE(misc-const-correctness)
         void on_signal(int /*sig*/, siginfo_t *info, void *context) {
             const int saved_errno = errno;
             auto     &uc          = *static_cast<ucontext_t *>(context);

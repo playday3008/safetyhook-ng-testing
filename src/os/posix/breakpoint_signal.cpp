@@ -251,6 +251,7 @@ namespace shng::detail::bp {
         /// else sent, which is none of its business. As on_trap(), it sees and hands back the
         /// context through freeze::unwind_return() and freeze::prepare_return(): the probe
         /// interrupts a thread wherever it runs, in Thumb code or on the stub that resumes it.
+        // NOLINTNEXTLINE(misc-const-correctness)
         void on_probe(int /*sig*/, siginfo_t *info, void *context) {
             const int saved_errno = errno;
             auto     &uc          = *static_cast<ucontext_t *>(context);

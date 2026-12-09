@@ -64,11 +64,13 @@ namespace shng::detail::elf {
 
     auto find_module(std::uintptr_t address) -> std::expected<module_view, error> {
         module_view  view {};
-        find_request req {.address   = address,
-                          .page_mask = page_mask(),
-                          .out       = &view,
-                          .found     = false,
-                          .index     = 0};
+        find_request req {
+            .address   = address,
+            .page_mask = page_mask(),
+            .out       = &view,
+            .found     = false,
+            .index     = 0,
+        };
         // Runs under the loader lock, so it only copies; os::query runs after it returns.
         ::dl_iterate_phdr(
             [](dl_phdr_info *info, std::size_t /*size*/, void *data) -> int {

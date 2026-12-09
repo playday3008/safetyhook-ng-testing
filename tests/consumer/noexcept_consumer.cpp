@@ -57,7 +57,7 @@ namespace {
         if (!vmt) {
             return false;
         }
-        auto vm = vmt->hook_method(0, &hooked_value);
+        auto const vm = vmt->hook_method(0, &hooked_value);
         auto ph = shng::pointer_hook<int(int, int), custom_policies>::create(slot, &add_hooked);
         if (ph && (ph->original() == nullptr || !ph->disable() || !ph->enable())) {
             return false;
@@ -66,17 +66,17 @@ namespace {
         if (cs && (cs->original() == nullptr || !cs->disable() || !cs->enable())) {
             return false;
         }
-        auto mh = shng::mid_hook<custom_policies>::create(target, &mid_noop);
-        auto mc =
+        auto const mh = shng::mid_hook<custom_policies>::create(target, &mid_noop);
+        auto const mc =
             shng::mid_hook<>::create(target, [object](shng::context &) -> void { (void)object; });
-        auto mu = shng::mid_hook<custom_policies>::create(target, &mid_user_noop, object);
-        auto bs = shng::breakpoint_hook<custom_policies>::create(target, &mid_noop);
-        auto bh = shng::breakpoint_hook<>::create(target,
-                                                  &mid_user_noop,
-                                                  object,
-                                                  {},
-                                                  shng::breakpoint_kind::hardware);
-        auto be =
+        auto const mu = shng::mid_hook<custom_policies>::create(target, &mid_user_noop, object);
+        auto const bs = shng::breakpoint_hook<custom_policies>::create(target, &mid_noop);
+        auto const bh = shng::breakpoint_hook<>::create(target,
+                                                        &mid_user_noop,
+                                                        object,
+                                                        {},
+                                                        shng::breakpoint_kind::hardware);
+        auto const be =
             shng::hook_breakpoint(target, [object](shng::context &) -> void { (void)object; });
 #ifdef SHNG_ARCH_ARM64
         // The ARM64-only absolute form, which needs the scratch-register opt-in.

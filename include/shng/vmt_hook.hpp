@@ -46,7 +46,7 @@ namespace shng {
         /// memory, up to k_vtable_max_entries. Fails with errc::invalid_argument for a null or
         /// misaligned object or vptr, an unreadable prefix or a table with no executable entry,
         /// and with errc::bad_allocation if the heap returns null.
-        SHNG_API auto copy_vtable(void *object) -> std::expected<vtable_block *, error>;
+        SHNG_API auto copy_vtable(void const *object) -> std::expected<vtable_block *, error>;
         SHNG_API void vtable_retain(vtable_block *block);
         /// Drops a reference and frees the block with the last one.
         SHNG_API void vtable_release(vtable_block *block);

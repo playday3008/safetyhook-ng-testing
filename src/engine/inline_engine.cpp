@@ -122,11 +122,13 @@ namespace shng::detail {
             return std::unexpected {dec.error()};
         }
 
-        inline_analysis out {.target                = target,
-                             .form                  = form,
-                             .patch_size            = need,
-                             .allow_scratch_clobber = o.allow_scratch_clobber};
-        std::size_t     covered = 0;
+        inline_analysis out {
+            .target                = target,
+            .form                  = form,
+            .patch_size            = need,
+            .allow_scratch_clobber = o.allow_scratch_clobber,
+        };
+        std::size_t covered = 0;
         while (covered < need) {
             if (out.insn_count == out.insns.size()) {
                 return make_error(errc::not_enough_space, target + covered);

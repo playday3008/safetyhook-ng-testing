@@ -62,10 +62,12 @@ namespace shng::detail::regions {
         if (st == state::before) {
             // Past the last mapping: the gap runs to the top of the address space, and unsigned
             // wraparound gives its size.
-            out = {.base = gap_base,
-                   .size = std::uintptr_t {0} - gap_base,
-                   .prot = {},
-                   .free = true};
+            out = {
+                .base = gap_base,
+                .size = std::uintptr_t {0} - gap_base,
+                .prot = {},
+                .free = true,
+            };
         }
         return out;
     }

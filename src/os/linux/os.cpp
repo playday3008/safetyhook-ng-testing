@@ -30,7 +30,7 @@ namespace shng::os {
     } // namespace
 
     auto info() -> const system_info & {
-        static const system_info i = []() -> system_info {
+        static const system_info i = [] -> system_info {
             const auto page = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
 #ifdef SHNG_ARCH_X64
             // Without an address hint above it, the kernel never maps past 47 bits, and the

@@ -22,7 +22,7 @@ namespace shng::detail {
                      std::is_invocable_r_v<R, std::remove_reference_t<F> &, Args...>)
         // Implicit so a callable can be passed straight to a function_ref parameter. The object is
         // only addressed here, never forwarded, and is called through its own constness.
-        // NOLINTNEXTLINE(google-explicit-constructor,cppcoreguidelines-missing-std-forward)
+        // NOLINTNEXTLINE(google-explicit-constructor,misc-explicit-constructor,cppcoreguidelines-explicit-constructor,cppcoreguidelines-missing-std-forward)
         function_ref(F &&f) noexcept
             // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
             : object_(const_cast<void *>(static_cast<const void *>(std::addressof(f)))),
@@ -31,7 +31,7 @@ namespace shng::detail {
                                      std::forward<Args>(args)...);
               }) {}
 
-        // NOLINTNEXTLINE(google-explicit-constructor)
+        // NOLINTNEXTLINE(google-explicit-constructor,misc-explicit-constructor,cppcoreguidelines-explicit-constructor)
         function_ref(R (*fn)(Args...)) noexcept
             : object_(reinterpret_cast<void *>(fn)),
               thunk_([](void *object, Args... args) -> R {

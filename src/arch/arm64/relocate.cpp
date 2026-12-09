@@ -155,10 +155,12 @@ namespace shng::detail::arm64 {
         auto load_from(std::uint32_t literal, std::uint32_t t, std::uint32_t n) -> std::uint32_t {
             // Indexed by opc: W, X, SW for GPRs; S, D, Q for SIMD.
             constexpr std::array<std::uint32_t, 3> k_gpr {0xB940'0000U, 0xF940'0000U, 0xB980'0000U};
-            constexpr std::array<std::uint32_t, 3> k_simd {0xBD40'0000U,
-                                                           0xFD40'0000U,
-                                                           0x3DC0'0000U};
-            const std::uint32_t                    opc = literal_opc(literal);
+            constexpr std::array<std::uint32_t, 3> k_simd {
+                0xBD40'0000U,
+                0xFD40'0000U,
+                0x3DC0'0000U,
+            };
+            const std::uint32_t opc = literal_opc(literal);
             // opc 3 is PRFM or unallocated, both handled before an expansion is chosen.
             // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             const std::uint32_t base = literal_simd(literal) ? k_simd[opc] : k_gpr[opc];

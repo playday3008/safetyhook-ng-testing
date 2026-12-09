@@ -79,10 +79,12 @@ namespace shng::detail {
             return make_error(errc::invalid_argument, i.address);
         }
         const std::uintptr_t next = i.address + i.length;
-        call_site_plan       p {.site         = i.address,
-                                .disp_address = i.address + i.imm_offset,
-                                .disp_size    = k_disp_size,
-                                .old_target   = i.target};
+        call_site_plan       p {
+            .site         = i.address,
+            .disp_address = i.address + i.imm_offset,
+            .disp_size    = k_disp_size,
+            .old_target   = i.target,
+        };
         std::memcpy(p.old_disp.data(), &i.bytes.at(i.imm_offset), k_disp_size);
 
         if (x86::fits_rel32(next, destination)) {

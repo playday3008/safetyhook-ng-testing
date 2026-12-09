@@ -27,11 +27,13 @@ namespace shng::detail::x86 {
             return make_error(errc::ip_relative_out_of_range, at);
         }
         const std::uint32_t rel = rel32(at + k_rel32_size, to);
-        return std::array<std::uint8_t, k_rel32_size> {0xE9,
-                                                       static_cast<std::uint8_t>(rel),
-                                                       static_cast<std::uint8_t>(rel >> 8),
-                                                       static_cast<std::uint8_t>(rel >> 16),
-                                                       static_cast<std::uint8_t>(rel >> 24)};
+        return std::array<std::uint8_t, k_rel32_size> {
+            0xE9,
+            static_cast<std::uint8_t>(rel),
+            static_cast<std::uint8_t>(rel >> 8),
+            static_cast<std::uint8_t>(rel >> 16),
+            static_cast<std::uint8_t>(rel >> 24),
+        };
     }
 
 #ifdef SHNG_ARCH_X64

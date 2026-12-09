@@ -75,7 +75,10 @@ namespace shng {
         struct hot_patch_first {
 #ifdef SHNG_ARCH_X64
             static constexpr std::array forms {
-                jump_form::hot_patch, jump_form::rel32, jump_form::abs_indirect};
+                jump_form::hot_patch,
+                jump_form::rel32,
+                jump_form::abs_indirect,
+            };
 #elifdef SHNG_ARCH_X86
             static constexpr std::array forms {jump_form::hot_patch, jump_form::rel32};
 #elifdef SHNG_ARCH_ARM64

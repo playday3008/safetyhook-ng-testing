@@ -226,18 +226,20 @@ namespace shng {
                 }
 
                 basic_call_site_hook hook;
-                hook.s_ = state {.site         = site,
-                                 .disp_address = plan->disp_address,
-                                 .old_disp     = plan->old_disp,
-                                 .new_disp     = plan->new_disp,
-                                 .disp_size    = plan->disp_size,
-                                 .mid_site     = plan->mid_site,
-                                 .old_target   = plan->old_target,
-                                 .destination  = destination,
-                                 .thunk        = thunk,
-                                 .enabled      = false,
-                                 .published    = false,
-                                 .opts         = o};
+                hook.s_ = state {
+                    .site         = site,
+                    .disp_address = plan->disp_address,
+                    .old_disp     = plan->old_disp,
+                    .new_disp     = plan->new_disp,
+                    .disp_size    = plan->disp_size,
+                    .mid_site     = plan->mid_site,
+                    .old_target   = plan->old_target,
+                    .destination  = destination,
+                    .thunk        = thunk,
+                    .enabled      = false,
+                    .published    = false,
+                    .opts         = o,
+                };
                 // On failure the hook is destroyed never published, which frees the thunk.
                 if (!o.start_disabled) {
                     if (auto r = hook.enable(); !r) {
@@ -444,7 +446,7 @@ namespace shng {
                     P::memory::prepare();
                 }
                 bool wrote = false;
-                auto write = [&]() -> std::expected<void, error> {
+                auto write = [&] -> std::expected<void, error> {
                     if (std::memcmp(reinterpret_cast<const void *>(s_.disp_address),
                                     from.data(),
                                     s_.disp_size) != 0) {

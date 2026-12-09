@@ -57,7 +57,7 @@ namespace shng::detail::decode {
             }
 
             const bool has_imm_target = x86.op_count > 0 && x86.operands[0].type == X86_OP_IMM;
-            const auto target         = [&]() -> std::uintptr_t {
+            const auto target         = [&] -> std::uintptr_t {
                 return static_cast<std::uintptr_t>(x86.operands[0].imm);
             };
 

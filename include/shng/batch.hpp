@@ -28,7 +28,7 @@ namespace shng {
         /// `capacity` hooks is a precondition violation.
         template<class Sig>
         void add(inline_hook<Sig, Policies> &hook) {
-            assert(count_ < capacity);
+            assert(count_ < capacity); // NOLINT(misc-static-assert)
             // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             hooks_[count_++] = &hook.hook_;
         }
@@ -97,7 +97,7 @@ namespace shng {
 
             // Whether hook k now holds the bytes this call writes.
             std::array<bool, capacity> written {};
-            auto                       write = [&]() -> std::expected<void, error> {
+            auto                       write = [&] -> std::expected<void, error> {
                 for (std::size_t k = 0; k < count_; ++k) {
                     // Index bounded by the loop or capacity guard.
                     // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)

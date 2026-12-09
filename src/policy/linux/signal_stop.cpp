@@ -188,7 +188,7 @@ namespace shng::detail::freeze {
                 if (tid <= 0) {
                     continue;
                 }
-                if (auto r = fn(tid, [&]() -> bool { return blocked(tid, sig); }); !r) {
+                if (auto r = fn(tid, [&] -> bool { return blocked(tid, sig); }); !r) {
                     ::close(fd);
                     return std::unexpected {r.error()};
                 }

@@ -740,7 +740,7 @@ namespace shng {
             }
             // ...so a thread still in it runs there with its own mask, and a freeze finds it at
             // one of the slot's instruction boundaries.
-            auto nothing = []() -> std::expected<void, error> {
+            auto nothing = [] -> std::expected<void, error> {
                 return {};
             };
             return Policies::threads::template run_frozen<typename Policies::memory>(maps,
@@ -861,7 +861,7 @@ namespace shng {
                 Policies::memory::prepare();
             }
             const auto address = s_.rec->trap_address;
-            auto       write   = [&]() -> std::expected<void, error> {
+            auto       write   = [&] -> std::expected<void, error> {
                 return Policies::memory::write(address, bytes);
             };
             return Policies::threads::template run_frozen<typename Policies::memory>(maps,

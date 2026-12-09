@@ -424,8 +424,10 @@ namespace shng::detail::arm32 {
             code_writer          w {out.code.data() + s.offset};
 
             // A thread at a fused ADD holds only the literal; the fused load redoes both.
-            out.maps[n]     = threads::ip_map {.from = i.address,
-                                               .to   = s.fused ? dest + slots[n - 1].offset : here};
+            out.maps[n] = threads::ip_map {
+                .from = i.address,
+                .to   = s.fused ? dest + slots[n - 1].offset : here,
+            };
             const auto back = [&](std::uintptr_t at, std::uintptr_t original) -> void {
                 out.back_maps[out.back_count++] = threads::ip_map {.from = at, .to = original};
             };

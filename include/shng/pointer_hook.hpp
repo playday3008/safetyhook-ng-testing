@@ -53,11 +53,13 @@ namespace shng {
                     return std::unexpected {original.error()};
                 }
                 basic_pointer_hook hook;
-                hook.s_ = state {.slot        = slot,
-                                 .original    = *original,
-                                 .destination = destination,
-                                 .enabled     = false,
-                                 .opts        = o};
+                hook.s_ = state {
+                    .slot        = slot,
+                    .original    = *original,
+                    .destination = destination,
+                    .enabled     = false,
+                    .opts        = o,
+                };
                 if (!o.start_disabled) {
                     if (auto r = hook.enable(); !r) {
                         return std::unexpected {r.error()};
@@ -149,9 +151,11 @@ namespace shng {
                 return slot_cas(s_.slot,
                                 from,
                                 to,
-                                slot_io {.protect         = protect,
-                                         .restore         = restore,
-                                         .lock_timeout_ms = s_.opts.lock_timeout_ms});
+                                slot_io {
+                                    .protect         = protect,
+                                    .restore         = restore,
+                                    .lock_timeout_ms = s_.opts.lock_timeout_ms,
+                                });
             }
 
             state s_ {};

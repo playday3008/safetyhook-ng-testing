@@ -62,9 +62,11 @@ namespace shng::detail::rv64 {
                 // C.BEQZ is funct3 110, C.BNEZ 111.
                 return {.funct3 = (i.raw >> 13) & 1U, .rs1 = i.reg, .rs2 = 0};
             }
-            return {.funct3 = (i.raw >> 12) & 7U,
-                    .rs1    = (i.raw >> 15) & 0x1FU,
-                    .rs2    = (i.raw >> 20) & 0x1FU};
+            return {
+                .funct3 = (i.raw >> 12) & 7U,
+                .rs1    = (i.raw >> 15) & 0x1FU,
+                .rs2    = (i.raw >> 20) & 0x1FU,
+            };
         }
 
         /// The branch with the opposite condition (BEQ<->BNE, BLT<->BGE, BLTU<->BGEU), branching

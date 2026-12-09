@@ -68,8 +68,10 @@ namespace shng::detail::rv64 {
 
     constexpr auto split_pcrel(std::int64_t delta) -> pcrel_parts {
         const std::int64_t hi = (delta + 0x800) >> 12;
-        return {.hi20 = static_cast<std::uint32_t>(hi) & 0xF'FFFFU,
-                .lo12 = static_cast<std::int32_t>(delta - (hi << 12))};
+        return {
+            .hi20 = static_cast<std::uint32_t>(hi) & 0xF'FFFFU,
+            .lo12 = static_cast<std::int32_t>(delta - (hi << 12)),
+        };
     }
 
     // Raw encoders. Register numbers are 0..31 and immediates fit their field; the callers check.

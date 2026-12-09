@@ -195,11 +195,13 @@ namespace shng::detail::x86 {
             return std::unexpected {i.error()};
         }
 
-        breakpoint_analysis out {.target     = target,
-                                 .insn       = *i,
-                                 .trap_size  = 1,
-                                 .slot_range = alloc::anywhere,
-                                 .slot_size  = k_jump_back_max + relocated_bound(*i)};
+        breakpoint_analysis out {
+            .target     = target,
+            .insn       = *i,
+            .trap_size  = 1,
+            .slot_range = alloc::anywhere,
+            .slot_size  = k_jump_back_max + relocated_bound(*i),
+        };
 #ifdef SHNG_ARCH_X64
         // A rip-relative operand is a rel32 from the copy; every branch and the way back have
         // an absolute form, so only operands constrain the slot.

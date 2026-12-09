@@ -38,7 +38,7 @@ namespace shng {
         /// stub.
         SHNG_API auto build_mid_stub(const alloc::allocation &stub,
                                      mid_user_fn              fn,
-                                     void                    *user,
+                                     void const              *user,
                                      std::uintptr_t           resume) -> std::expected<void, error>;
 
         /// Bytes allocated for a stub; at least the largest native stub (SysV x64, 574 bytes;

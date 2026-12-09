@@ -117,17 +117,21 @@ namespace shng::detail {
             constinit chunk *g_chunks = nullptr;
 
             auto map_of(chunk &c) -> granule_map {
-                return {.bits      = c.bits,
-                        .exec_base = c.exec_base,
-                        .first     = header_granules,
-                        .count     = chunk_granules};
+                return {
+                    .bits      = c.bits,
+                    .exec_base = c.exec_base,
+                    .first     = header_granules,
+                    .count     = chunk_granules,
+                };
             }
 
             auto at(chunk &c, std::size_t index, std::size_t size) -> alloc::allocation {
                 const std::size_t offset = index * granule;
-                return {.exec  = c.exec_base + offset,
-                        .write = reinterpret_cast<std::uintptr_t>(&c) + offset,
-                        .size  = size};
+                return {
+                    .exec  = c.exec_base + offset,
+                    .write = reinterpret_cast<std::uintptr_t>(&c) + offset,
+                    .size  = size,
+                };
             }
 
             auto align_down(std::uintptr_t x, std::uintptr_t g) -> std::uintptr_t {
@@ -166,7 +170,8 @@ namespace shng::detail {
 
                 // Probes candidate `c`, moves `up` or `down` to the next candidate in that
                 // direction, and returns whether the direction has candidates left.
-                auto step = [&](std::uintptr_t c, bool upward, std::uintptr_t &found) -> bool {
+                auto const step =
+                    [&](std::uintptr_t c, bool upward, std::uintptr_t &found) -> bool {
                     const auto r = os::query(c);
                     if (!r) {
                         return false;

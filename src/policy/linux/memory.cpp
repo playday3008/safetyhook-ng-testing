@@ -175,8 +175,10 @@ namespace shng::memory {
         // The descriptor holds the address space, not the opening thread, so it stays valid
         // after that thread exits. /proc/self/mem cannot be opened once the leader is a
         // zombie; kernels before 3.17 lack thread-self.
-        constexpr std::array<const char *, 2> k_mem_paths {"/proc/thread-self/mem",
-                                                           "/proc/self/mem"};
+        constexpr std::array<const char *, 2> k_mem_paths {
+            "/proc/thread-self/mem",
+            "/proc/self/mem",
+        };
         constinit shng::detail::mem_fd::cache g_mem;
     } // namespace
 

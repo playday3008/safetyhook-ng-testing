@@ -55,7 +55,7 @@ namespace shng::detail {
         static_assert(sizeof(vtable_block) % alignof(void *) == 0);
     } // namespace
 
-    auto copy_vtable(void *object) -> std::expected<vtable_block *, error> {
+    auto copy_vtable(void const *object) -> std::expected<vtable_block *, error> {
         const auto address = reinterpret_cast<std::uintptr_t>(object);
         if (object == nullptr || address % alignof(void *) != 0) {
             return make_error(errc::invalid_argument, address);

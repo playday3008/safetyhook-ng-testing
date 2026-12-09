@@ -184,9 +184,11 @@ namespace shng {
                 }
                 // Not std::max/min: a consumer may include <windows.h> without NOMINMAX.
                 const alloc::near_range &t = a->trampoline_range;
-                const alloc::near_range  range {.lo = t.lo > within.lo ? t.lo : within.lo,
-                                                .hi = t.hi < within.hi ? t.hi : within.hi};
-                const auto               mem = P::alloc::allocate(a->trampoline_size, range, o);
+                const alloc::near_range  range {
+                    .lo = t.lo > within.lo ? t.lo : within.lo,
+                    .hi = t.hi < within.hi ? t.hi : within.hi,
+                };
+                const auto mem = P::alloc::allocate(a->trampoline_size, range, o);
                 if (!mem) {
                     return std::unexpected {mem.error()};
                 }
@@ -209,21 +211,23 @@ namespace shng {
                 os::flush_icache(mem->exec, plan->trampoline_size);
 
                 basic_inline_hook hook;
-                hook.s_ = state {.target         = target,
-                                 .destination    = destination,
-                                 .original_entry = plan->original_entry,
-                                 .patch_address  = plan->patch_address,
-                                 .trampoline     = *mem,
-                                 .patch          = plan->patch,
-                                 .original       = plan->original,
-                                 .patch_size     = plan->patch_size,
-                                 .maps           = plan->maps,
-                                 .map_count      = plan->map_count,
-                                 .back_maps      = plan->back_maps,
-                                 .back_count     = plan->back_count,
-                                 .form           = form,
-                                 .enabled        = false,
-                                 .opts           = o};
+                hook.s_ = state {
+                    .target         = target,
+                    .destination    = destination,
+                    .original_entry = plan->original_entry,
+                    .patch_address  = plan->patch_address,
+                    .trampoline     = *mem,
+                    .patch          = plan->patch,
+                    .original       = plan->original,
+                    .patch_size     = plan->patch_size,
+                    .maps           = plan->maps,
+                    .map_count      = plan->map_count,
+                    .back_maps      = plan->back_maps,
+                    .back_count     = plan->back_count,
+                    .form           = form,
+                    .enabled        = false,
+                    .opts           = o,
+                };
                 return hook;
             }
 
@@ -232,7 +236,7 @@ namespace shng {
                 if constexpr (requires { P::memory::prepare(); }) {
                     P::memory::prepare();
                 }
-                auto write = [&]() -> std::expected<void, error> {
+                auto write = [&] -> std::expected<void, error> {
                     return P::memory::write(s_.patch_address, bytes);
                 };
                 return P::threads::template run_frozen<typename P::memory>(maps, write, s_.opts);

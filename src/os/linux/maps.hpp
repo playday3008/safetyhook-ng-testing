@@ -62,8 +62,10 @@ namespace shng::detail::maps {
     /// the emulator's host mappings, where guest code is not executable. /proc/thread-self
     /// needs Linux 3.17.
     inline constexpr sources k_maps {.self = "/proc/self/maps", .thread = "/proc/thread-self/maps"};
-    inline constexpr sources k_smaps {.self   = "/proc/self/smaps",
-                                      .thread = "/proc/thread-self/smaps"};
+    inline constexpr sources k_smaps {
+        .self   = "/proc/self/smaps",
+        .thread = "/proc/thread-self/smaps",
+    };
 
     /// Calls `fn` for each mapping listed in the maps file `from` until it returns false.
     /// Streams the file through a stack buffer and never touches the heap.

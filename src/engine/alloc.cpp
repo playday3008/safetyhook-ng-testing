@@ -65,28 +65,34 @@ namespace shng::alloc {
             return make_error(errc::invalid_argument);
         }
         const detail::alloc_lock  lock;
-        const detail::granule_map map {.bits      = a->bits_,
-                                       .exec_base = a->exec_base_,
-                                       .first     = 0,
-                                       .count     = a->granules_};
-        const auto                i = map.find(size, range);
+        const detail::granule_map map {
+            .bits      = a->bits_,
+            .exec_base = a->exec_base_,
+            .first     = 0,
+            .count     = a->granules_,
+        };
+        const auto i = map.find(size, range);
         if (i == detail::no_run) {
             return make_error(errc::no_memory_in_range, range.lo);
         }
         map.mark(i, size, true);
         const std::size_t offset = i * detail::granule;
-        return allocation {.exec  = a->exec_base_ + offset,
-                           .write = a->write_base_ + offset,
-                           .size  = size};
+        return allocation {
+            .exec  = a->exec_base_ + offset,
+            .write = a->write_base_ + offset,
+            .size  = size,
+        };
     }
 
     void user::free(const allocation &a) {
         const detail::alloc_lock lock;
         for (arena *ar = g_arenas; ar != nullptr; ar = ar->next_) {
-            const detail::granule_map map {.bits      = ar->bits_,
-                                           .exec_base = ar->exec_base_,
-                                           .first     = 0,
-                                           .count     = ar->granules_};
+            const detail::granule_map map {
+                .bits      = ar->bits_,
+                .exec_base = ar->exec_base_,
+                .first     = 0,
+                .count     = ar->granules_,
+            };
             if (map.contains(a.exec)) {
                 map.mark(map.index_of(a.exec), a.size, false);
                 return;
@@ -102,7 +108,9 @@ namespace shng::alloc {
         constexpr auto max    = ~std::uintptr_t {0};
         const auto     bottom = std::min(lo, hi);
         const auto     top    = std::max(lo, hi);
-        return {.lo = top > reach ? top - reach : 0,
-                .hi = bottom > max - reach ? max : bottom + reach};
+        return {
+            .lo = top > reach ? top - reach : 0,
+            .hi = bottom > max - reach ? max : bottom + reach,
+        };
     }
 } // namespace shng::alloc

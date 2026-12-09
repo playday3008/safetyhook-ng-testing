@@ -132,6 +132,7 @@ namespace shng::detail {
     }
 
     void freeze_lock_release() {
+        // NOLINTNEXTLINE(misc-static-assert)
         assert(g_owner.load(std::memory_order_relaxed) == current_thread());
         if (g_depth.fetch_sub(1, std::memory_order_relaxed) == 1) {
             g_owner.store(0, std::memory_order_release);
