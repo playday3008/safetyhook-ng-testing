@@ -35,9 +35,12 @@
 #include <shng/policy/default_policies.hpp>
 #include <shng/policy/threads.hpp>
 
-#include "policy/posix/signal_freeze.hpp"
 #include "support/code_buffer.hpp"
 #include "support/signal_stop_support.hpp"
+
+#ifdef SHNG_ARCH_ARM32
+#    include "policy/posix/signal_freeze.hpp"
+#endif
 
 namespace {
     using namespace shng;
