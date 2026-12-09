@@ -31,7 +31,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: ./.github/actions/setup-llvm
         with:
@@ -138,7 +138,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: ./.github/actions/setup-llvm
         if: matrix.toolchain == 'llvm'
@@ -152,7 +152,7 @@ jobs:
           gcc-version: ${{ env.GCC_VERSION }}
           multilib: ${{ matrix.multilib && 'true' || 'false' }}
 
-      - uses: docker/setup-qemu-action@v4.4.0
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         if: matrix.qemu
         with:
           platforms: ${{ matrix.qemu }}
@@ -200,12 +200,12 @@ jobs:
           - { release: '15.1', arch: riscv64 }
           - { release: '15.1', arch: armv7 }
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Base clang is the compiler. The x86 preset builds against the base system's lib32.
       - name: Build and test on amd64
         if: matrix.arch == 'amd64'
-        uses: vmactions/freebsd-vm@v1.6.0
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
           release: ${{ matrix.release }}
           arch: ${{ matrix.arch }}
@@ -218,7 +218,7 @@ jobs:
 
       - name: Build and test on aarch64
         if: matrix.arch == 'aarch64'
-        uses: vmactions/freebsd-vm@v1.6.0
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
           release: ${{ matrix.release }}
           arch: ${{ matrix.arch }}
@@ -250,7 +250,7 @@ jobs:
 
       - name: Test on riscv64
         if: matrix.arch == 'riscv64'
-        uses: vmactions/freebsd-vm@v1.6.0
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
           release: ${{ matrix.release }}
           arch: ${{ matrix.arch }}
@@ -282,7 +282,7 @@ jobs:
       # The guest is the aarch64 one: its arm64 kernel runs the 32-bit binary through freebsd32.
       - name: Test on armv7
         if: matrix.arch == 'armv7'
-        uses: vmactions/freebsd-vm@v1.6.0
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
           release: ${{ matrix.release }}
           arch: aarch64
