@@ -20,7 +20,7 @@ concurrency:
 jobs:
   format:
     name: Format Check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 3
     defaults:
       run:
@@ -40,7 +40,7 @@ jobs:
 
   stubs:
     name: Stub Check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     defaults:
       run:
@@ -58,7 +58,7 @@ jobs:
 
   tidy:
     name: Clang-Tidy
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     defaults:
       run:
@@ -93,7 +93,7 @@ jobs:
 
   linux:
     name: Linux (${{ matrix.preset }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -149,7 +149,7 @@ jobs:
 
   linux-arm64:
     name: Linux ARM64 (${{ matrix.preset }})
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -199,7 +199,7 @@ jobs:
 
   module:
     name: Linux (linux-x64-clang-module)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     defaults:
       run:
@@ -229,7 +229,7 @@ jobs:
 
   linux-rv64:
     name: Linux RV64 (${{ matrix.preset }} ${{ matrix.config }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 240
     strategy:
       fail-fast: false
@@ -256,7 +256,7 @@ jobs:
 
   linux-arm32:
     name: Linux ARM32 (${{ matrix.preset }} ${{ matrix.config }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 240
     strategy:
       fail-fast: false
@@ -284,7 +284,7 @@ jobs:
 
   linux-musl:
     name: Linux musl (${{ matrix.preset }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -330,7 +330,7 @@ jobs:
 
   windows-arm64:
     name: Windows (windows-arm64)
-    runs-on: windows-11-arm
+    runs-on: windows-11-vs2026-arm
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -352,7 +352,7 @@ jobs:
 
   freebsd:
     name: FreeBSD ${{ matrix.release }} ${{ matrix.arch }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: ${{ matrix.arch == 'amd64' && 45 || matrix.arch == 'armv7' && 300 || 180 }}
     strategy:
       fail-fast: false
