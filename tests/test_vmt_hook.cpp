@@ -20,10 +20,20 @@
 
 // Virtual functions use thiscall on x86 under the MSVC ABI; free functions standing in for them
 // have to match.
-#if defined(SHNG_ARCH_X86) && defined(_MSC_VER)
+#if defined(SHNG_ARCH_X86) && defined(_MSC_VER) && !defined(__clang__)
+// cl accepts thiscall only on member functions. fastcall takes `this` in ecx as thiscall does and
+// pops the stack the same way, so a fastcall function with an unused edx parameter stands in.
+#    define SHNG_TEST_THISCALL __fastcall
+#    define SHNG_TEST_EDX      , void *
+#    define SHNG_TEST_EDX_ARG  , nullptr
+#elif defined(SHNG_ARCH_X86) && defined(_MSC_VER)
 #    define SHNG_TEST_THISCALL __thiscall
+#    define SHNG_TEST_EDX
+#    define SHNG_TEST_EDX_ARG
 #else
 #    define SHNG_TEST_THISCALL
+#    define SHNG_TEST_EDX
+#    define SHNG_TEST_EDX_ARG
 #endif
 
 // External linkage, so the compiler cannot treat the class hierarchy as closed and
@@ -53,20 +63,20 @@ namespace {
     using shng_test_vmt::base;
     using shng_test_vmt::derived;
 
-    using method = int SHNG_TEST_THISCALL(base *, int);
+    using method = int SHNG_TEST_THISCALL(base *SHNG_TEST_EDX, int);
 
     vm_hook<method> g_f;
     vm_hook<method> g_g;
 
-    auto SHNG_TEST_THISCALL hooked_f(base *self, int x) -> int {
-        return g_f.original()(self, x) * 100;
+    auto SHNG_TEST_THISCALL hooked_f(base *self SHNG_TEST_EDX, int x) -> int {
+        return g_f.original()(self SHNG_TEST_EDX_ARG, x) * 100;
     }
 
-    auto SHNG_TEST_THISCALL hooked_g(base *self, int x) -> int {
-        return -g_g.original()(self, x);
+    auto SHNG_TEST_THISCALL hooked_g(base *self SHNG_TEST_EDX, int x) -> int {
+        return -g_g.original()(self SHNG_TEST_EDX_ARG, x);
     }
 
-    auto SHNG_TEST_THISCALL fixed_f(base * /*self*/, int x) -> int {
+    auto SHNG_TEST_THISCALL fixed_f(base * /*self*/ SHNG_TEST_EDX, int x) -> int {
         return x - 1000;
     }
 
@@ -136,11 +146,11 @@ namespace {
     };
 
     /// Stand-ins for virtual functions in hand-built vtables.
-    auto SHNG_TEST_THISCALL fake_a(base * /*self*/, int x) -> int {
+    auto SHNG_TEST_THISCALL fake_a(base * /*self*/ SHNG_TEST_EDX, int x) -> int {
         return x + 1;
     }
 
-    auto SHNG_TEST_THISCALL fake_b(base * /*self*/, int x) -> int {
+    auto SHNG_TEST_THISCALL fake_b(base * /*self*/ SHNG_TEST_EDX, int x) -> int {
         return x + 2;
     }
 
@@ -170,7 +180,7 @@ TEST_CASE("vmt hook redirects a virtual call", "[vmt]") {
     CHECK(call_f(obj, 1) == 6);
     REQUIRE(vmt->apply(&obj).has_value());
     CHECK(call_f(obj, 1) == 600);
-    CHECK(g_f.original()(&obj, 1) == 6);
+    CHECK(g_f.original()(&obj SHNG_TEST_EDX_ARG, 1) == 6);
     CHECK(call_g(obj, 2) == 10);
     g_f.reset();
 }
@@ -232,7 +242,7 @@ TEST_CASE("vm_hook outlives vmt_hook", "[vmt]") {
     }
     CHECK(vptr_of(&obj) == original);
     REQUIRE(static_cast<bool>(h));
-    CHECK(h.original()(&obj, 1) == 6);
+    CHECK(h.original()(&obj SHNG_TEST_EDX_ARG, 1) == 6);
     h.reset();
     CHECK(!h);
 }
@@ -459,7 +469,7 @@ TEST_CASE("vmt and vm hooks move", "[vmt]") {
     STATIC_REQUIRE(!std::is_copy_constructible_v<vmt_hook<>>);
     STATIC_REQUIRE(!std::is_copy_constructible_v<vm_hook<method>>);
     STATIC_REQUIRE(std::is_same_v<decltype(std::declval<vm_hook<method> &>().original()),
-                                  int(SHNG_TEST_THISCALL *)(base *, int)>);
+                                  int(SHNG_TEST_THISCALL *)(base * SHNG_TEST_EDX, int)>);
 
     base        obj;
     void *const original = vptr_of(&obj);
@@ -480,7 +490,7 @@ TEST_CASE("vmt and vm hooks move", "[vmt]") {
     CHECK(!vmt);
     other = vmt_hook<> {};
     CHECK(vptr_of(&obj) == original);
-    CHECK(moved.original()(&obj, 1) == 6);
+    CHECK(moved.original()(&obj SHNG_TEST_EDX_ARG, 1) == 6);
 }
 
 TEST_CASE("vtable copy is freed with its last reference", "[.isolated_vmt]") {

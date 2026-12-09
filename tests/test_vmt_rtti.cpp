@@ -7,10 +7,17 @@
 #include <shng/config.hpp>
 #include <shng/vmt_hook.hpp>
 
-#if defined(SHNG_ARCH_X86) && defined(_MSC_VER)
+#if defined(SHNG_ARCH_X86) && defined(_MSC_VER) && !defined(__clang__)
+// cl accepts thiscall only on member functions. fastcall takes `this` in ecx as thiscall does and
+// pops the stack the same way, so a fastcall function with an unused edx parameter stands in.
+#    define SHNG_TEST_THISCALL __fastcall
+#    define SHNG_TEST_EDX      , void *
+#elif defined(SHNG_ARCH_X86) && defined(_MSC_VER)
 #    define SHNG_TEST_THISCALL __thiscall
+#    define SHNG_TEST_EDX
 #else
 #    define SHNG_TEST_THISCALL
+#    define SHNG_TEST_EDX
 #endif
 
 // External linkage, so the compiler cannot treat the class hierarchy as closed and
@@ -47,9 +54,9 @@ namespace {
     using shng_test_vmt_rtti::dog;
     using shng_test_vmt_rtti::pet;
 
-    using speak_fn = int SHNG_TEST_THISCALL(animal *);
+    using speak_fn = int SHNG_TEST_THISCALL(animal *SHNG_TEST_EDX);
 
-    auto SHNG_TEST_THISCALL hooked_speak(animal * /*self*/) -> int {
+    auto SHNG_TEST_THISCALL hooked_speak(animal * /*self*/ SHNG_TEST_EDX) -> int {
         return 3;
     }
 } // namespace

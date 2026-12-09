@@ -21,15 +21,22 @@
 #include <shng.hpp>
 
 // Under the MSVC ABI on x86 a virtual method is called with thiscall (the object pointer in ecx),
-// so the free function standing in for one must use it too. Only clang-cl accepts __thiscall on a
-// free function. Every other ABI passes the object pointer as an ordinary first argument.
-#if defined(SHNG_ARCH_X86) && defined(_MSC_VER)
-#    ifndef __clang__
-#        error "x86 MSVC ABI: build with clang-cl, MSVC rejects __thiscall on free functions"
-#    endif
+// so the free function standing in for one must match. clang-cl accepts __thiscall on a free
+// function. MSVC accepts it only on members, so with MSVC the stand-in is __fastcall with an
+// unused second parameter: fastcall also takes the object in ecx (the unused one is edx) and pops
+// the stack the same way. Every other ABI passes the object pointer as an ordinary first argument.
+#if defined(SHNG_ARCH_X86) && defined(_MSC_VER) && !defined(__clang__)
+#    define EXAMPLE_THISCALL __fastcall
+#    define EXAMPLE_EDX      , void *
+#    define EXAMPLE_EDX_ARG  , nullptr
+#elif defined(SHNG_ARCH_X86) && defined(_MSC_VER)
 #    define EXAMPLE_THISCALL __thiscall
+#    define EXAMPLE_EDX
+#    define EXAMPLE_EDX_ARG
 #else
 #    define EXAMPLE_THISCALL
+#    define EXAMPLE_EDX
+#    define EXAMPLE_EDX_ARG
 #endif
 
 // A named namespace, not an anonymous one: with internal linkage the compiler can see every class
@@ -64,15 +71,15 @@ namespace {
     using example_vmt::monster;
 
     // The method's type as a free function: the object pointer comes first.
-    using take_damage_fn = int EXAMPLE_THISCALL(monster *, int);
+    using take_damage_fn = int EXAMPLE_THISCALL(monster *EXAMPLE_EDX, int);
 
     constexpr int k_take_damage_index = 0;
 
     // The replacement reaches the real method through this hook's original().
     shng::vm_hook<take_damage_fn> g_take_damage;
 
-    auto EXAMPLE_THISCALL halved_damage(monster *self, int amount) -> int {
-        return g_take_damage.original()(self, amount / 2);
+    auto EXAMPLE_THISCALL halved_damage(monster *self EXAMPLE_EDX, int amount) -> int {
+        return g_take_damage.original()(self EXAMPLE_EDX_ARG, amount / 2);
     }
 
     // Calls through a volatile pointer: the compiler cannot know the object's dynamic type, so

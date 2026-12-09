@@ -125,10 +125,12 @@ namespace shng {
 
     /// One redirected entry of a vmt_hook's vtable copy. `Sig` is a free-function type taking
     /// the object pointer first, `R(S *, A...)`; on x86 under the MSVC ABI virtual functions are
-    /// thiscall, so it must be `R __thiscall(S *, A...)` (Clang only; MSVC rejects thiscall on
-    /// free functions). Under the MSVC ABI a method returning a class by value takes its hidden
-    /// return pointer after `this`, which no free-function `Sig` expresses, so such methods are
-    /// not supported.
+    /// thiscall, so it must be `R __thiscall(S *, A...)`. MSVC rejects thiscall on free
+    /// functions; there, `R __fastcall(S *, void *, A...)` stands in: fastcall also takes the
+    /// object in ecx and pops the stack as thiscall does, and the unused second parameter is
+    /// edx. Pass anything for it when calling original(). Under the MSVC ABI a method returning a
+    /// class by value takes its hidden return pointer after `this`, which no free-function `Sig`
+    /// expresses, so such methods are not supported.
     ///
     /// Move-only. Holds a reference to the vtable copy, so original() stays valid and reset()
     /// stays safe after the vmt_hook is gone. Destroying or resetting the hook writes the
