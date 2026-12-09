@@ -2234,7 +2234,7 @@ namespace {
         g_hits  = 0;
         auto bp = breakpoint_hook<none_policies>::create(at(code), &count_hit, {}, kind);
         REQUIRE(bp.has_value());
-        const auto trap = code.address();
+        const auto trap    = code.address();
         const auto refused = [&](const error &e) -> void {
             CHECK(e.code == errc::invalid_argument);
             CHECK(e.address == trap);
@@ -2273,13 +2273,11 @@ namespace {
         std::memcpy(bytes.data() + k_call_out_imm, &callee, sizeof(callee));
         auto call = test::make_code(bytes);
         REQUIRE(call.address() != 0);
-        auto on_call = breakpoint_hook<none_policies>::create(at(call, k_call_out_at),
-                                                              &count_hit,
-                                                              {},
-                                                              kind);
+        auto on_call =
+            breakpoint_hook<none_policies>::create(at(call, k_call_out_at), &count_hit, {}, kind);
         REQUIRE(on_call.has_value());
-        auto cs = call_site_hook<void_fn, none_policies>::create(at(call, k_call_out_at),
-                                                                 &return_41);
+        auto cs =
+            call_site_hook<void_fn, none_policies>::create(at(call, k_call_out_at), &return_41);
         REQUIRE_FALSE(cs.has_value());
         CHECK(cs.error().code == errc::invalid_argument);
         CHECK(cs.error().address == call.address() + k_call_out_at);
@@ -2288,10 +2286,8 @@ namespace {
                                                                       &return_41,
                                                                       {.start_disabled = true});
         REQUIRE(late_cs.has_value());
-        on_call = breakpoint_hook<none_policies>::create(at(call, k_call_out_at),
-                                                         &count_hit,
-                                                         {},
-                                                         kind);
+        on_call =
+            breakpoint_hook<none_policies>::create(at(call, k_call_out_at), &count_hit, {}, kind);
         REQUIRE(on_call.has_value());
         const auto cs_enabled = late_cs->enable();
         REQUIRE_FALSE(cs_enabled.has_value());
@@ -2716,15 +2712,16 @@ namespace {
         std::optional<breakpoint_hook<P>> hook;
         std::atomic<bool>                 reset_now {false};
         std::atomic<int>                  calls {0};
-        auto h = breakpoint_hook<P>::create(at(code, k_add_at),
-                                            [&](context &) {
-                                                calls.fetch_add(1);
-                                                if (reset_now.exchange(false)) {
-                                                    hook->reset();
-                                                }
-                                            },
-                                            {},
-                                            kind);
+        auto                              h = breakpoint_hook<P>::create(
+            at(code, k_add_at),
+            [&](context &) {
+                calls.fetch_add(1);
+                if (reset_now.exchange(false)) {
+                    hook->reset();
+                }
+            },
+            {},
+            kind);
         REQUIRE(h.has_value());
         hook.emplace(std::move(*h));
 

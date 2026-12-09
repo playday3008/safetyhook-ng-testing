@@ -68,8 +68,9 @@ namespace shng {
                     return make_error(enabling ? errc::already_enabled : errc::not_enabled,
                                       h->s_.target);
                 }
-                if (const auto trap = detail::bp::published_in(
-                        h->s_.patch_address, h->s_.patch_address + h->s_.patch_size);
+                if (const auto trap =
+                        detail::bp::published_in(h->s_.patch_address,
+                                                 h->s_.patch_address + h->s_.patch_size);
                     enabling && trap != 0) {
                     return make_error(errc::invalid_argument, trap);
                 }

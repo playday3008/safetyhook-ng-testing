@@ -1197,10 +1197,10 @@ TEST_CASE("a thread's exit traps are forgotten once one is taken", "[breakpoint]
     auto code = shng::test::make_code(k_target);
     REQUIRE(code.address() != 0);
     bp::record rec {};
-    rec.resume        = 0x1000;
-    rec.return_trap   = code.address();
-    rec.branch_target = 0x2000;
-    rec.branch_trap   = code.address() + 4;
+    rec.resume            = 0x1000;
+    rec.return_trap       = code.address();
+    rec.branch_target     = 0x2000;
+    rec.branch_trap       = code.address() + 4;
     std::uintptr_t first  = 0;
     std::uintptr_t again  = 0;
     std::uintptr_t branch = 0;
