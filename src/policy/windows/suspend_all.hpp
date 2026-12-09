@@ -11,6 +11,10 @@
 #include <shng/policy/threads.hpp>
 
 namespace shng::detail {
+#ifdef _MSC_VER
+#    pragma warning(push)
+#    pragma warning(disable : 4324)
+#endif
     /// A thread win_suspend_all_visit() holds suspended.
     struct frozen_thread {
         /// What the visit's `context_flags` select of the thread's context, as it stopped.
@@ -20,6 +24,9 @@ namespace shng::detail {
         /// False if the thread was terminated while suspended.
         bool live;
     };
+#ifdef _MSC_VER
+#    pragma warning(pop)
+#endif
 
     /// The freeze of threads::win_suspend_all, for work other than a patch: holding the freeze
     /// lock, suspends every other thread of the process, enumerating with `e` again until a

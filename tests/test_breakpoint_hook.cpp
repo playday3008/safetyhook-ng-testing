@@ -64,6 +64,15 @@
 #include "support/code_buffer.hpp"
 #include "support/counting_heap.hpp"
 
+// GCC can otherwise see through a noinline function and drop the call.
+#if defined(_MSC_VER)
+#    define SHNG_TEST_NOINLINE __declspec(noinline)
+#elif defined(__clang__)
+#    define SHNG_TEST_NOINLINE [[gnu::noinline]]
+#else
+#    define SHNG_TEST_NOINLINE [[gnu::noipa]]
+#endif
+
 namespace {
     using namespace shng;
 
@@ -991,13 +1000,7 @@ namespace {
 #endif
 
 #ifdef SHNG_ARCH_ARM32
-    // Compiled in each state, whatever the compiler defaults to. GCC can otherwise see through
-    // a noinline function and drop the call.
-#    ifdef __clang__
-#        define SHNG_TEST_NOINLINE [[gnu::noinline]]
-#    else
-#        define SHNG_TEST_NOINLINE [[gnu::noipa]]
-#    endif
+    // Compiled in each state, whatever the compiler defaults to.
     [[gnu::target("arm")]] SHNG_TEST_NOINLINE auto compiled_target_a32(int a, int b) -> int {
         volatile int x = a;
         volatile int y = b;
@@ -1018,7 +1021,7 @@ namespace {
                     : reinterpret_cast<std::uintptr_t>(&compiled_target_a32));
     }
 #else
-    [[gnu::noinline]] auto compiled_target_fn(int a, int b) -> int {
+    SHNG_TEST_NOINLINE auto compiled_target_fn(int a, int b) -> int {
         volatile int x = a;
         volatile int y = b;
         return (x * 3) + y;
@@ -1130,7 +1133,7 @@ namespace {
 } // namespace
 
 // The ARM32 round trip, in either state, is with the ARM32 cases at the end.
-#ifndef SHNG_ARCH_ARM32
+#if !defined(SHNG_ARCH_ARM32) && (!defined(_MSC_VER) || defined(__clang__))
 extern "C" {
 /// Loads every register from `in`, runs the one-byte nop at shng_test_bp_roundtrip_site,
 /// then stores every register to `out`.
@@ -2215,11 +2218,11 @@ TEST_CASE("second breakpoint on the same target is refused", "[breakpoint]") {
 }
 
 namespace {
-    [[gnu::noinline]] auto plus_ten(int x) -> int {
+    SHNG_TEST_NOINLINE auto plus_ten(int x) -> int {
         return x + 10;
     }
 
-    [[gnu::noinline]] auto return_41() -> int {
+    SHNG_TEST_NOINLINE auto return_41() -> int {
         return 41;
     }
 
@@ -2404,7 +2407,7 @@ namespace {
     }
 
     /// In a function of its own: clang guards only the calls inside a __try block.
-    [[gnu::noinline]] void debugbreak() {
+    SHNG_TEST_NOINLINE void debugbreak() {
         __debugbreak();
     }
 
@@ -2474,7 +2477,7 @@ namespace {
     /// passed to NtRaiseException; RtlRaiseException would replace the address with its
     /// caller's. A handler that continues execution at previous::resume_at, which this sets,
     /// makes it return.
-    [[gnu::noinline]] void raise_breakpoint_at(std::uintptr_t address) {
+    SHNG_TEST_NOINLINE void raise_breakpoint_at(std::uintptr_t address) {
         const auto raise = reinterpret_cast<nt_raise_exception_fn>(
             GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtRaiseException"));
         REQUIRE(raise != nullptr);
@@ -2767,8 +2770,9 @@ TEST_CASE("reset from a hardware callback with default policies while another th
     // The freeze in disable() meets the other thread inside Wine's handling of a hit, where it
     // never answers Get/SetThreadContext: the documented Wine hang.
     SKIP("a hardware disable while another thread hits the hook hangs under Wine");
-#endif
+#else
     reset_from_callback_while_another_runs(breakpoint_kind::hardware);
+#endif
 }
 
 TEST_CASE("observer sees the trap bytes with patch_kind::breakpoint", "[breakpoint]") {
@@ -5175,7 +5179,7 @@ namespace {
     alignas(8) int g_watched = 0;
 
     /// A function no hook ever targets, for a debug register of the test's own.
-    [[gnu::noinline]] auto foreign_dr_target(int x) -> int {
+    SHNG_TEST_NOINLINE auto foreign_dr_target(int x) -> int {
         volatile int y = x;
         return y + 1;
     }
@@ -5250,7 +5254,7 @@ TEST_CASE("a refresh that finds the debug register taken on a new thread arms no
     const std::uint32_t slot = [&] {
         const auto regs = debug_registers_of(before.native_handle());
         for (std::uint32_t n = 0; n < 4; ++n) {
-            if ((regs[4] & (1U << (2 * n))) != 0) {
+            if (((regs[4] >> (2 * n)) & 1U) != 0) {
                 return n;
             }
         }
@@ -5429,7 +5433,7 @@ TEST_CASE("a hit left over from a disabled hardware hook runs the instruction un
 
 namespace {
     /// A write to g_watched, for a watchpoint of the test's own.
-    [[gnu::noinline]] auto write_watched(int x) -> int {
+    SHNG_TEST_NOINLINE auto write_watched(int x) -> int {
         *static_cast<volatile int *>(&g_watched) = x;
         return x + 1;
     }
@@ -5438,7 +5442,7 @@ namespace {
     auto slot_holding(HANDLE thread, std::uintptr_t address) -> unsigned {
         const auto regs = debug_registers_of(thread);
         for (unsigned n = 0; n < 4; ++n) {
-            if (regs.at(n) == address && (regs[4] & (1U << (2 * n))) != 0) {
+            if (regs.at(n) == address && ((regs[4] >> (2 * n)) & 1U) != 0) {
                 return n;
             }
         }

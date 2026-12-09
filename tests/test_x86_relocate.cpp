@@ -554,7 +554,8 @@ TEST_CASE("relocated output size limit", "[x86]") {
     constexpr std::uintptr_t  a = 0x7FF0'0000'0000;
     std::vector<std::uint8_t> in;
     for (int i = 0; i < 13; ++i) {
-        for (const std::uint8_t b : {0x0F, 0x84, 0x00, 0x00, 0x00, 0x10}) {
+        for (const std::uint8_t b :
+             std::to_array<std::uint8_t>({0x0F, 0x84, 0x00, 0x00, 0x00, 0x10})) {
             in.push_back(b);
         }
     }

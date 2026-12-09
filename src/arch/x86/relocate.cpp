@@ -343,7 +343,8 @@ namespace shng::detail::x86 {
                 }
                 case form::call_abs:
                     // call [rip+2]; jmp +8; dq target
-                    for (const std::uint8_t b : {0xFF, 0x15, 0x02, 0x00, 0x00, 0x00, 0xEB, 0x08}) {
+                    for (const std::uint8_t b : std::to_array<std::uint8_t>(
+                             {0xFF, 0x15, 0x02, 0x00, 0x00, 0x00, 0xEB, 0x08})) {
                         w.u8(b);
                     }
                     w.u64(to);

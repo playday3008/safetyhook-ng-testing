@@ -396,7 +396,11 @@ namespace shng::detail::rv64 {
                     w.u32(jal(rd, pc_delta(here, to)));
                     break;
                 case form::call_pcrel:
-                    for (const std::uint32_t word : encode_auipc_jalr(here, to, rd, rd)) {
+                    for (const std::uint32_t word :
+                         encode_auipc_jalr(here,
+                                           to,
+                                           static_cast<std::uint8_t>(rd),
+                                           static_cast<std::uint8_t>(rd))) {
                         w.u32(word);
                     }
                     back(4, i.address);

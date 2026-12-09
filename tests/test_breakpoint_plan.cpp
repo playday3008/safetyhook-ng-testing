@@ -1344,7 +1344,7 @@ namespace {
             }
             CHECK(arm32::is_udf_t16(arm32::k_trap_t16));
             for (const std::uint16_t claimed :
-                 {0xDE00U, 0xDE01U, 0xDE02U, 0xDE18U, 0xDEFEU, 0xDEFFU}) {
+                 std::to_array<std::uint16_t>({0xDE00, 0xDE01, 0xDE02, 0xDE18, 0xDEFE, 0xDEFF})) {
                 CHECK(arm32::k_trap_t16 != claimed);
             }
             CHECK(arm32::is_udf_t32(0xF7F0U, 0xA000U));

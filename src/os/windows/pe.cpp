@@ -79,7 +79,8 @@ namespace shng::detail::pe {
             return make_error(errc::invalid_argument, base);
         }
         img.size      = opt.SizeOfImage;
-        img.dir_count = std::min<std::uint32_t>(opt.NumberOfRvaAndSizes, img.dirs.size());
+        img.dir_count = std::min<std::uint32_t>(opt.NumberOfRvaAndSizes,
+                                                static_cast<std::uint32_t>(img.dirs.size()));
         for (std::uint32_t i = 0; i < img.dir_count; ++i) {
             // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             img.dirs[i] = {.rva  = opt.DataDirectory[i].VirtualAddress,

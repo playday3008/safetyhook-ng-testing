@@ -8,6 +8,7 @@
 #    include <cstddef>
 #    include <cstdint>
 
+#    include <array>
 #    include <initializer_list>
 #    include <span>
 #    include <vector>
@@ -290,7 +291,7 @@ TEST_CASE("rv64 inline analysis", "[rv64]") {
         // Every candidate referenced: t3, t4, t5 by the first, t1 and t6 by the second.
         CHECK(analyze_error(jump_form::rel32, le({k_add_t3, k_add_t1, k_ret})) ==
               errc::unsupported_instruction);
-        for (const std::uint8_t bad : {2, 3, 4, 32}) {
+        for (const std::uint8_t bad : std::to_array<std::uint8_t>({2, 3, 4, 32})) {
             CAPTURE(bad);
             CHECK(
                 analyze_error(jump_form::rel32, code, k_target, patch_site::function_entry, bad) ==
