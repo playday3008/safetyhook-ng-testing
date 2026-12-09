@@ -12,16 +12,21 @@ on:
 
 env:
   LLVM_VERSION: '23'
+  GCC_VERSION: '15'
 
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  format:
-    name: Format Check
+  lint:
+    name: Lint (${{ matrix.check }})
     runs-on: ubuntu-26.04
-    timeout-minutes: 3
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [format, tidy, stubs]
     defaults:
       run:
         shell: bash
@@ -31,59 +36,35 @@ jobs:
       - uses: ./.github/actions/setup-llvm
         with:
           llvm-version: ${{ env.LLVM_VERSION }}
-          extra-tools: clang-format
+          extra-tools: clang clang++ clang-format clang-tidy llvm-objcopy
 
       - name: clang-format check
+        if: matrix.check == 'format'
         run: |
           find $(ls -d include src tests module examples 2>/dev/null) -type f \( -name '*.cpp' -o -name '*.hpp' -o -name '*.cppm' \) -print0 \
             | xargs -0 clang-format --dry-run --Werror
 
-  stubs:
-    name: Stub Check
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: ./.github/actions/setup-llvm
-        with:
-          llvm-version: ${{ env.LLVM_VERSION }}
-          extra-tools: clang llvm-objcopy
-
       - name: Check generated mid-hook stubs
+        if: matrix.check == 'stubs'
         run: python3 -I tools/gen_stubs.py --check
 
-  tidy:
-    name: Clang-Tidy
-    runs-on: ubuntu-26.04
-    timeout-minutes: 15
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: ./.github/actions/setup-llvm
-        with:
-          llvm-version: ${{ env.LLVM_VERSION }}
-          extra-tools: clang clang++ clang-tidy
-
       - name: Configure
+        if: matrix.check == 'tidy'
         run: cmake --preset linux-x64-clang
 
       - name: Build Debug
+        if: matrix.check == 'tidy'
         run: cmake --build --preset linux-x64-clang-debug
 
       - name: Filter compile DB to Debug
+        if: matrix.check == 'tidy'
         run: |
           dir=build/linux-x64-clang
           python3 -c "import json,sys;j=[e for e in json.load(sys.stdin) if '/Debug/' in e.get('command','')];assert j,'empty compile db after Debug filter';json.dump(j,sys.stdout)" < "$dir/compile_commands.json" > "$dir/cc_debug.json"
           mv "$dir/cc_debug.json" "$dir/compile_commands.json"
 
       - name: clang-tidy check
+        if: matrix.check == 'tidy'
         run: |
           dir=build/linux-x64-clang
           jq -r '.[].file' "$dir/compile_commands.json" \
@@ -91,264 +72,119 @@ jobs:
             | sort -u \
             | xargs -r -P "$(nproc)" -n 1 clang-tidy -p "$dir" --warnings-as-errors='*'
 
-  linux:
-    name: Linux (${{ matrix.preset }})
-    runs-on: ubuntu-26.04
-    timeout-minutes: 20
+  # One job per preset and configuration. A native entry installs its toolchain on the runner and
+  # builds and tests there; a container entry runs tools/<container>-container.sh, whose image
+  # brings the toolchain, under qemu-user when the image is foreign.
+  build:
+    name: ${{ matrix.preset }} ${{ matrix.config }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.qemu && 240 || 30 }}
     strategy:
       fail-fast: false
       matrix:
-        preset: [linux-x64-gcc, linux-x64-clang, linux-x64-clang-shared, linux-x86-gcc]
+        preset:
+          - linux-x64-gcc
+          - linux-x64-clang
+          - linux-x64-clang-shared
+          - linux-x64-clang-module
+          - linux-x86-gcc
+          - linux-arm64-gcc
+          - linux-arm64-clang
+          - linux-arm64-clang-module
+          - linux-x64-musl-gcc
+          - linux-x64-musl-clang
+          - linux-rv64-gcc
+          - linux-rv64-clang
+          - linux-rv64-musl-gcc
+          - linux-arm32-gcc
+          - linux-arm32-clang
+          - linux-arm32-clang-module
+          - linux-arm32-musl-gcc
+          - windows-x64
+          - windows-x64-shared
+          - windows-x86
+          - windows-x64-msvc
+          - windows-arm64
+        config: [release, debug]
+        # Under qemu these run Debug only.
+        exclude:
+          - { preset: linux-rv64-musl-gcc, config: release }
+          - { preset: linux-arm32-clang-module, config: release }
+          - { preset: linux-arm32-musl-gcc, config: release }
+        include:
+          - { preset: linux-x64-gcc, runner: ubuntu-26.04, toolchain: gcc, lib_only: true }
+          - { preset: linux-x64-clang, runner: ubuntu-26.04, toolchain: llvm, lib_only: true }
+          - { preset: linux-x64-clang-shared, runner: ubuntu-26.04, toolchain: llvm, exports: true }
+          - { preset: linux-x64-clang-module, runner: ubuntu-26.04, toolchain: llvm }
+          - { preset: linux-x86-gcc, runner: ubuntu-26.04, toolchain: gcc, multilib: true }
+          - { preset: linux-arm64-gcc, runner: ubuntu-26.04-arm, toolchain: gcc, lib_only: true }
+          - { preset: linux-arm64-clang, runner: ubuntu-26.04-arm, toolchain: llvm, lib_only: true }
+          - { preset: linux-arm64-clang-module, runner: ubuntu-26.04-arm, toolchain: llvm }
+          - { preset: linux-x64-musl-gcc, runner: ubuntu-26.04, container: musl }
+          - { preset: linux-x64-musl-clang, runner: ubuntu-26.04, container: musl }
+          - { preset: linux-rv64-gcc, runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
+          - { preset: linux-rv64-clang, runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
+          - { preset: linux-rv64-musl-gcc, runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
+          - { preset: linux-arm32-gcc, runner: ubuntu-26.04, container: arm32, qemu: arm }
+          - { preset: linux-arm32-clang, runner: ubuntu-26.04, container: arm32, qemu: arm }
+          - { preset: linux-arm32-clang-module, runner: ubuntu-26.04, container: arm32, qemu: arm }
+          - { preset: linux-arm32-musl-gcc, runner: ubuntu-26.04, container: arm32, qemu: arm }
+          - { preset: windows-x64, runner: windows-2025-vs2026 }
+          - { preset: windows-x64-shared, runner: windows-2025-vs2026 }
+          - { preset: windows-x86, runner: windows-2025-vs2026 }
+          - { preset: windows-x64-msvc, runner: windows-2025-vs2026 }
+          - { preset: windows-arm64, runner: windows-11-vs2026-arm }
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v7
-
-      - name: Install toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build clang
-          if [ "${{ matrix.preset }}" = "linux-x86-gcc" ]; then
-            sudo apt-get install -y gcc-multilib g++-multilib
-          fi
-
-      - name: Configure
-        run: cmake --preset ${{ matrix.preset }}
-
-      - name: Build Release
-        run: cmake --build --preset ${{ matrix.preset }}-release
-
-      - name: Test Release
-        run: ctest --preset ${{ matrix.preset }}-release
-
-      - name: Build Debug
-        run: cmake --build --preset ${{ matrix.preset }}-debug
-
-      - name: Test Debug
-        run: ctest --preset ${{ matrix.preset }}-debug
-
-      - name: Check shared-library exports
-        if: matrix.preset == 'linux-x64-clang-shared'
-        run: |
-          status=0
-          for so in build/${{ matrix.preset }}/lib/*/libsafetyhook-ng.so; do
-            echo "== $so"
-            syms=$(nm -D --defined-only "$so" | c++filt | cut -d' ' -f3-)
-            printf '%s\n' "$syms"
-            if printf '%s\n' "$syms" | grep -v '^shng::'; then
-              echo "::error::$so exports symbols outside namespace shng"
-              status=1
-            fi
-            if printf '%s\n' "$syms" | grep -oE 'std::[A-Za-z_]+' | grep -vxE 'std::(expected|span|string_view|basic_string_view|char_traits)'; then
-              echo "::error::$so exports a signature with a disallowed std:: type"
-              status=1
-            fi
-          done
-          exit $status
-
-  linux-arm64:
-    name: Linux ARM64 (${{ matrix.preset }})
-    runs-on: ubuntu-26.04-arm
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        preset: [linux-arm64-gcc, linux-arm64-clang, linux-arm64-clang-module]
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install toolchain
-        if: matrix.preset != 'linux-arm64-clang-module'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build clang
 
       - uses: ./.github/actions/setup-llvm
-        if: matrix.preset == 'linux-arm64-clang-module'
+        if: matrix.toolchain == 'llvm'
         with:
           llvm-version: ${{ env.LLVM_VERSION }}
           extra-tools: clang clang++ clang-scan-deps
 
+      - uses: ./.github/actions/setup-gcc
+        if: matrix.toolchain == 'gcc'
+        with:
+          gcc-version: ${{ env.GCC_VERSION }}
+          multilib: ${{ matrix.multilib && 'true' || 'false' }}
+
+      - uses: docker/setup-qemu-action@v4.4.0
+        if: matrix.qemu
+        with:
+          platforms: ${{ matrix.qemu }}
+
+      - name: Build and test in the container
+        if: matrix.container
+        run: tools/${{ matrix.container }}-container.sh ${{ matrix.preset }} ${{ matrix.config }}
+
       - name: Configure
+        if: ${{ !matrix.container }}
         run: cmake --preset ${{ matrix.preset }}
 
-      - name: Build Release
-        run: cmake --build --preset ${{ matrix.preset }}-release
+      - name: Build
+        if: ${{ !matrix.container }}
+        run: cmake --build --preset ${{ matrix.preset }}-${{ matrix.config }}
 
-      - name: Test Release
-        run: ctest --preset ${{ matrix.preset }}-release
+      - name: Test
+        if: ${{ !matrix.container }}
+        run: ctest --preset ${{ matrix.preset }}-${{ matrix.config }}
 
-      - name: Build Debug
-        run: cmake --build --preset ${{ matrix.preset }}-debug
-
-      - name: Test Debug
-        run: ctest --preset ${{ matrix.preset }}-debug
+      - name: Check shared-library exports
+        if: matrix.exports
+        run: tools/check-exports.sh build/${{ matrix.preset }}/lib/*/libsafetyhook-ng.so
 
       - name: Build the library without tests, exceptions or RTTI
-        if: matrix.preset != 'linux-arm64-clang-module'
+        if: matrix.lib_only && matrix.config == 'release'
         run: |
           cmake -S . -B build/lib-only -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DSHNG_BUILD_TESTS=OFF -DSHNG_WERROR=ON \
-            -DCMAKE_CXX_COMPILER=${{ matrix.preset == 'linux-arm64-gcc' && 'g++' || 'clang++' }} \
+            -DCMAKE_CXX_COMPILER=${{ matrix.toolchain == 'gcc' && 'g++' || 'clang++' }} \
             -DCMAKE_CXX_FLAGS="-fno-exceptions -fno-rtti"
           cmake --build build/lib-only
-
-  module:
-    name: Linux (linux-x64-clang-module)
-    runs-on: ubuntu-26.04
-    timeout-minutes: 20
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: ./.github/actions/setup-llvm
-        with:
-          llvm-version: ${{ env.LLVM_VERSION }}
-          extra-tools: clang clang++ clang-scan-deps
-
-      - name: Configure
-        run: cmake --preset linux-x64-clang-module
-
-      - name: Build Release
-        run: cmake --build --preset linux-x64-clang-module-release
-
-      - name: Test Release
-        run: ctest --preset linux-x64-clang-module-release
-
-      - name: Build Debug
-        run: cmake --build --preset linux-x64-clang-module-debug
-
-      - name: Test Debug
-        run: ctest --preset linux-x64-clang-module-debug
-
-  linux-rv64:
-    name: Linux RV64 (${{ matrix.preset }} ${{ matrix.config }})
-    runs-on: ubuntu-26.04
-    timeout-minutes: 240
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { preset: linux-rv64-gcc, config: debug }
-          - { preset: linux-rv64-gcc, config: release }
-          - { preset: linux-rv64-clang, config: debug }
-          - { preset: linux-rv64-clang, config: release }
-          - { preset: linux-rv64-musl-gcc, config: debug }
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: docker/setup-qemu-action@v4.4.0
-        with:
-          platforms: riscv64
-
-      # The riscv64 image builds and runs the preset natively under the qemu-user binfmt handler.
-      - name: Build and test
-        run: tools/rv64-container.sh ${{ matrix.preset }} ${{ matrix.config }}
-
-  linux-arm32:
-    name: Linux ARM32 (${{ matrix.preset }} ${{ matrix.config }})
-    runs-on: ubuntu-26.04
-    timeout-minutes: 240
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { preset: linux-arm32-gcc, config: debug }
-          - { preset: linux-arm32-gcc, config: release }
-          - { preset: linux-arm32-clang, config: debug }
-          - { preset: linux-arm32-clang, config: release }
-          - { preset: linux-arm32-musl-gcc, config: debug }
-          - { preset: linux-arm32-clang-module, config: debug }
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: docker/setup-qemu-action@v4.4.0
-        with:
-          platforms: arm
-
-      # The armv7 images build and run the preset natively under the qemu-user binfmt handler.
-      - name: Build and test
-        run: tools/arm32-container.sh ${{ matrix.preset }} ${{ matrix.config }}
-
-  linux-musl:
-    name: Linux musl (${{ matrix.preset }})
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        preset: [linux-x64-musl-gcc, linux-x64-musl-clang]
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Build and test Release
-        run: tools/musl-container.sh ${{ matrix.preset }} release
-
-      - name: Build and test Debug
-        run: tools/musl-container.sh ${{ matrix.preset }} debug
-
-  windows:
-    name: Windows (${{ matrix.preset }})
-    runs-on: windows-2025-vs2026
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        preset: [windows-x64, windows-x64-shared, windows-x86, windows-x64-msvc]
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Configure
-        run: cmake --preset ${{ matrix.preset }}
-
-      - name: Build Release
-        run: cmake --build --preset ${{ matrix.preset }}-release
-
-      - name: Test Release
-        run: ctest --preset ${{ matrix.preset }}-release
-
-      - name: Build Debug
-        run: cmake --build --preset ${{ matrix.preset }}-debug
-
-      - name: Test Debug
-        run: ctest --preset ${{ matrix.preset }}-debug
-
-  windows-arm64:
-    name: Windows (windows-arm64)
-    runs-on: windows-11-vs2026-arm
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Configure
-        run: cmake --preset windows-arm64
-
-      - name: Build Release
-        run: cmake --build --preset windows-arm64-release
-
-      - name: Test Release
-        run: ctest --preset windows-arm64-release
-
-      - name: Build Debug
-        run: cmake --build --preset windows-arm64-debug
-
-      - name: Test Debug
-        run: ctest --preset windows-arm64-debug
 
   freebsd:
     name: FreeBSD ${{ matrix.release }} ${{ matrix.arch }}
@@ -378,37 +214,8 @@ jobs:
           prepare: |
             pkg install -y cmake ninja git python3
             mount | grep -q ' on /proc ' || mount -t procfs proc /proc
-          run: |
-            set -e
-            for preset in freebsd-x64-clang-debug freebsd-x64-clang-release freebsd-x86-clang-debug freebsd-x86-clang-release freebsd-x64-clang-shared-debug freebsd-x64-clang-module-debug; do
-              configure=${preset%-debug}
-              configure=${configure%-release}
-              cmake --preset "$configure"
-              cmake --build --preset "$preset"
-              ctest --preset "$preset"
-              case $preset in
-              freebsd-x64-clang-shared-debug)
-                # libc++ puts std in the inline namespace __1, which is dropped before the check.
-                for so in build/$configure/lib/*/libsafetyhook-ng.so; do
-                  echo "== $so"
-                  syms=$(nm -D --defined-only "$so" | c++filt | cut -d' ' -f3- | sed 's/std::__1::/std::/g')
-                  printf '%s\n' "$syms"
-                  if printf '%s\n' "$syms" | grep -v '^shng::'; then
-                    echo "::error::$so exports symbols outside namespace shng"
-                    exit 1
-                  fi
-                  if printf '%s\n' "$syms" | grep -oE 'std::[A-Za-z_]+' | grep -vxE 'std::(expected|span|string_view|basic_string_view|char_traits)'; then
-                    echo "::error::$so exports a signature with a disallowed std:: type"
-                    exit 1
-                  fi
-                done
-                ;;
-              esac
-            done
+          run: sh tools/freebsd-guest-test.sh amd64
 
-      # Emulated guest CPU starvation makes the signal_stop test case below fail, not the code under
-      # test, so it is left out of both ctest runs and the threads.freebsd aggregate runs without it.
-      # The amd64 jobs run it.
       - name: Build and test on aarch64
         if: matrix.arch == 'aarch64'
         uses: vmactions/freebsd-vm@v1.6.0
@@ -420,17 +227,7 @@ jobs:
           prepare: |
             pkg install -y cmake ninja git python3
             mount | grep -q ' on /proc ' || mount -t procfs proc /proc
-          run: |
-            set -e
-            slow='signal_stop freezes more threads than the kernel queues signals for'
-            tests=build/freebsd-arm64-clang/tests
-            cmake --preset freebsd-arm64-clang
-            cmake --build --preset freebsd-arm64-clang-debug
-            ctest --preset freebsd-arm64-clang-debug -E "^threads\.freebsd\$|$slow"
-            "$tests/Debug/safetyhook-ng.tests" "[threads]~\"$slow\""
-            cmake --build --preset freebsd-arm64-clang-release
-            ctest --preset freebsd-arm64-clang-release -R 'memory|threads' -E "^threads\.freebsd\$|$slow"
-            "$tests/Release/safetyhook-ng.tests" "[threads]~\"$slow\""
+          run: sh tools/freebsd-guest-test.sh aarch64
 
       - uses: ./.github/actions/setup-llvm
         if: matrix.arch == 'riscv64' || matrix.arch == 'armv7'
@@ -451,9 +248,6 @@ jobs:
           # The guest only runs the tests; objects and static libraries would only slow the sync.
           find build/freebsd-rv64-clang \( -name '*.o' -o -name '*.a' \) -delete
 
-      # Emulated guest CPU starvation makes the signal_stop test case below fail, not the code under
-      # test, so it is left out of both ctest runs and the threads.freebsd aggregate runs without it.
-      # The amd64 jobs run it.
       - name: Test on riscv64
         if: matrix.arch == 'riscv64'
         uses: vmactions/freebsd-vm@v1.6.0
@@ -465,14 +259,7 @@ jobs:
           prepare: |
             pkg install -y cmake-core
             mount | grep -q ' on /proc ' || mount -t procfs proc /proc
-          run: |
-            set -e
-            slow='signal_stop freezes more threads than the kernel queues signals for'
-            build=build/freebsd-rv64-clang
-            ctest --test-dir "$build" -C Debug --output-on-failure --no-tests=error -E "^threads\.freebsd\$|$slow"
-            "$build/tests/Debug/safetyhook-ng.tests" "[threads]~\"$slow\""
-            ctest --test-dir "$build" -C Release --output-on-failure --no-tests=error -R 'memory|threads' -E "^threads\.freebsd\$|$slow"
-            "$build/tests/Release/safetyhook-ng.tests" "[threads]~\"$slow\""
+          run: sh tools/freebsd-guest-test.sh riscv64
 
       # armv7 has no VM of its own. Assembling its sysroot boots the aarch64 VM under qemu TCG to
       # read the arm machine headers out of the armv7 board image, so the runner needs that VM's
@@ -493,11 +280,6 @@ jobs:
           find build/freebsd-arm32-clang \( -name '*.o' -o -name '*.a' \) -delete
 
       # The guest is the aarch64 one: its arm64 kernel runs the 32-bit binary through freebsd32.
-      # Emulated guest CPU starvation makes the two timing test cases below fail, not the code under
-      # test: signal_stop with more threads than the kernel queues signals for, and the
-      # malloc-hammering case, which takes 41.9-73.8 s under TCG against its 30 s bound. Both are
-      # left out of both ctest runs and the threads.freebsd aggregate runs without them. The amd64
-      # jobs run them.
       - name: Test on armv7
         if: matrix.arch == 'armv7'
         uses: vmactions/freebsd-vm@v1.6.0
@@ -509,94 +291,4 @@ jobs:
           prepare: |
             pkg install -y cmake-core
             mount | grep -q ' on /proc ' || mount -t procfs proc /proc
-          run: |
-            set -e
-            sysctl -n kern.supported_archs | grep -qw armv7
-            test -x /libexec/ld-elf32.so.1
-            slow='signal_stop freezes more threads than the kernel queues signals for'
-            malloc='signal_stop no deadlock with malloc-hammering threads'
-            not="~\"$slow\"~\"$malloc\""
-            tests=$PWD/build/freebsd-arm32-clang/tests
-            sep=$(printf '\037')
-
-            # An arm64 kernel ends a 32-bit process with exit(0) when it refuses the signal context
-            # at sigreturn, which a freeze that lands a thread in a Thumb IT block provokes. A zero
-            # status therefore proves nothing for a Catch binary: its closing summary must be there.
-            catch_run() {
-                out=$(mktemp)
-                { r=0; "$@" || r=$?; echo "$r" >"$out.rc"; } 2>&1 | tee "$out"
-                rc=$(cat "$out.rc")
-                if [ "$rc" -eq 0 ] && ! grep -qE '^(All tests passed|test cases:)' "$out"; then
-                    echo "no Catch summary in the output; the test binary ended early"
-                    rc=1
-                fi
-                rm -f "$out" "$out.rc"
-                return "$rc"
-            }
-
-            # Prints each add_test of the build tree's tests/ directory for a configuration: the
-            # name, the executable and each argument, separated by 0x1f. Discovered Catch cases are
-            # left out; the whole binary covers them.
-            cat >/tmp/aggregates.cmake <<'EOF'
-            set(CTEST_CONFIGURATION_TYPE "${config}")
-            string(ASCII 31 sep)
-            function(add_test name)
-                if(NOT "${ARGV1}" STREQUAL "NOT_AVAILABLE")
-                    list(JOIN ARGV "${sep}" line)
-                    message(NOTICE "${line}")
-                endif()
-            endfunction()
-            function(set_tests_properties)
-            endfunction()
-            function(subdirs)
-            endfunction()
-            file(READ "${dir}/CTestTestfile.cmake" text)
-            string(REGEX REPLACE "\ninclude\\([^\n]*" "" text "${text}")
-            file(WRITE "${out}" "${text}")
-            include("${out}")
-            EOF
-
-            # run_config <Debug|Release> <name regex or empty> <whole-binary Catch spec>
-            run_config() {
-                cfg=$1 only=$2 spec=$3
-                failed=
-                echo "== $cfg: safetyhook-ng.tests $spec"
-                (cd "$tests" && catch_run "$tests/$cfg/safetyhook-ng.tests" "$spec") || failed="$failed safetyhook-ng.tests"
-                cmake -Dconfig="$cfg" -Ddir="$tests" -Dout=/tmp/aggregates.out.cmake -P /tmp/aggregates.cmake 2>/tmp/aggregates.txt
-                if [ ! -s /tmp/aggregates.txt ]; then
-                    echo "no aggregate tests listed for $cfg in $tests"
-                    return 1
-                fi
-                set -f
-                while read -r line; do
-                    [ -n "$line" ] || continue
-                    IFS=$sep
-                    # shellcheck disable=SC2086
-                    set -- $line
-                    unset IFS
-                    name=$1 exe=$2
-                    shift 2
-                    [ "$name" != threads.freebsd ] || continue
-                    if [ -n "$only" ] && ! printf '%s\n' "$name" | grep -qE "$only"; then
-                        continue
-                    fi
-                    echo "== $cfg: $name"
-                    # Aggregates run Catch binaries, which need the summary; any other test command
-                    # (noexcept_consumer) keeps exit-status semantics. Stdin is the list being read.
-                    case ${exe##*/} in
-                    safetyhook-ng.tests*) runner=catch_run ;;
-                    *) runner= ;;
-                    esac
-                    (cd "$tests" && $runner "$exe" "$@") </dev/null || failed="$failed $name"
-                done </tmp/aggregates.txt
-                set +f
-                if [ -n "$failed" ]; then
-                    echo "failed in $cfg:$failed"
-                    return 1
-                fi
-            }
-
-            status=0
-            run_config Debug '' "$not" || status=1
-            run_config Release 'memory|threads' "\"*memory*\"$not,\"*threads*\"$not,[threads]$not" || status=1
-            exit "$status"
+          run: sh tools/freebsd-guest-test.sh armv7
