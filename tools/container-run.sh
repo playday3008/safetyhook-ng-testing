@@ -41,13 +41,19 @@ shng_container_run() {
     # SHNG_NO_COMPILE_DB_LINK keeps build/compile_commands.json pointing at a host build: a
     # container's database names /src paths.
     local env=(-e SHNG_NO_COMPILE_DB_LINK=1)
+    # A foreign-arch image runs natively on a host of its own architecture, such as an ARM64 CI
+    # runner.
+    case $arch:$(uname -m) in
+        arm64:aarch64 | riscv64:riscv64 | arm:armv7l | arm:armv8l) emulation=native ;;
+    esac
     if [[ $emulation == qemu ]]; then
         env+=(-e SHNG_TEST_UNDER_QEMU=1)
     fi
 
-    # keep-id maps the host user into the container, so build/ stays owned by them.
+    # keep-id maps the host user into the container, so build/ stays owned by them. The shared
+    # SELinux label (:z) lets containers of several presets use the checkout at the same time.
     exec podman run --rm "${platform[@]}" --userns=keep-id \
-        -v "$repo":/src:Z -w /src "${env[@]}" \
+        -v "$repo":/src:z -w /src "${env[@]}" \
         "$image" \
         bash -euo pipefail -c '
             preset=$1 config=$2

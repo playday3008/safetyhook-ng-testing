@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs one executable of a container preset (linux-arm64-*, linux-rv64-*, linux-arm32-*,
-# linux-x64-musl-*) inside its Podman container under qemu-user with a gdbstub, for a debugger on
+# linux-x64-musl-*, linux-x86-musl-*) inside its Podman container under qemu-user with a gdbstub, for a debugger on
 # the host to attach to.
 #
 #   tools/debug-container.sh <preset> <executable> [args...]
@@ -21,9 +21,6 @@
 # wait on the same port; this way, a child (the tests re-run themselves for the death tests) runs
 # undebugged. The library's own traps reach the debugger as SIGTRAP (SIGILL on ARM32) and must be
 # passed on without stopping; .vscode/launch.json has the lldb commands.
-#
-# Like the tools/*-container.sh runners, it mounts the checkout with a private SELinux label (:Z),
-# so it cannot run alongside another container of this checkout.
 set -euo pipefail
 
 if [[ $# -lt 2 ]]; then
@@ -36,6 +33,10 @@ port=${SHNG_GDB_PORT:-1234}
 
 platform=()
 case $preset in
+    linux-arm64-musl-*)
+        platform=(--arch arm64) image=localhost/shng-arm64-musl-build qemu=qemu-aarch64-static
+        runner=arm64-container.sh
+        ;;
     linux-arm64-*)
         platform=(--arch arm64) image=localhost/shng-arm64-build qemu=qemu-aarch64-static
         runner=arm64-container.sh
@@ -58,6 +59,10 @@ case $preset in
         ;;
     linux-x64-musl-*)
         platform=(--arch amd64) image=localhost/shng-musl-build qemu=qemu-x86_64-static
+        runner=musl-container.sh
+        ;;
+    linux-x86-musl-*)
+        platform=(--arch 386) image=localhost/shng-x86-musl-build qemu=qemu-i386-static
         runner=musl-container.sh
         ;;
     *)
@@ -96,7 +101,7 @@ echo "debug-container: starting $preset/$executable, gdbstub on 127.0.0.1:$port"
 
 # Same mounts and environment as container-run.sh, plus the host's static qemu.
 podman run --rm --replace --name "$name" "${platform[@]}" --userns=keep-id \
-    -v "$repo":/src:Z -v "$qemu_path":/usr/local/libexec/shng-qemu:ro -w /src \
+    -v "$repo":/src:z -v "$qemu_path":/usr/local/libexec/shng-qemu:ro -w /src \
     -e SHNG_NO_COMPILE_DB_LINK=1 -e SHNG_TEST_UNDER_QEMU=1 \
     -p "127.0.0.1:$port:$port" \
     "$image" \
