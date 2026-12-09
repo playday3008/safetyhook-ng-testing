@@ -94,28 +94,28 @@ jobs:
           - { preset: linux-arm32-clang-module, config: release }
           - { preset: linux-arm32-musl-gcc, config: release }
         include:
-          - { preset: linux-x64-gcc, runner: ubuntu-26.04, toolchain: gcc, lib_only: true }
-          - { preset: linux-x64-clang, runner: ubuntu-26.04, toolchain: llvm, lib_only: true }
-          - { preset: linux-x64-clang-shared, runner: ubuntu-26.04, toolchain: llvm, exports: true }
-          - { preset: linux-x64-clang-module, runner: ubuntu-26.04, toolchain: llvm }
-          - { preset: linux-x86-gcc, runner: ubuntu-26.04, toolchain: gcc, multilib: true }
-          - { preset: linux-arm64-gcc, runner: ubuntu-26.04-arm, toolchain: gcc, lib_only: true }
-          - { preset: linux-arm64-clang, runner: ubuntu-26.04-arm, toolchain: llvm, lib_only: true }
-          - { preset: linux-arm64-clang-module, runner: ubuntu-26.04-arm, toolchain: llvm }
-          - { preset: linux-x64-musl-gcc, runner: ubuntu-26.04, container: musl }
-          - { preset: linux-x64-musl-clang, runner: ubuntu-26.04, container: musl }
-          - { preset: linux-rv64-gcc, runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
-          - { preset: linux-rv64-clang, runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
-          - { preset: linux-rv64-musl-gcc, runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
-          - { preset: linux-arm32-gcc, runner: ubuntu-26.04, container: arm32, qemu: arm }
-          - { preset: linux-arm32-clang, runner: ubuntu-26.04, container: arm32, qemu: arm }
+          - { preset: linux-x86-gcc,            runner: ubuntu-26.04, toolchain: gcc,  multilib: true }
+          - { preset: linux-x64-gcc,            runner: ubuntu-26.04, toolchain: gcc,  lib_only: true }
+          - { preset: linux-x64-clang,          runner: ubuntu-26.04, toolchain: llvm, lib_only: true }
+          - { preset: linux-x64-clang-shared,   runner: ubuntu-26.04, toolchain: llvm, exports: true }
+          - { preset: linux-x64-clang-module,   runner: ubuntu-26.04, toolchain: llvm }
+          - { preset: linux-x64-musl-gcc,       runner: ubuntu-26.04, container: musl }
+          - { preset: linux-x64-musl-clang,     runner: ubuntu-26.04, container: musl }
+          - { preset: linux-rv64-gcc,           runner: ubuntu-26.04, container: rv64,  qemu: riscv64 }
+          - { preset: linux-rv64-clang,         runner: ubuntu-26.04, container: rv64,  qemu: riscv64 }
+          - { preset: linux-rv64-musl-gcc,      runner: ubuntu-26.04, container: rv64,  qemu: riscv64 }
+          - { preset: linux-arm32-gcc,          runner: ubuntu-26.04, container: arm32, qemu: arm }
+          - { preset: linux-arm32-clang,        runner: ubuntu-26.04, container: arm32, qemu: arm }
           - { preset: linux-arm32-clang-module, runner: ubuntu-26.04, container: arm32, qemu: arm }
-          - { preset: linux-arm32-musl-gcc, runner: ubuntu-26.04, container: arm32, qemu: arm }
-          - { preset: windows-x64, runner: windows-2025-vs2026 }
-          - { preset: windows-x64-shared, runner: windows-2025-vs2026 }
-          - { preset: windows-x86, runner: windows-2025-vs2026 }
-          - { preset: windows-x64-msvc, runner: windows-2025-vs2026 }
-          - { preset: windows-arm64, runner: windows-11-vs2026-arm }
+          - { preset: linux-arm32-musl-gcc,     runner: ubuntu-26.04, container: arm32, qemu: arm }
+          - { preset: linux-arm64-gcc,          runner: ubuntu-26.04-arm, toolchain: gcc,  lib_only: true }
+          - { preset: linux-arm64-clang,        runner: ubuntu-26.04-arm, toolchain: llvm, lib_only: true }
+          - { preset: linux-arm64-clang-module, runner: ubuntu-26.04-arm, toolchain: llvm }
+          - { preset: windows-x64,              runner: windows-2025-vs2026 }
+          - { preset: windows-x64-shared,       runner: windows-2025-vs2026 }
+          - { preset: windows-x86,              runner: windows-2025-vs2026 }
+          - { preset: windows-x64-msvc,         runner: windows-2025-vs2026 }
+          - { preset: windows-arm64,            runner: windows-11-vs2026-arm }
     defaults:
       run:
         shell: bash
@@ -181,11 +181,11 @@ jobs:
         # release's base system, and the guest only runs the tests. armv7 runs them as 32-bit
         # processes in the aarch64 guest, through freebsd32.
         include:
-          - { release: '14.5', arch: amd64, vm: amd64, packages: cmake ninja git python3 }
-          - { release: '15.1', arch: amd64, vm: amd64, packages: cmake ninja git python3 }
+          - { release: '14.5', arch: amd64,   vm: amd64,   packages: cmake ninja git python3 }
+          - { release: '15.1', arch: amd64,   vm: amd64,   packages: cmake ninja git python3 }
           - { release: '15.1', arch: aarch64, vm: aarch64, packages: cmake ninja git python3 }
           - { release: '15.1', arch: riscv64, vm: riscv64, packages: cmake-core, cross: freebsd-rv64-clang }
-          - { release: '15.1', arch: armv7, vm: aarch64, packages: cmake-core, cross: freebsd-arm32-clang }
+          - { release: '15.1', arch: armv7,   vm: aarch64, packages: cmake-core, cross: freebsd-arm32-clang }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
