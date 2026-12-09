@@ -193,102 +193,59 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # amd64 and aarch64 build natively in the guest with its base clang, the x86 preset against
+        # the base system's lib32. Building in a TCG riscv64 guest would take hours and armv7 has
+        # no VM of its own, so those two cross-build their `cross` preset here against the
+        # release's base system, and the guest only runs the tests. armv7 runs them as 32-bit
+        # processes in the aarch64 guest, through freebsd32.
         include:
-          - { release: '14.5', arch: amd64 }
-          - { release: '15.1', arch: amd64 }
-          - { release: '15.1', arch: aarch64 }
-          - { release: '15.1', arch: riscv64 }
-          - { release: '15.1', arch: armv7 }
+          - { release: '14.5', arch: amd64, vm: amd64, packages: cmake ninja git python3 }
+          - { release: '15.1', arch: amd64, vm: amd64, packages: cmake ninja git python3 }
+          - { release: '15.1', arch: aarch64, vm: aarch64, packages: cmake ninja git python3 }
+          - { release: '15.1', arch: riscv64, vm: riscv64, packages: cmake-core, cross: freebsd-rv64-clang }
+          - { release: '15.1', arch: armv7, vm: aarch64, packages: cmake-core, cross: freebsd-arm32-clang }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Base clang is the compiler. The x86 preset builds against the base system's lib32.
-      - name: Build and test on amd64
-        if: matrix.arch == 'amd64'
-        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
-        with:
-          release: ${{ matrix.release }}
-          arch: ${{ matrix.arch }}
-          usesh: true
-          copyback: false
-          prepare: |
-            pkg install -y cmake ninja git python3
-            mount | grep -q ' on /proc ' || mount -t procfs proc /proc
-          run: sh tools/freebsd-guest-test.sh amd64
-
-      - name: Build and test on aarch64
-        if: matrix.arch == 'aarch64'
-        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
-        with:
-          release: ${{ matrix.release }}
-          arch: ${{ matrix.arch }}
-          usesh: true
-          copyback: false
-          prepare: |
-            pkg install -y cmake ninja git python3
-            mount | grep -q ' on /proc ' || mount -t procfs proc /proc
-          run: sh tools/freebsd-guest-test.sh aarch64
-
       - uses: ./.github/actions/setup-llvm
-        if: matrix.arch == 'riscv64' || matrix.arch == 'armv7'
+        if: matrix.cross
         with:
           llvm-version: ${{ env.LLVM_VERSION }}
           extra-tools: clang clang++ ld.lld
 
-      # Building in the TCG guest would take hours, so riscv64 cross-builds here against the
-      # release's base system. The guest gets the workspace at the same path, which the GOT tests'
-      # absolute module paths and the build tree's runpath rely on.
-      - name: Cross-build for riscv64
-        if: matrix.arch == 'riscv64'
-        run: |
-          tools/freebsd-vm.sh riscv64 --sysroot
-          cmake --preset freebsd-rv64-clang
-          cmake --build --preset freebsd-rv64-clang-debug
-          cmake --build --preset freebsd-rv64-clang-release
-          # The guest only runs the tests; objects and static libraries would only slow the sync.
-          find build/freebsd-rv64-clang \( -name '*.o' -o -name '*.a' \) -delete
-
-      - name: Test on riscv64
-        if: matrix.arch == 'riscv64'
-        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
-        with:
-          release: ${{ matrix.release }}
-          arch: ${{ matrix.arch }}
-          usesh: true
-          copyback: false
-          prepare: |
-            pkg install -y cmake-core
-            mount | grep -q ' on /proc ' || mount -t procfs proc /proc
-          run: sh tools/freebsd-guest-test.sh riscv64
-
-      # armv7 has no VM of its own. Assembling its sysroot boots the aarch64 VM under qemu TCG to
-      # read the arm machine headers out of the armv7 board image, so the runner needs that VM's
-      # tools and firmware. The VM is stopped again before the guest below starts.
-      - name: Cross-build for armv7
+      # Assembling the armv7 sysroot boots the aarch64 VM under qemu TCG to read the arm machine
+      # headers out of the armv7 board image, so the runner needs that VM's tools and firmware.
+      - name: Install the tools for the armv7 sysroot
         if: matrix.arch == 'armv7'
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-system-arm qemu-utils qemu-efi-aarch64 xorriso rsync
           sudo mkdir -p /usr/share/edk2/aarch64
           sudo ln -sf /usr/share/qemu-efi-aarch64/QEMU_EFI.fd /usr/share/edk2/aarch64/QEMU_EFI.fd
-          tools/freebsd-vm.sh armv7 --sysroot
-          tools/freebsd-vm.sh armv7 --stop
-          cmake --preset freebsd-arm32-clang
-          cmake --build --preset freebsd-arm32-clang-debug
-          cmake --build --preset freebsd-arm32-clang-release
-          # The guest only runs the tests; objects and static libraries would only slow the sync.
-          find build/freebsd-arm32-clang \( -name '*.o' -o -name '*.a' \) -delete
 
-      # The guest is the aarch64 one: its arm64 kernel runs the 32-bit binary through freebsd32.
-      - name: Test on armv7
-        if: matrix.arch == 'armv7'
+      # The guest gets the workspace at the same path, which the GOT tests' absolute module paths
+      # and the build tree's runpath rely on.
+      - name: Cross-build ${{ matrix.cross }}
+        if: matrix.cross
+        run: |
+          tools/freebsd-vm.sh ${{ matrix.arch }} --sysroot
+          if [ "${{ matrix.arch }}" = armv7 ]; then
+            tools/freebsd-vm.sh armv7 --stop
+          fi
+          cmake --preset ${{ matrix.cross }}
+          cmake --build --preset ${{ matrix.cross }}-debug
+          cmake --build --preset ${{ matrix.cross }}-release
+          # The guest only runs the tests; objects and static libraries would only slow the sync.
+          find build/${{ matrix.cross }} \( -name '*.o' -o -name '*.a' \) -delete
+
+      - name: Build and test in the guest
         uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
           release: ${{ matrix.release }}
-          arch: aarch64
+          arch: ${{ matrix.vm }}
           usesh: true
           copyback: false
           prepare: |
-            pkg install -y cmake-core
+            pkg install -y ${{ matrix.packages }}
             mount | grep -q ' on /proc ' || mount -t procfs proc /proc
-          run: sh tools/freebsd-guest-test.sh armv7
+          run: sh tools/freebsd-guest-test.sh ${{ matrix.arch }}
