@@ -1,0 +1,86 @@
+{
+    "version": 6,
+    "include": ["common.json"],
+    "configurePresets": [
+        {
+            "name": "windows",
+            "hidden": true,
+            "inherits": ["host-windows"],
+            "generator": "Visual Studio 18 2026",
+            "binaryDir": "${sourceDir}/build/${presetName}",
+            "cacheVariables": {
+                "SHNG_BUILD_TESTS": "ON",
+                "SHNG_WERROR": "ON"
+            }
+        },
+        {
+            "name": "windows-x64",
+            "hidden": true,
+            "architecture": "x64"
+        },
+        {
+            "name": "windows-x86",
+            "hidden": true,
+            "architecture": "Win32"
+        },
+        {
+            "name": "windows-arm64",
+            "hidden": true,
+            "architecture": "ARM64"
+        },
+        {
+            "name": "windows-clang-cl",
+            "hidden": true,
+            "toolset": "ClangCL"
+        },
+        {
+            "name": "windows-x64-clang-cl",
+            "displayName": "Windows x64 clang-cl",
+            "inherits": ["windows-x64", "windows-clang-cl", "windows"]
+        },
+        {
+            "name": "windows-x64-clang-cl-shared",
+            "displayName": "Windows x64 clang-cl shared",
+            "inherits": ["windows-x64", "windows-clang-cl", "shared", "windows"]
+        },
+        {
+            "name": "windows-x86-clang-cl",
+            "displayName": "Windows x86 clang-cl",
+            "inherits": ["windows-x86", "windows-clang-cl", "windows"]
+        },
+        {
+            "name": "windows-arm64-clang-cl",
+            "displayName": "Windows ARM64 clang-cl",
+            "inherits": ["windows-arm64", "windows-clang-cl", "windows"]
+        },
+        {
+            "name": "windows-x64-msvc",
+            "displayName": "Windows x64 MSVC",
+            "inherits": ["windows-x64", "windows"]
+        }
+    ],
+    "buildPresets": [
+        {"name": "windows-x64-clang-cl-release", "configurePreset": "windows-x64-clang-cl", "configuration": "Release"},
+        {"name": "windows-x64-clang-cl-debug", "configurePreset": "windows-x64-clang-cl", "configuration": "Debug"},
+        {"name": "windows-x64-clang-cl-shared-release", "configurePreset": "windows-x64-clang-cl-shared", "configuration": "Release"},
+        {"name": "windows-x64-clang-cl-shared-debug", "configurePreset": "windows-x64-clang-cl-shared", "configuration": "Debug"},
+        {"name": "windows-x86-clang-cl-release", "configurePreset": "windows-x86-clang-cl", "configuration": "Release"},
+        {"name": "windows-x86-clang-cl-debug", "configurePreset": "windows-x86-clang-cl", "configuration": "Debug"},
+        {"name": "windows-arm64-clang-cl-release", "configurePreset": "windows-arm64-clang-cl", "configuration": "Release"},
+        {"name": "windows-arm64-clang-cl-debug", "configurePreset": "windows-arm64-clang-cl", "configuration": "Debug"},
+        {"name": "windows-x64-msvc-release", "configurePreset": "windows-x64-msvc", "configuration": "Release"},
+        {"name": "windows-x64-msvc-debug", "configurePreset": "windows-x64-msvc", "configuration": "Debug"}
+    ],
+    "testPresets": [
+        {"name": "windows-x64-clang-cl-release", "inherits": ["test"], "configurePreset": "windows-x64-clang-cl", "configuration": "Release"},
+        {"name": "windows-x64-clang-cl-debug", "inherits": ["test"], "configurePreset": "windows-x64-clang-cl", "configuration": "Debug"},
+        {"name": "windows-x64-clang-cl-shared-release", "inherits": ["test"], "configurePreset": "windows-x64-clang-cl-shared", "configuration": "Release"},
+        {"name": "windows-x64-clang-cl-shared-debug", "inherits": ["test"], "configurePreset": "windows-x64-clang-cl-shared", "configuration": "Debug"},
+        {"name": "windows-x86-clang-cl-release", "inherits": ["test"], "configurePreset": "windows-x86-clang-cl", "configuration": "Release"},
+        {"name": "windows-x86-clang-cl-debug", "inherits": ["test"], "configurePreset": "windows-x86-clang-cl", "configuration": "Debug"},
+        {"name": "windows-arm64-clang-cl-release", "inherits": ["test"], "configurePreset": "windows-arm64-clang-cl", "configuration": "Release"},
+        {"name": "windows-arm64-clang-cl-debug", "inherits": ["test"], "configurePreset": "windows-arm64-clang-cl", "configuration": "Debug"},
+        {"name": "windows-x64-msvc-release", "inherits": ["test"], "configurePreset": "windows-x64-msvc", "configuration": "Release"},
+        {"name": "windows-x64-msvc-debug", "inherits": ["test"], "configurePreset": "windows-x64-msvc", "configuration": "Debug"}
+    ]
+}
