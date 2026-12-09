@@ -154,7 +154,9 @@ namespace shng {
         }                                                              \
     };
 
-    SHNG_DETAIL_VM_HOOK()
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
+#define SHNG_DETAIL_DEFAULT_CC
+    SHNG_DETAIL_VM_HOOK(SHNG_DETAIL_DEFAULT_CC)
 #ifdef SHNG_ARCH_X86
 #    ifdef _MSC_VER
     SHNG_DETAIL_VM_HOOK(__stdcall)
@@ -174,6 +176,7 @@ namespace shng {
 #endif
 
 #undef SHNG_DETAIL_VM_HOOK
+#undef SHNG_DETAIL_DEFAULT_CC
 
     /// Hooks virtual calls on chosen objects by pointing their vptr at a heap copy of the
     /// vtable whose entries can be redirected one by one with hook_method. No code is patched
