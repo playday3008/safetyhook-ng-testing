@@ -1,0 +1,219 @@
+{
+    // The "cmake" tasks act on the CMake Tools active presets and report compiler diagnostics to
+    // the Problems pane themselves, hence the empty problemMatcher.
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "CMake: configure",
+            "type": "cmake",
+            "command": "configure",
+            "preset": "${command:cmake.activeConfigurePresetName}",
+            "problemMatcher": []
+        },
+        {
+            "label": "CMake: build",
+            "type": "cmake",
+            "command": "build",
+            "preset": "${command:cmake.activeBuildPresetName}",
+            "group": { "kind": "build", "isDefault": true },
+            "problemMatcher": []
+        },
+        {
+            "label": "CMake: build tests",
+            "type": "cmake",
+            "command": "build",
+            "preset": "${command:cmake.activeBuildPresetName}",
+            "targets": ["safetyhook-ng.tests"],
+            "group": "build",
+            "problemMatcher": []
+        },
+        {
+            "label": "CTest",
+            "type": "cmake",
+            "command": "test",
+            "preset": "${command:cmake.activeTestPresetName}",
+            "group": { "kind": "test", "isDefault": true },
+            "problemMatcher": []
+        },
+        {
+            "label": "Container preset: configure, build and test",
+            "detail": "tools/<arch>-container.sh in Podman, under qemu-user for a foreign arch",
+            "type": "shell",
+            "command": "tools/${input:containerRunner} ${input:config} ${input:ctestArgs}",
+            "group": "test",
+            "problemMatcher": []
+        },
+        {
+            "label": "FreeBSD VM: build and test",
+            "detail": "tools/freebsd-vm.sh in a local qemu VM",
+            "type": "shell",
+            "command": "tools/freebsd-vm.sh ${input:freebsdPreset} ${input:config} ${input:ctestArgs}",
+            "group": "test",
+            "problemMatcher": []
+        },
+        {
+            "label": "FreeBSD VM: stop",
+            "type": "shell",
+            "command": "tools/freebsd-vm.sh ${input:freebsdArch} --stop",
+            "problemMatcher": []
+        },
+        {
+            // preLaunchTask of the "Container preset (qemu gdbstub)" launch configuration: it
+            // keeps running with the program and counts as started once the gdbstub listens.
+            "label": "Debug container: start",
+            "type": "shell",
+            "command": "tools/debug-container.sh",
+            "args": ["${input:debugContainerPreset}", "${input:debugContainerExecutable}", "${input:programArgs}"],
+            "isBackground": true,
+            "problemMatcher": {
+                "owner": "debug-container",
+                // A background matcher needs a pattern; this one never matches.
+                "pattern": { "regexp": "a^" },
+                "background": {
+                    "beginsPattern": "^debug-container: starting",
+                    "endsPattern": "^debug-container: ready"
+                }
+            }
+        },
+        {
+            "label": "clang-format: check",
+            "detail": "The CI check: include src tests module examples",
+            "type": "shell",
+            "command": "find $(ls -d include src tests module examples 2>/dev/null) -type f \\( -name '*.cpp' -o -name '*.hpp' -o -name '*.cppm' \\) -print0 | xargs -0 clang-format --dry-run --Werror",
+            "problemMatcher": "$gcc"
+        },
+        {
+            "label": "clang-format: fix",
+            "type": "shell",
+            "command": "find $(ls -d include src tests module examples 2>/dev/null) -type f \\( -name '*.cpp' -o -name '*.hpp' -o -name '*.cppm' \\) -print0 | xargs -0 clang-format -i",
+            "problemMatcher": []
+        },
+        {
+            // build/compile_commands.json is the database of the last configured preset.
+            "label": "clang-tidy: current file",
+            "type": "shell",
+            "command": "clang-tidy",
+            "args": ["-p", "build", "--quiet", "${file}"],
+            "problemMatcher": "$gcc"
+        },
+        {
+            "label": "Stubs: regenerate",
+            "detail": "Writes src/arch/<arch>/stubs/mid_stubs.inc",
+            "type": "shell",
+            "command": "python3",
+            "args": ["-I", "tools/gen_stubs.py"],
+            "problemMatcher": []
+        },
+        {
+            "label": "Stubs: check",
+            "detail": "The CI check: fails if a committed mid_stubs.inc is stale",
+            "type": "shell",
+            "command": "python3",
+            "args": ["-I", "tools/gen_stubs.py", "--check"],
+            "problemMatcher": []
+        }
+    ],
+    "inputs": [
+        {
+            "id": "config",
+            "type": "pickString",
+            "description": "Configuration",
+            "options": ["debug", "release"],
+            "default": "debug"
+        },
+        {
+            "id": "ctestArgs",
+            "type": "promptString",
+            "description": "Extra ctest arguments, such as -R example (catch2 arguments for FreeBSD riscv64/armv7)",
+            "default": ""
+        },
+        {
+            "id": "containerRunner",
+            "type": "pickString",
+            "description": "Container preset",
+            "options": [
+                { "label": "linux-arm64-gcc", "value": "arm64-container.sh linux-arm64-gcc" },
+                { "label": "linux-arm64-clang", "value": "arm64-container.sh linux-arm64-clang" },
+                { "label": "linux-arm64-clang-module", "value": "arm64-container.sh linux-arm64-clang-module" },
+                { "label": "linux-rv64-gcc", "value": "rv64-container.sh linux-rv64-gcc" },
+                { "label": "linux-rv64-clang", "value": "rv64-container.sh linux-rv64-clang" },
+                { "label": "linux-rv64-musl-gcc", "value": "rv64-container.sh linux-rv64-musl-gcc" },
+                { "label": "linux-arm32-gcc", "value": "arm32-container.sh linux-arm32-gcc" },
+                { "label": "linux-arm32-clang", "value": "arm32-container.sh linux-arm32-clang" },
+                { "label": "linux-arm32-clang-module", "value": "arm32-container.sh linux-arm32-clang-module" },
+                { "label": "linux-arm32-musl-gcc", "value": "arm32-container.sh linux-arm32-musl-gcc" },
+                { "label": "linux-x64-musl-gcc", "value": "musl-container.sh linux-x64-musl-gcc" },
+                { "label": "linux-x64-musl-clang", "value": "musl-container.sh linux-x64-musl-clang" }
+            ]
+        },
+        {
+            "id": "freebsdPreset",
+            "type": "pickString",
+            "description": "FreeBSD preset",
+            "options": [
+                { "label": "freebsd-x64-clang", "value": "amd64 freebsd-x64-clang" },
+                { "label": "freebsd-x64-clang-shared", "value": "amd64 freebsd-x64-clang-shared" },
+                { "label": "freebsd-x64-clang-module", "value": "amd64 freebsd-x64-clang-module" },
+                { "label": "freebsd-x86-clang", "value": "amd64 freebsd-x86-clang" },
+                { "label": "freebsd-arm64-clang", "value": "aarch64 freebsd-arm64-clang" },
+                { "label": "freebsd-rv64-clang", "value": "riscv64 freebsd-rv64-clang" },
+                { "label": "freebsd-arm32-clang", "value": "armv7 freebsd-arm32-clang" }
+            ]
+        },
+        {
+            "id": "freebsdArch",
+            "type": "pickString",
+            "description": "FreeBSD VM",
+            "options": ["amd64", "aarch64", "riscv64"]
+        },
+        {
+            "id": "debugContainerPreset",
+            "type": "pickString",
+            "description": "Container preset to debug (configured by its tools/*-container.sh runner)",
+            "options": [
+                "linux-arm64-gcc",
+                "linux-arm64-clang",
+                "linux-arm64-clang-module",
+                "linux-rv64-gcc",
+                "linux-rv64-clang",
+                "linux-rv64-musl-gcc",
+                "linux-arm32-gcc",
+                "linux-arm32-clang",
+                "linux-arm32-clang-module",
+                "linux-arm32-musl-gcc",
+                "linux-x64-musl-gcc",
+                "linux-x64-musl-clang"
+            ]
+        },
+        {
+            "id": "debugContainerExecutable",
+            "type": "pickString",
+            "description": "Executable, relative to build/<preset>",
+            "options": [
+                "tests/Debug/safetyhook-ng.tests",
+                "tests/Debug/safetyhook-ng.tests-got-relro",
+                "examples/Debug/safetyhook-ng.example.inline_hook",
+                "examples/Debug/safetyhook-ng.example.error_handling",
+                "examples/Debug/safetyhook-ng.example.mid_hook",
+                "examples/Debug/safetyhook-ng.example.vmt_hook",
+                "examples/Debug/safetyhook-ng.example.pointer_hook",
+                "examples/Debug/safetyhook-ng.example.call_site_hook",
+                "examples/Debug/safetyhook-ng.example.got_hook",
+                "examples/Debug/safetyhook-ng.example.breakpoint_hook",
+                "examples/Debug/safetyhook-ng.example.batch",
+                "examples/Debug/safetyhook-ng.example.policies",
+                "examples/Debug/safetyhook-ng.example.observer",
+                "examples/Debug/safetyhook-ng.example.threads",
+                "examples/Debug/safetyhook-ng.example.alloc",
+                "examples/Debug/safetyhook-ng.example.heap",
+                "examples/Debug/safetyhook-ng.example.module"
+            ]
+        },
+        {
+            "id": "programArgs",
+            "type": "promptString",
+            "description": "Program argument, such as a Catch2 test spec (empty: none)",
+            "default": ""
+        }
+    ]
+}

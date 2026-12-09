@@ -1,0 +1,9 @@
+{
+    // clangd is the language server; it reads build/compile_commands.json (see .clangd), which
+    // the configure points at the last configured preset. The flag lets it resolve `import shng;`.
+    "clangd.arguments": ["--experimental-modules-support"],
+    // cpptools stays usable for its debuggers (cppvsdbg for the windows-* presets), but its
+    // IntelliSense would duplicate clangd's diagnostics and completion.
+    "C_Cpp.intelliSenseEngine": "disabled",
+    "cmake.useCMakePresets": "always"
+}

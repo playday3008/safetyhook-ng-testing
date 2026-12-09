@@ -1,0 +1,155 @@
+{
+    // lldb-dap configurations (the LLVM extension; it runs the lldb-dap on PATH). The host ones use the CMake Tools active configure and build preset
+    // (status bar), so they debug build/<preset>/<dir>/<Debug|Release>/.
+    //
+    // The library traps on purpose: breakpoint hooks raise SIGTRAP (INT3, BRK, EBREAK, perf
+    // events) and, on ARM32, SIGILL (UDF); the tests also send SIGUSR2 and fork children. lldb
+    // reports an INT3 it did not plant as "signal SIGTRAP", so each preRunCommands passes these
+    // signals to the program without stopping; breakpoints set in the editor still stop. The
+    // freeze signal of the thread policies is the first free real-time signal, which lldb passes
+    // silently by default.
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Tests (active preset)",
+            "type": "lldb-dap",
+            "request": "launch",
+            "program": "${command:cmake.buildDirectory}/tests/${command:cmake.buildType}/safetyhook-ng.tests",
+            // Empty runs every test that does not need a fresh process.
+            "args": ["${input:testFilter}"],
+            "cwd": "${command:cmake.buildDirectory}/tests",
+            "preLaunchTask": "CMake: build tests",
+            "preRunCommands": [
+                "process handle SIGTRAP SIGUSR2 -s false -n false -p true",
+                "process handle SIGCHLD -n false"
+            ]
+        },
+        {
+            "name": "Tests: isolated tag (active preset)",
+            "type": "lldb-dap",
+            "request": "launch",
+            "program": "${command:cmake.buildDirectory}/tests/${command:cmake.buildType}/safetyhook-ng.tests",
+            "args": ["${input:isolatedTag}"],
+            "cwd": "${command:cmake.buildDirectory}/tests",
+            "preLaunchTask": "CMake: build tests",
+            "preRunCommands": [
+                "process handle SIGTRAP SIGUSR2 -s false -n false -p true",
+                "process handle SIGCHLD -n false"
+            ]
+        },
+        {
+            "name": "Example (active preset)",
+            "type": "lldb-dap",
+            "request": "launch",
+            "program": "${command:cmake.buildDirectory}/examples/${command:cmake.buildType}/safetyhook-ng.example.${input:example}",
+            "cwd": "${command:cmake.buildDirectory}/examples",
+            "preLaunchTask": "CMake: build",
+            "preRunCommands": [
+                "process handle SIGTRAP SIGUSR2 -s false -n false -p true",
+                "process handle SIGCHLD -n false"
+            ]
+        },
+        {
+            // Builds the target picked in the CMake Tools status bar, then debugs it.
+            "name": "CMake launch target",
+            "type": "lldb-dap",
+            "request": "launch",
+            "program": "${command:cmake.launchTargetPath}",
+            "cwd": "${command:cmake.launchTargetDirectory}",
+            "preRunCommands": [
+                "process handle SIGTRAP SIGUSR2 -s false -n false -p true",
+                "process handle SIGCHLD -n false"
+            ]
+        },
+        {
+            // Builds and runs an executable of a linux-arm64/rv64/arm32/x64-musl preset in its
+            // Podman container under qemu-user, then attaches over the gdbstub (see
+            // tools/debug-container.sh). The preset must have been configured by its
+            // tools/*-container.sh runner first. Each trap of the library is a round trip through
+            // the stub, so trap-heavy multi-threaded stress tests can time out under it. When the
+            // program dies of a signal, qemu-user drops the connection and may not exit; terminate
+            // the "Debug container: start" task before the next launch.
+            "name": "Container preset (qemu gdbstub)",
+            "type": "lldb-dap",
+            "request": "attach",
+            "program": "${workspaceFolder}/build/debug-container/program",
+            // attachCommands, unlike gdb-remote-port, wait for the stub's initial stop, which it
+            // reports as SIGTRAP. Passing SIGTRAP is therefore set only once attached: set
+            // earlier, it would resume that stop before the breakpoints are in place.
+            "attachCommands": ["gdb-remote 127.0.0.1:1234"],
+            "sourceMap": { "/src": "${workspaceFolder}" },
+            "preLaunchTask": "Debug container: start",
+            "preRunCommands": [
+                "process handle SIGILL SIGUSR2 -s false -n false -p true",
+                "process handle SIGCHLD -n false"
+            ],
+            "postRunCommands": ["process handle SIGTRAP -s false -n false -p true"]
+        },
+        {
+            // Attaches to the running process of that executable, by name.
+            "name": "Attach to running tests (active preset)",
+            "type": "lldb-dap",
+            "request": "attach",
+            "program": "${command:cmake.buildDirectory}/tests/${command:cmake.buildType}/safetyhook-ng.tests",
+            "preRunCommands": [
+                "process handle SIGTRAP SIGUSR2 -s false -n false -p true",
+                "process handle SIGCHLD -n false"
+            ]
+        },
+        {
+            "name": "Attach to running example (active preset)",
+            "type": "lldb-dap",
+            "request": "attach",
+            "program": "${command:cmake.buildDirectory}/examples/${command:cmake.buildType}/safetyhook-ng.example.${input:example}",
+            "preRunCommands": [
+                "process handle SIGTRAP SIGUSR2 -s false -n false -p true",
+                "process handle SIGCHLD -n false"
+            ]
+        }
+    ],
+    "inputs": [
+        {
+            "id": "testFilter",
+            "type": "promptString",
+            "description": "Catch2 test spec, such as [breakpoint] or a test name (empty: all)",
+            "default": ""
+        },
+        {
+            // ctest runs each of these in a process of its own (tests/CMakeLists.txt).
+            "id": "isolatedTag",
+            "type": "pickString",
+            "description": "Isolated test tag",
+            "options": [
+                "[isolated]",
+                "[isolated_mark]",
+                "[isolated_alloc]",
+                "[isolated_decode]",
+                "[isolated_vmt]",
+                "[isolated_mid]",
+                "[isolated_bp]"
+            ]
+        },
+        {
+            "id": "example",
+            "type": "pickString",
+            "description": "Example",
+            "options": [
+                "inline_hook",
+                "error_handling",
+                "mid_hook",
+                "vmt_hook",
+                "pointer_hook",
+                "call_site_hook",
+                "got_hook",
+                "breakpoint_hook",
+                "batch",
+                "policies",
+                "observer",
+                "threads",
+                "alloc",
+                "heap",
+                "module"
+            ]
+        }
+    ]
+}

@@ -1,7 +1,10 @@
 # === IDE ===
 .vs/
 .vscode/*
+!.vscode/extensions.json
 !.vscode/launch.json
+!.vscode/settings.json
+!.vscode/tasks.json
 .cache/
 
 # === CMake ===
