@@ -35,7 +35,7 @@ jobs:
 
       - name: clang-format check
         run: |
-          find $(ls -d include src tests module 2>/dev/null) -type f \( -name '*.cpp' -o -name '*.hpp' -o -name '*.cppm' \) -print0 \
+          find $(ls -d include src tests module examples 2>/dev/null) -type f \( -name '*.cpp' -o -name '*.hpp' -o -name '*.cppm' \) -print0 \
             | xargs -0 clang-format --dry-run --Werror
 
   stubs:
@@ -87,7 +87,7 @@ jobs:
         run: |
           dir=build/linux-x64-clang
           jq -r '.[].file' "$dir/compile_commands.json" \
-            | awk -v p="$PWD" '(index($0, p "/src/") == 1 || index($0, p "/tests/consumer/") == 1) && /\.cpp$/' \
+            | awk -v p="$PWD" '(index($0, p "/src/") == 1 || index($0, p "/tests/consumer/") == 1 || index($0, p "/examples/") == 1) && /\.cpp$/' \
             | sort -u \
             | xargs -r -P "$(nproc)" -n 1 clang-tidy -p "$dir" --warnings-as-errors='*'
 

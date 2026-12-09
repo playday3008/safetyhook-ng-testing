@@ -1,0 +1,9 @@
+InheritParentConfig: true
+
+# The examples include the public headers, which cast between function and data addresses and
+# walk raw memory. Diagnostics in a header follow the config of the file that includes it, so
+# the same three checks as in src/ are off here. The root config stays strict for everything else.
+Checks: >
+  -cppcoreguidelines-pro-type-reinterpret-cast,
+  -cppcoreguidelines-pro-bounds-pointer-arithmetic,
+  -cppcoreguidelines-pro-type-union-access,

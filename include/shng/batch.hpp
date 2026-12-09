@@ -29,6 +29,7 @@ namespace shng {
         template<class Sig>
         void add(inline_hook<Sig, Policies> &hook) {
             assert(count_ < capacity);
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             hooks_[count_++] = &hook.hook_;
         }
 

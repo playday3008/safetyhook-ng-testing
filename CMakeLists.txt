@@ -43,6 +43,8 @@ option(SHNG_WERROR "Treat warnings as errors" OFF)
 option(SHNG_SHARED "Build a shared library" OFF)
 option(SHNG_BUILD_MODULE "Build the C++ module interface" OFF)
 option(SHNG_SYSTEM_CAPSTONE "Use a system-provided Capstone" OFF)
+# The examples run as tests, so by default every build that runs the unit tests runs them too.
+option(SHNG_BUILD_EXAMPLES "Build the usage examples" ${SHNG_BUILD_TESTS})
 # The linux-arm64-*, linux-arm32-* and linux-rv64-* presets build natively in their containers or on a matching
 # host; on any other host they would build native code under the wrong name.
 set(SHNG_REQUIRE_PROCESSOR "" CACHE STRING "Regex CMAKE_SYSTEM_PROCESSOR must match, or empty")
@@ -232,4 +234,9 @@ if(SHNG_BUILD_TESTS)
     enable_testing()
     include(cmake/deps/catch2.cmake)
     add_subdirectory(tests)
+endif()
+
+if(SHNG_BUILD_EXAMPLES)
+    enable_testing()
+    add_subdirectory(examples)
 endif()
