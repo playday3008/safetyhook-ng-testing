@@ -12,7 +12,7 @@ on:
 
 env:
   LLVM_VERSION: '23'
-  GCC_VERSION: '15'
+  GCC_VERSION: '16'
 
 concurrency:
   group: build-${{ github.ref }}
@@ -65,14 +65,14 @@ jobs:
       fail-fast: false
       matrix:
         preset:
+          - linux-x86-gcc
+          - linux-x86-clang
           - linux-x64-gcc
+          - linux-x64-gcc-shared
+          - linux-x64-gcc-module
           - linux-x64-clang
           - linux-x64-clang-shared
           - linux-x64-clang-module
-          - linux-x64-gcc-shared
-          - linux-x64-gcc-module
-          - linux-x86-gcc
-          - linux-x86-clang
           - linux-arm64-gcc
           - linux-arm64-clang
           - linux-arm64-clang-module
