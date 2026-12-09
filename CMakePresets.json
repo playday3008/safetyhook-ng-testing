@@ -593,7 +593,7 @@
         {
             "name": "windows-arm64",
             "displayName": "Windows ARM64 ClangCL",
-            "generator": "Visual Studio 17 2022",
+            "generator": "Visual Studio 18 2026",
             "binaryDir": "${sourceDir}/build/windows-arm64",
             "architecture": "ARM64",
             "cacheVariables": {
