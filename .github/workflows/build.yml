@@ -58,15 +58,14 @@ jobs:
             | xargs -r -P "$(nproc)" -n 1 clang-tidy -p "$dir" --warnings-as-errors='*'
 
   build:
-    name: ${{ matrix.preset }}${{ matrix.debug_only && format(' {0}', matrix.variants) || '' }}
+    name: ${{ matrix.preset }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.qemu && 240 || matrix.cross && 240 || 120 }}
+    timeout-minutes: ${{ (matrix.cross || matrix.bootlin) && 240 || 120 }}
     strategy:
       fail-fast: false
       matrix:
         # Each job builds and tests the static, shared and module forms of one compiler on one
-        # target that `variants` lists, in Debug and Release. The musl presets for RV64 and ARM32
-        # build and run under qemu, so each form gets a job of its own and runs Debug only.
+        # target that `variants` lists, in Debug and Release.
         include:
           - { preset: linux-x86-gcc,          variants: static shared module, runner: ubuntu-26.04, toolchain: gcc, multilib: true, exports: true }
           - { preset: linux-x86-clang,        variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, multilib: true, exports: true }
@@ -82,28 +81,18 @@ jobs:
           - { preset: linux-arm64-musl-clang, variants: static shared module, runner: ubuntu-26.04-arm, container: arm64 }
           - { preset: linux-rv64-gcc,         variants: static shared module, runner: ubuntu-26.04, cross: riscv64-linux-gnu }
           - { preset: linux-rv64-clang,       variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, cross: riscv64-linux-gnu }
-          - { preset: linux-rv64-musl-gcc,    variants: static,               runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
-          - { preset: linux-rv64-musl-gcc,    variants: shared,               runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
-          - { preset: linux-rv64-musl-gcc,    variants: module,               runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
-          - { preset: linux-rv64-musl-clang,  variants: static,               runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
-          - { preset: linux-rv64-musl-clang,  variants: shared,               runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
-          - { preset: linux-rv64-musl-clang,  variants: module,               runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
+          - { preset: linux-rv64-musl-gcc,    variants: static shared module, runner: ubuntu-26.04, bootlin: riscv64-lp64d }
+          - { preset: linux-rv64-musl-clang,  variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, bootlin: riscv64-lp64d }
           - { preset: linux-arm32-gcc,        variants: static shared module, runner: ubuntu-26.04, cross: arm-linux-gnueabihf }
           - { preset: linux-arm32-clang,      variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, cross: arm-linux-gnueabihf }
-          - { preset: linux-arm32-musl-gcc,   variants: static,               runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
-          - { preset: linux-arm32-musl-gcc,   variants: shared,               runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
-          - { preset: linux-arm32-musl-gcc,   variants: module,               runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
-          - { preset: linux-arm32-musl-clang, variants: static,               runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
-          - { preset: linux-arm32-musl-clang, variants: shared,               runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
-          - { preset: linux-arm32-musl-clang, variants: module,               runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
+          - { preset: linux-arm32-musl-gcc,   variants: static shared module, runner: ubuntu-26.04, bootlin: armv7-eabihf }
+          - { preset: linux-arm32-musl-clang, variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, bootlin: armv7-eabihf }
           - { preset: windows-x86-clang-cl,   variants: static shared,        runner: windows-2025-vs2026 }
           - { preset: windows-x86-msvc,       variants: static shared module, runner: windows-2025-vs2026 }
           - { preset: windows-x64-clang-cl,   variants: static shared,        runner: windows-2025-vs2026 }
           - { preset: windows-x64-msvc,       variants: static shared module, runner: windows-2025-vs2026 }
           - { preset: windows-arm64-clang-cl, variants: static shared,        runner: windows-11-vs2026-arm }
           - { preset: windows-arm64-msvc,     variants: static shared module, runner: windows-11-vs2026-arm }
-    env:
-      CONFIGS: ${{ matrix.debug_only && 'debug' || 'debug release' }}
     defaults:
       run:
         shell: bash
@@ -124,24 +113,20 @@ jobs:
           multilib: ${{ matrix.multilib && 'true' || 'false' }}
 
       - uses: ./.github/actions/setup-cross
-        if: matrix.cross
+        if: matrix.cross || matrix.bootlin
         with:
           triple: ${{ matrix.cross }}
           gcc-version: ${{ env.GCC_VERSION }}
-
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        if: matrix.qemu
-        with:
-          platforms: ${{ matrix.qemu }}
+          bootlin: ${{ matrix.bootlin }}
 
       - name: Static
         if: ${{ !cancelled() && contains(matrix.variants, 'static') }}
-        run: tools/ci-preset.sh ${{ matrix.preset }} "${{ matrix.container }}" ${{ env.CONFIGS }}
+        run: tools/ci-preset.sh ${{ matrix.preset }} "${{ matrix.container }}" debug release
 
       - name: Shared
         id: shared
         if: ${{ !cancelled() && contains(matrix.variants, 'shared') }}
-        run: tools/ci-preset.sh ${{ matrix.preset }}-shared "${{ matrix.container }}" ${{ env.CONFIGS }}
+        run: tools/ci-preset.sh ${{ matrix.preset }}-shared "${{ matrix.container }}" debug release
 
       - name: Check shared-library exports
         if: ${{ !cancelled() && matrix.exports && steps.shared.outcome != 'skipped' }}
@@ -149,7 +134,7 @@ jobs:
 
       - name: Module
         if: ${{ !cancelled() && contains(matrix.variants, 'module') }}
-        run: tools/ci-preset.sh ${{ matrix.preset }}-module "${{ matrix.container }}" ${{ env.CONFIGS }}
+        run: tools/ci-preset.sh ${{ matrix.preset }}-module "${{ matrix.container }}" debug release
 
       - name: Build the library without tests, exceptions or RTTI
         if: ${{ !cancelled() && matrix.lib_only }}
