@@ -45,8 +45,8 @@ option(SHNG_BUILD_MODULE "Build the C++ module interface" OFF)
 option(SHNG_SYSTEM_CAPSTONE "Use a system-provided Capstone" OFF)
 # The examples run as tests, so by default every build that runs the unit tests runs them too.
 option(SHNG_BUILD_EXAMPLES "Build the usage examples" ${SHNG_BUILD_TESTS})
-# The linux-*-musl-* presets for ARM64, ARM32 and RV64 build natively in their containers, and
-# the freebsd-* ones in their VMs; anywhere else they would build host code under the wrong name.
+# The linux-arm64-musl-* presets build natively in their container, and the freebsd-* ones in
+# their VMs; anywhere else they would build host code under the wrong name.
 set(SHNG_REQUIRE_PROCESSOR "" CACHE STRING "Regex CMAKE_SYSTEM_PROCESSOR must match, or empty")
 if(SHNG_REQUIRE_PROCESSOR AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "${SHNG_REQUIRE_PROCESSOR}")
     message(FATAL_ERROR "CMAKE_SYSTEM_PROCESSOR is ${CMAKE_SYSTEM_PROCESSOR}, but this "

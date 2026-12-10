@@ -42,16 +42,18 @@ case $preset in
         sysroot=/usr/aarch64-linux-gnu runner=cross-container.sh
         ;;
     linux-rv64-musl-*)
-        platform=(--arch riscv64) image=localhost/shng-rv64-musl-build qemu=qemu-riscv64-static
-        runner=rv64-container.sh
+        platform=(--arch amd64) image=localhost/shng-cross-build qemu=qemu-riscv64-static
+        sysroot=/opt/riscv64-lp64d--musl/riscv64-buildroot-linux-musl/sysroot
+        runner=cross-container.sh
         ;;
     linux-rv64-*)
         platform=(--arch amd64) image=localhost/shng-cross-build qemu=qemu-riscv64-static
         sysroot=/usr/riscv64-linux-gnu runner=cross-container.sh
         ;;
     linux-arm32-musl-*)
-        platform=(--arch arm --variant v7) image=localhost/shng-arm32-musl-build
-        qemu=qemu-arm-static runner=arm32-container.sh
+        platform=(--arch amd64) image=localhost/shng-cross-build qemu=qemu-arm-static
+        sysroot=/opt/armv7-eabihf--musl/arm-buildroot-linux-musleabihf/sysroot
+        runner=cross-container.sh
         ;;
     linux-arm32-*)
         platform=(--arch amd64) image=localhost/shng-cross-build qemu=qemu-arm-static

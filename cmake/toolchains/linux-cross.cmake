@@ -1,12 +1,17 @@
-# Included by the linux-arm64, linux-rv64 and linux-arm32 toolchain files, which set:
+# Included by the linux-arm64, linux-rv64, linux-arm32, linux-rv64-musl and linux-arm32-musl
+# toolchain files, which set:
 #   SHNG_CROSS_PROCESSOR  CMAKE_SYSTEM_PROCESSOR of the target
 #   SHNG_CROSS_NATIVE     regex for a host processor that runs the target's code natively
-#   SHNG_CROSS_TRIPLE     triple of the GNU cross toolchain, whose sysroot is /usr/<triple>,
-#                         and the prefix of the GCC driver the presets name
+#   SHNG_CROSS_TRIPLE     triple of the GNU cross toolchain, and the prefix of the GCC driver
+#                         the presets name
 #   SHNG_CROSS_CLANG      clang's --target for the same ABI
 #   SHNG_CROSS_QEMU       the qemu-user binary that runs the target's code
-# On a native host this does nothing. Elsewhere the build cross-compiles, against the sysroot
-# of Debian's and Ubuntu's cross packages (g++-<version>-<triple>), and runs under qemu-user.
+#   SHNG_CROSS_GCC_ROOT   optional: the root of a self-contained GCC toolchain, such as one of
+#                         Bootlin's, with its sysroot in <root>/<triple>/sysroot
+#   SHNG_CROSS_GCC_FLAGS  optional: flags for that toolchain's GCC
+# On a native host this does nothing. Elsewhere the build cross-compiles and runs under
+# qemu-user, against the sysroot of Debian's and Ubuntu's cross packages (g++-<version>-<triple>),
+# /usr/<triple>, or that of the toolchain in SHNG_CROSS_GCC_ROOT.
 if(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "${SHNG_CROSS_NATIVE}")
     return()
 endif()
@@ -18,7 +23,24 @@ set(CMAKE_SYSTEM_PROCESSOR ${SHNG_CROSS_PROCESSOR})
 set(CMAKE_C_COMPILER_TARGET ${SHNG_CROSS_CLANG})
 set(CMAKE_CXX_COMPILER_TARGET ${SHNG_CROSS_CLANG})
 
-set(CMAKE_FIND_ROOT_PATH /usr/${SHNG_CROSS_TRIPLE})
+if(SHNG_CROSS_GCC_ROOT)
+    set(shng_sysroot ${SHNG_CROSS_GCC_ROOT}/${SHNG_CROSS_TRIPLE}/sysroot)
+    set(CMAKE_SYSROOT ${shng_sysroot})
+    # Clang finds no GCC installation under a vendor triple it does not know, so it is named.
+    file(GLOB shng_gcc_install_dir LIST_DIRECTORIES true
+        ${SHNG_CROSS_GCC_ROOT}/lib/gcc/${SHNG_CROSS_TRIPLE}/*)
+    if(CMAKE_C_COMPILER MATCHES "clang")
+        set(CMAKE_C_FLAGS_INIT "--gcc-install-dir=${shng_gcc_install_dir}")
+        set(CMAKE_CXX_FLAGS_INIT "--gcc-install-dir=${shng_gcc_install_dir}")
+    else()
+        set(CMAKE_C_FLAGS_INIT "${SHNG_CROSS_GCC_FLAGS}")
+        set(CMAKE_CXX_FLAGS_INIT "${SHNG_CROSS_GCC_FLAGS}")
+    endif()
+else()
+    set(shng_sysroot /usr/${SHNG_CROSS_TRIPLE})
+endif()
+
+set(CMAKE_FIND_ROOT_PATH ${shng_sysroot})
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
@@ -27,4 +49,4 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
 # The processes a test starts run through binfmt_misc, which needs QEMU_LD_PREFIX as well to
 # find the target's dynamic loader. SHNG_TEST_UNDER_QEMU is read by the tests.
 set(CMAKE_CROSSCOMPILING_EMULATOR
-    env QEMU_LD_PREFIX=/usr/${SHNG_CROSS_TRIPLE} SHNG_TEST_UNDER_QEMU=1 ${SHNG_CROSS_QEMU})
+    env QEMU_LD_PREFIX=${shng_sysroot} SHNG_TEST_UNDER_QEMU=1 ${SHNG_CROSS_QEMU})

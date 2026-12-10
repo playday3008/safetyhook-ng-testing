@@ -5,17 +5,13 @@
 #
 #   shng_container_run <arch> <image> <containerfile> <native|qemu> <preset> [debug|release] [ctest-args...]
 #
-# <arch> is Podman's --arch, plus --variant when SHNG_CONTAINER_VARIANT is set (armv7 is arm with
-# variant v7), <containerfile> is relative to tools/, and qemu marks a foreign-arch
+# <arch> is Podman's --arch, <containerfile> is relative to tools/, and qemu marks a foreign-arch
 # image that runs under qemu-user. The build lands in build/<preset> of this checkout.
 
 shng_container_run() {
     local arch=$1 image=$2 containerfile=$3 emulation=$4
     shift 4
     local platform=(--arch "$arch")
-    if [[ -n ${SHNG_CONTAINER_VARIANT-} ]]; then
-        platform+=(--variant "$SHNG_CONTAINER_VARIANT")
-    fi
 
     if [[ $# -lt 1 ]]; then
         echo "usage: $0 <preset> [debug|release] [ctest-args...]" >&2
@@ -44,7 +40,7 @@ shng_container_run() {
     # A foreign-arch image runs natively on a host of its own architecture, such as an ARM64 CI
     # runner.
     case $arch:$(uname -m) in
-        arm64:aarch64 | riscv64:riscv64 | arm:armv7l | arm:armv8l) emulation=native ;;
+        arm64:aarch64) emulation=native ;;
     esac
     if [[ $emulation == qemu ]]; then
         env+=(-e SHNG_TEST_UNDER_QEMU=1)

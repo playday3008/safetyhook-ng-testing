@@ -56,15 +56,27 @@
         {
             "name": "linux-rv64-musl",
             "hidden": true,
-            "cacheVariables": {
-                "SHNG_REQUIRE_PROCESSOR": "^riscv64$"
-            }
+            "toolchainFile": "${sourceDir}/cmake/toolchains/linux-rv64-musl.cmake"
         },
         {
             "name": "linux-arm32-musl",
             "hidden": true,
+            "toolchainFile": "${sourceDir}/cmake/toolchains/linux-arm32-musl.cmake"
+        },
+        {
+            "name": "gcc-riscv64-buildroot-linux-musl",
+            "hidden": true,
             "cacheVariables": {
-                "SHNG_REQUIRE_PROCESSOR": "^armv[78]l$"
+                "CMAKE_C_COMPILER": "riscv64-buildroot-linux-musl-gcc",
+                "CMAKE_CXX_COMPILER": "riscv64-buildroot-linux-musl-g++"
+            }
+        },
+        {
+            "name": "gcc-arm-buildroot-linux-musleabihf",
+            "hidden": true,
+            "cacheVariables": {
+                "CMAKE_C_COMPILER": "arm-buildroot-linux-musleabihf-gcc",
+                "CMAKE_CXX_COMPILER": "arm-buildroot-linux-musleabihf-g++"
             }
         },
         {
@@ -310,17 +322,17 @@
         {
             "name": "linux-rv64-musl-gcc",
             "displayName": "Linux RV64 musl GCC",
-            "inherits": ["linux-rv64-musl", "gcc", "host-linux", "base"]
+            "inherits": ["linux-rv64-musl", "gcc-riscv64-buildroot-linux-musl", "host-linux", "base"]
         },
         {
             "name": "linux-rv64-musl-gcc-shared",
             "displayName": "Linux RV64 musl GCC shared",
-            "inherits": ["linux-rv64-musl", "gcc", "shared", "host-linux", "base"]
+            "inherits": ["linux-rv64-musl", "gcc-riscv64-buildroot-linux-musl", "shared", "host-linux", "base"]
         },
         {
             "name": "linux-rv64-musl-gcc-module",
             "displayName": "Linux RV64 musl GCC module",
-            "inherits": ["linux-rv64-musl", "gcc", "module", "host-linux", "base"]
+            "inherits": ["linux-rv64-musl", "gcc-riscv64-buildroot-linux-musl", "module", "host-linux", "base"]
         },
         {
             "name": "linux-rv64-musl-clang",
@@ -340,17 +352,17 @@
         {
             "name": "linux-arm32-musl-gcc",
             "displayName": "Linux ARM32 musl GCC",
-            "inherits": ["linux-arm32-musl", "gcc", "host-linux", "base"]
+            "inherits": ["linux-arm32-musl", "gcc-arm-buildroot-linux-musleabihf", "host-linux", "base"]
         },
         {
             "name": "linux-arm32-musl-gcc-shared",
             "displayName": "Linux ARM32 musl GCC shared",
-            "inherits": ["linux-arm32-musl", "gcc", "shared", "host-linux", "base"]
+            "inherits": ["linux-arm32-musl", "gcc-arm-buildroot-linux-musleabihf", "shared", "host-linux", "base"]
         },
         {
             "name": "linux-arm32-musl-gcc-module",
             "displayName": "Linux ARM32 musl GCC module",
-            "inherits": ["linux-arm32-musl", "gcc", "module", "host-linux", "base"]
+            "inherits": ["linux-arm32-musl", "gcc-arm-buildroot-linux-musleabihf", "module", "host-linux", "base"]
         },
         {
             "name": "linux-arm32-musl-clang",
