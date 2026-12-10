@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
-# Configures, builds and tests one linux-arm64-* preset inside an aarch64 Podman container,
-# which runs under qemu-user on an x86 host.
+# Configures, builds and tests one linux-arm64-* preset in a Podman container.
 #
 #   tools/arm64-container.sh <preset> [debug|release] [ctest-args...]
 #
-# The build lands in build/<preset> of this checkout. The image is built from
-# tools/arm64.Containerfile, or tools/musl.Containerfile for linux-arm64-musl-*, the first time it
-# is missing.
+# The build lands in build/<preset> of this checkout. A linux-arm64-musl-* preset runs in the
+# aarch64 Alpine image built from tools/musl.Containerfile, under qemu-user on an x86 host; every
+# other one cross-builds through tools/cross-container.sh.
 set -euo pipefail
 # shellcheck source=tools/container-run.sh
 source "$(dirname "${BASH_SOURCE[0]}")/container-run.sh"
 
+if [[ $# -gt 0 && $1 != linux-arm64-* ]]; then
+    echo "$0 runs the linux-arm64-* presets, not $1" >&2
+    exit 2
+fi
 if [[ ${1-} == linux-arm64-musl-* ]]; then
     shng_container_run arm64 localhost/shng-arm64-musl-build musl.Containerfile qemu "$@"
 else
-    shng_container_run arm64 localhost/shng-arm64-build arm64.Containerfile qemu "$@"
+    exec "$(dirname "${BASH_SOURCE[0]}")/cross-container.sh" "$@"
 fi

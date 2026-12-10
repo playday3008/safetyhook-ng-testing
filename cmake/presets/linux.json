@@ -10,19 +10,58 @@
         {
             "name": "linux-arm64",
             "hidden": true,
+            "toolchainFile": "${sourceDir}/cmake/toolchains/linux-arm64.cmake"
+        },
+        {
+            "name": "linux-rv64",
+            "hidden": true,
+            "toolchainFile": "${sourceDir}/cmake/toolchains/linux-rv64.cmake"
+        },
+        {
+            "name": "linux-arm32",
+            "hidden": true,
+            "toolchainFile": "${sourceDir}/cmake/toolchains/linux-arm32.cmake"
+        },
+        {
+            "name": "gcc-aarch64-linux-gnu",
+            "hidden": true,
+            "cacheVariables": {
+                "CMAKE_C_COMPILER": "aarch64-linux-gnu-gcc",
+                "CMAKE_CXX_COMPILER": "aarch64-linux-gnu-g++"
+            }
+        },
+        {
+            "name": "gcc-riscv64-linux-gnu",
+            "hidden": true,
+            "cacheVariables": {
+                "CMAKE_C_COMPILER": "riscv64-linux-gnu-gcc",
+                "CMAKE_CXX_COMPILER": "riscv64-linux-gnu-g++"
+            }
+        },
+        {
+            "name": "gcc-arm-linux-gnueabihf",
+            "hidden": true,
+            "cacheVariables": {
+                "CMAKE_C_COMPILER": "arm-linux-gnueabihf-gcc",
+                "CMAKE_CXX_COMPILER": "arm-linux-gnueabihf-g++"
+            }
+        },
+        {
+            "name": "linux-arm64-musl",
+            "hidden": true,
             "cacheVariables": {
                 "SHNG_REQUIRE_PROCESSOR": "^(aarch64|arm64)$"
             }
         },
         {
-            "name": "linux-rv64",
+            "name": "linux-rv64-musl",
             "hidden": true,
             "cacheVariables": {
                 "SHNG_REQUIRE_PROCESSOR": "^riscv64$"
             }
         },
         {
-            "name": "linux-arm32",
+            "name": "linux-arm32-musl",
             "hidden": true,
             "cacheVariables": {
                 "SHNG_REQUIRE_PROCESSOR": "^armv[78]l$"
@@ -91,17 +130,17 @@
         {
             "name": "linux-arm64-gcc",
             "displayName": "Linux ARM64 GCC",
-            "inherits": ["linux-arm64", "gcc", "host-linux", "base"]
+            "inherits": ["linux-arm64", "gcc-aarch64-linux-gnu", "host-linux", "base"]
         },
         {
             "name": "linux-arm64-gcc-shared",
             "displayName": "Linux ARM64 GCC shared",
-            "inherits": ["linux-arm64", "gcc", "shared", "host-linux", "base"]
+            "inherits": ["linux-arm64", "gcc-aarch64-linux-gnu", "shared", "host-linux", "base"]
         },
         {
             "name": "linux-arm64-gcc-module",
             "displayName": "Linux ARM64 GCC module",
-            "inherits": ["linux-arm64", "gcc", "module", "host-linux", "base"]
+            "inherits": ["linux-arm64", "gcc-aarch64-linux-gnu", "module", "host-linux", "base"]
         },
         {
             "name": "linux-arm64-clang",
@@ -121,17 +160,17 @@
         {
             "name": "linux-rv64-gcc",
             "displayName": "Linux RV64 GCC",
-            "inherits": ["linux-rv64", "gcc", "host-linux", "base"]
+            "inherits": ["linux-rv64", "gcc-riscv64-linux-gnu", "host-linux", "base"]
         },
         {
             "name": "linux-rv64-gcc-shared",
             "displayName": "Linux RV64 GCC shared",
-            "inherits": ["linux-rv64", "gcc", "shared", "host-linux", "base"]
+            "inherits": ["linux-rv64", "gcc-riscv64-linux-gnu", "shared", "host-linux", "base"]
         },
         {
             "name": "linux-rv64-gcc-module",
             "displayName": "Linux RV64 GCC module",
-            "inherits": ["linux-rv64", "gcc", "module", "host-linux", "base"]
+            "inherits": ["linux-rv64", "gcc-riscv64-linux-gnu", "module", "host-linux", "base"]
         },
         {
             "name": "linux-rv64-clang",
@@ -151,17 +190,17 @@
         {
             "name": "linux-arm32-gcc",
             "displayName": "Linux ARM32 GCC",
-            "inherits": ["linux-arm32", "gcc", "host-linux", "base"]
+            "inherits": ["linux-arm32", "gcc-arm-linux-gnueabihf", "host-linux", "base"]
         },
         {
             "name": "linux-arm32-gcc-shared",
             "displayName": "Linux ARM32 GCC shared",
-            "inherits": ["linux-arm32", "gcc", "shared", "host-linux", "base"]
+            "inherits": ["linux-arm32", "gcc-arm-linux-gnueabihf", "shared", "host-linux", "base"]
         },
         {
             "name": "linux-arm32-gcc-module",
             "displayName": "Linux ARM32 GCC module",
-            "inherits": ["linux-arm32", "gcc", "module", "host-linux", "base"]
+            "inherits": ["linux-arm32", "gcc-arm-linux-gnueabihf", "module", "host-linux", "base"]
         },
         {
             "name": "linux-arm32-clang",
@@ -241,92 +280,92 @@
         {
             "name": "linux-arm64-musl-gcc",
             "displayName": "Linux ARM64 musl GCC",
-            "inherits": ["linux-arm64", "gcc", "host-linux", "base"]
+            "inherits": ["linux-arm64-musl", "gcc", "host-linux", "base"]
         },
         {
             "name": "linux-arm64-musl-gcc-shared",
             "displayName": "Linux ARM64 musl GCC shared",
-            "inherits": ["linux-arm64", "gcc", "shared", "host-linux", "base"]
+            "inherits": ["linux-arm64-musl", "gcc", "shared", "host-linux", "base"]
         },
         {
             "name": "linux-arm64-musl-gcc-module",
             "displayName": "Linux ARM64 musl GCC module",
-            "inherits": ["linux-arm64", "gcc", "module", "host-linux", "base"]
+            "inherits": ["linux-arm64-musl", "gcc", "module", "host-linux", "base"]
         },
         {
             "name": "linux-arm64-musl-clang",
             "displayName": "Linux ARM64 musl Clang",
-            "inherits": ["linux-arm64", "clang", "host-linux", "base"]
+            "inherits": ["linux-arm64-musl", "clang", "host-linux", "base"]
         },
         {
             "name": "linux-arm64-musl-clang-shared",
             "displayName": "Linux ARM64 musl Clang shared",
-            "inherits": ["linux-arm64", "clang", "shared", "host-linux", "base"]
+            "inherits": ["linux-arm64-musl", "clang", "shared", "host-linux", "base"]
         },
         {
             "name": "linux-arm64-musl-clang-module",
             "displayName": "Linux ARM64 musl Clang module",
-            "inherits": ["linux-arm64", "clang", "module", "host-linux", "base"]
+            "inherits": ["linux-arm64-musl", "clang", "module", "host-linux", "base"]
         },
         {
             "name": "linux-rv64-musl-gcc",
             "displayName": "Linux RV64 musl GCC",
-            "inherits": ["linux-rv64", "gcc", "host-linux", "base"]
+            "inherits": ["linux-rv64-musl", "gcc", "host-linux", "base"]
         },
         {
             "name": "linux-rv64-musl-gcc-shared",
             "displayName": "Linux RV64 musl GCC shared",
-            "inherits": ["linux-rv64", "gcc", "shared", "host-linux", "base"]
+            "inherits": ["linux-rv64-musl", "gcc", "shared", "host-linux", "base"]
         },
         {
             "name": "linux-rv64-musl-gcc-module",
             "displayName": "Linux RV64 musl GCC module",
-            "inherits": ["linux-rv64", "gcc", "module", "host-linux", "base"]
+            "inherits": ["linux-rv64-musl", "gcc", "module", "host-linux", "base"]
         },
         {
             "name": "linux-rv64-musl-clang",
             "displayName": "Linux RV64 musl Clang",
-            "inherits": ["linux-rv64", "clang", "host-linux", "base"]
+            "inherits": ["linux-rv64-musl", "clang", "host-linux", "base"]
         },
         {
             "name": "linux-rv64-musl-clang-shared",
             "displayName": "Linux RV64 musl Clang shared",
-            "inherits": ["linux-rv64", "clang", "shared", "host-linux", "base"]
+            "inherits": ["linux-rv64-musl", "clang", "shared", "host-linux", "base"]
         },
         {
             "name": "linux-rv64-musl-clang-module",
             "displayName": "Linux RV64 musl Clang module",
-            "inherits": ["linux-rv64", "clang", "module", "host-linux", "base"]
+            "inherits": ["linux-rv64-musl", "clang", "module", "host-linux", "base"]
         },
         {
             "name": "linux-arm32-musl-gcc",
             "displayName": "Linux ARM32 musl GCC",
-            "inherits": ["linux-arm32", "gcc", "host-linux", "base"]
+            "inherits": ["linux-arm32-musl", "gcc", "host-linux", "base"]
         },
         {
             "name": "linux-arm32-musl-gcc-shared",
             "displayName": "Linux ARM32 musl GCC shared",
-            "inherits": ["linux-arm32", "gcc", "shared", "host-linux", "base"]
+            "inherits": ["linux-arm32-musl", "gcc", "shared", "host-linux", "base"]
         },
         {
             "name": "linux-arm32-musl-gcc-module",
             "displayName": "Linux ARM32 musl GCC module",
-            "inherits": ["linux-arm32", "gcc", "module", "host-linux", "base"]
+            "inherits": ["linux-arm32-musl", "gcc", "module", "host-linux", "base"]
         },
         {
             "name": "linux-arm32-musl-clang",
             "displayName": "Linux ARM32 musl Clang",
-            "inherits": ["linux-arm32", "clang", "host-linux", "base"]
+            "inherits": ["linux-arm32-musl", "clang", "host-linux", "base"]
         },
         {
             "name": "linux-arm32-musl-clang-shared",
             "displayName": "Linux ARM32 musl Clang shared",
-            "inherits": ["linux-arm32", "clang", "shared", "host-linux", "base"]
+            "inherits": ["linux-arm32-musl", "clang", "shared", "host-linux", "base"]
         },
         {
             "name": "linux-arm32-musl-clang-module",
             "displayName": "Linux ARM32 musl Clang module",
-            "inherits": ["linux-arm32", "clang", "module", "host-linux", "base"]
+            "inherits": ["linux-arm32-musl", "clang", "module", "host-linux", "base"]
         }
     ],
     "buildPresets": [

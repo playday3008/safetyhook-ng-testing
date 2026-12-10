@@ -45,15 +45,13 @@ option(SHNG_BUILD_MODULE "Build the C++ module interface" OFF)
 option(SHNG_SYSTEM_CAPSTONE "Use a system-provided Capstone" OFF)
 # The examples run as tests, so by default every build that runs the unit tests runs them too.
 option(SHNG_BUILD_EXAMPLES "Build the usage examples" ${SHNG_BUILD_TESTS})
-# The linux-arm64-*, linux-arm32-* and linux-rv64-* presets build natively in their containers or on a matching
-# host; on any other host they would build native code under the wrong name.
+# The linux-*-musl-* presets for ARM64, ARM32 and RV64 build natively in their containers, and
+# the freebsd-* ones in their VMs; anywhere else they would build host code under the wrong name.
 set(SHNG_REQUIRE_PROCESSOR "" CACHE STRING "Regex CMAKE_SYSTEM_PROCESSOR must match, or empty")
 if(SHNG_REQUIRE_PROCESSOR AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "${SHNG_REQUIRE_PROCESSOR}")
     message(FATAL_ERROR "CMAKE_SYSTEM_PROCESSOR is ${CMAKE_SYSTEM_PROCESSOR}, but this "
-        "configuration needs one matching ${SHNG_REQUIRE_PROCESSOR}; on an x86 host, run the "
-        "linux-arm64-* presets through tools/arm64-container.sh, the linux-arm32-* presets "
-        "through tools/arm32-container.sh and the linux-rv64-* presets through "
-        "tools/rv64-container.sh")
+        "configuration needs one matching ${SHNG_REQUIRE_PROCESSOR}; run the preset through "
+        "its container or VM runner in tools/")
 endif()
 # The freebsd-* presets build natively on a FreeBSD host, such as the VM tools/freebsd-vm.sh runs.
 set(SHNG_REQUIRE_SYSTEM "" CACHE STRING "Regex CMAKE_SYSTEM_NAME must match, or empty")

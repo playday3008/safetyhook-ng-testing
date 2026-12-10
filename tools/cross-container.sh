@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Configures, builds and tests one glibc linux-arm64-*, linux-rv64-* or linux-arm32-* preset in
+# an x86_64 Podman container, which cross-builds it and runs its tests under qemu-user.
+#
+#   tools/cross-container.sh <preset> [debug|release] [ctest-args...]
+#
+# The build lands in build/<preset> of this checkout. The image is built from
+# tools/cross.Containerfile the first time it is missing.
+set -euo pipefail
+# shellcheck source=tools/container-run.sh
+source "$(dirname "${BASH_SOURCE[0]}")/container-run.sh"
+
+case ${1-} in
+    linux-*-musl-*) ;;
+    linux-arm64-* | linux-rv64-* | linux-arm32-*)
+        shng_container_run amd64 localhost/shng-cross-build cross.Containerfile native "$@"
+        ;;
+esac
+echo "$0 runs the glibc linux-arm64-*, linux-rv64-* and linux-arm32-* presets, not ${1-nothing}" >&2
+exit 2
