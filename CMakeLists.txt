@@ -225,6 +225,11 @@ if(SHNG_BUILD_MODULE)
         ${SHNG_WARNING_OPTIONS}
         $<$<AND:$<CXX_COMPILER_ID:Clang>,$<NOT:${SHNG_MSVC_FRONTEND}>>:-Wno-unused-command-line-argument>
     )
+    # GCC before 15.3 ICEs in nonnull_arg_p on a unit that imports the module with
+    # _FORTIFY_SOURCE on, which Ubuntu's GCC turns on by default.
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 15.3)
+        target_compile_options(safetyhook-ng.module PUBLIC -U_FORTIFY_SOURCE)
+    endif()
     set_target_properties(safetyhook-ng.module PROPERTIES CXX_SCAN_FOR_MODULES ON)
 endif()
 

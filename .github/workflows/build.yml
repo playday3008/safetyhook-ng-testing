@@ -11,8 +11,8 @@ on:
   workflow_dispatch:
 
 env:
-  LLVM_VERSION: '23'
-  GCC_VERSION: '16'
+  LLVM_VERSION: '22'
+  GCC_VERSION: '15'
 
 concurrency:
   group: build-${{ github.ref }}

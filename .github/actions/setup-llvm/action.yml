@@ -1,5 +1,5 @@
 name: Setup LLVM
-description: Install LLVM toolchain for CI
+description: Install the distribution's LLVM toolchain for CI
 
 inputs:
   llvm-version:
@@ -20,10 +20,11 @@ runs:
     - name: Install LLVM
       shell: bash
       run: |
+        v=${{ inputs.llvm-version }}
         sudo apt-get remove -y clang-format clang-tidy || true
-        wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
-        sudo bash /tmp/llvm.sh ${{ inputs.llvm-version }} all
-        sudo apt-get install -y ninja-build python3 msitools python3-simplejson python3-six
+        sudo apt-get update
+        sudo apt-get install -y clang-$v clang-tools-$v clang-format-$v clang-tidy-$v lld-$v llvm-$v \
+          ninja-build python3 msitools python3-simplejson python3-six
         if [ "${{ inputs.multilib }}" = true ]; then
           sudo apt-get install -y gcc-multilib g++-multilib
         fi
