@@ -47,6 +47,10 @@ set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
 
 # The processes a test starts run through binfmt_misc, which needs QEMU_LD_PREFIX as well to
-# find the target's dynamic loader. SHNG_TEST_UNDER_QEMU is read by the tests.
+# find the target's dynamic loader. SHNG_TEST_UNDER_QEMU is read by the tests. qemu-user sizes
+# the guest stack from the host's RLIMIT_STACK and maps it right below the code the tests
+# allocate, so a 16 MiB limit, as on GitHub's runners, leaves no memory within Thumb's
+# +/-16 MiB of it; QEMU_STACK_SIZE pins Linux's default 8 MiB.
 set(CMAKE_CROSSCOMPILING_EMULATOR
-    env QEMU_LD_PREFIX=${shng_sysroot} SHNG_TEST_UNDER_QEMU=1 ${SHNG_CROSS_QEMU})
+    env QEMU_LD_PREFIX=${shng_sysroot} QEMU_STACK_SIZE=8388608 SHNG_TEST_UNDER_QEMU=1
+        ${SHNG_CROSS_QEMU})
