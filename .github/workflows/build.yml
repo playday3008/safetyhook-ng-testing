@@ -58,9 +58,9 @@ jobs:
             | xargs -r -P "$(nproc)" -n 1 clang-tidy -p "$dir" --warnings-as-errors='*'
 
   build:
-    name: ${{ matrix.preset }} ${{ matrix.config }}
+    name: ${{ matrix.preset }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.qemu && 240 || matrix.cross && 90 || 30 }}
+    timeout-minutes: ${{ matrix.qemu && 240 || matrix.cross && 150 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -140,21 +140,8 @@ jobs:
           - windows-arm64-msvc
           - windows-arm64-msvc-shared
           - windows-arm64-msvc-module
-        config: [release, debug]
-        # The musl presets build and run under qemu, so they run Debug only.
-        exclude:
-          - { preset: linux-rv64-musl-gcc,           config: release }
-          - { preset: linux-rv64-musl-gcc-shared,    config: release }
-          - { preset: linux-rv64-musl-gcc-module,    config: release }
-          - { preset: linux-rv64-musl-clang,         config: release }
-          - { preset: linux-rv64-musl-clang-shared,  config: release }
-          - { preset: linux-rv64-musl-clang-module,  config: release }
-          - { preset: linux-arm32-musl-gcc,          config: release }
-          - { preset: linux-arm32-musl-gcc-shared,   config: release }
-          - { preset: linux-arm32-musl-gcc-module,   config: release }
-          - { preset: linux-arm32-musl-clang,        config: release }
-          - { preset: linux-arm32-musl-clang-shared, config: release }
-          - { preset: linux-arm32-musl-clang-module, config: release }
+        # Each job builds and tests Debug and Release from one configure. The musl presets for
+        # RV64 and ARM32 build and run under qemu, so they run Debug only.
         include:
           - { preset: linux-x86-gcc,                 runner: ubuntu-26.04, toolchain: gcc, multilib: true }
           - { preset: linux-x86-gcc-shared,          runner: ubuntu-26.04, toolchain: gcc, multilib: true, exports: true }
@@ -198,24 +185,24 @@ jobs:
           - { preset: linux-rv64-clang,              runner: ubuntu-26.04, toolchain: llvm, cross: riscv64-linux-gnu }
           - { preset: linux-rv64-clang-shared,       runner: ubuntu-26.04, toolchain: llvm, cross: riscv64-linux-gnu }
           - { preset: linux-rv64-clang-module,       runner: ubuntu-26.04, toolchain: llvm, cross: riscv64-linux-gnu }
-          - { preset: linux-rv64-musl-gcc,           runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
-          - { preset: linux-rv64-musl-gcc-shared,    runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
-          - { preset: linux-rv64-musl-gcc-module,    runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
-          - { preset: linux-rv64-musl-clang,         runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
-          - { preset: linux-rv64-musl-clang-shared,  runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
-          - { preset: linux-rv64-musl-clang-module,  runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
+          - { preset: linux-rv64-musl-gcc,           runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
+          - { preset: linux-rv64-musl-gcc-shared,    runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
+          - { preset: linux-rv64-musl-gcc-module,    runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
+          - { preset: linux-rv64-musl-clang,         runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
+          - { preset: linux-rv64-musl-clang-shared,  runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
+          - { preset: linux-rv64-musl-clang-module,  runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
           - { preset: linux-arm32-gcc,               runner: ubuntu-26.04, cross: arm-linux-gnueabihf }
           - { preset: linux-arm32-gcc-shared,        runner: ubuntu-26.04, cross: arm-linux-gnueabihf }
           - { preset: linux-arm32-gcc-module,        runner: ubuntu-26.04, cross: arm-linux-gnueabihf }
           - { preset: linux-arm32-clang,             runner: ubuntu-26.04, toolchain: llvm, cross: arm-linux-gnueabihf }
           - { preset: linux-arm32-clang-shared,      runner: ubuntu-26.04, toolchain: llvm, cross: arm-linux-gnueabihf }
           - { preset: linux-arm32-clang-module,      runner: ubuntu-26.04, toolchain: llvm, cross: arm-linux-gnueabihf }
-          - { preset: linux-arm32-musl-gcc,          runner: ubuntu-26.04, container: arm32, qemu: arm }
-          - { preset: linux-arm32-musl-gcc-shared,   runner: ubuntu-26.04, container: arm32, qemu: arm }
-          - { preset: linux-arm32-musl-gcc-module,   runner: ubuntu-26.04, container: arm32, qemu: arm }
-          - { preset: linux-arm32-musl-clang,        runner: ubuntu-26.04, container: arm32, qemu: arm }
-          - { preset: linux-arm32-musl-clang-shared, runner: ubuntu-26.04, container: arm32, qemu: arm }
-          - { preset: linux-arm32-musl-clang-module, runner: ubuntu-26.04, container: arm32, qemu: arm }
+          - { preset: linux-arm32-musl-gcc,          runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
+          - { preset: linux-arm32-musl-gcc-shared,   runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
+          - { preset: linux-arm32-musl-gcc-module,   runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
+          - { preset: linux-arm32-musl-clang,        runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
+          - { preset: linux-arm32-musl-clang-shared, runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
+          - { preset: linux-arm32-musl-clang-module, runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
           - { preset: windows-x86-clang-cl,          runner: windows-2025-vs2026 }
           - { preset: windows-x86-clang-cl-shared,   runner: windows-2025-vs2026 }
           - { preset: windows-x86-msvc,              runner: windows-2025-vs2026 }
@@ -261,28 +248,43 @@ jobs:
         with:
           platforms: ${{ matrix.qemu }}
 
-      - name: Build and test in the container
+      - name: Build and test Debug in the container
         if: matrix.container
-        run: tools/${{ matrix.container }}-container.sh ${{ matrix.preset }} ${{ matrix.config }}
+        run: tools/${{ matrix.container }}-container.sh ${{ matrix.preset }} debug
+
+      - name: Build and test Release in the container
+        if: ${{ !cancelled() && matrix.container && !matrix.debug_only }}
+        run: tools/${{ matrix.container }}-container.sh ${{ matrix.preset }} release
 
       - name: Configure
+        id: configure
         if: ${{ !matrix.container }}
         run: cmake --preset ${{ matrix.preset }}
 
-      - name: Build
-        if: ${{ !matrix.container }}
-        run: cmake --build --preset ${{ matrix.preset }}-${{ matrix.config }}
+      - name: Build Debug
+        id: build-debug
+        if: steps.configure.outcome == 'success'
+        run: cmake --build --preset ${{ matrix.preset }}-debug
 
-      - name: Test
-        if: ${{ !matrix.container }}
-        run: ctest --preset ${{ matrix.preset }}-${{ matrix.config }}
+      - name: Test Debug
+        if: ${{ !cancelled() && steps.build-debug.outcome == 'success' }}
+        run: ctest --preset ${{ matrix.preset }}-debug
+
+      - name: Build Release
+        id: build-release
+        if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
+        run: cmake --build --preset ${{ matrix.preset }}-release
+
+      - name: Test Release
+        if: ${{ !cancelled() && steps.build-release.outcome == 'success' }}
+        run: ctest --preset ${{ matrix.preset }}-release
 
       - name: Check shared-library exports
-        if: matrix.exports
+        if: ${{ !cancelled() && matrix.exports && steps.build-release.outcome == 'success' }}
         run: tools/check-exports.sh build/${{ matrix.preset }}/lib/*/libsafetyhook-ng.so
 
       - name: Build the library without tests, exceptions or RTTI
-        if: matrix.lib_only && matrix.config == 'release'
+        if: ${{ !cancelled() && matrix.lib_only }}
         run: |
           cmake -S . -B build/lib-only -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DSHNG_BUILD_TESTS=OFF -DSHNG_WERROR=ON \
