@@ -60,7 +60,7 @@ jobs:
   build:
     name: ${{ matrix.preset }} ${{ matrix.config }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.qemu && 240 || 30 }}
+    timeout-minutes: ${{ matrix.qemu && 240 || matrix.cross && 90 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -141,22 +141,14 @@ jobs:
           - windows-arm64-msvc-shared
           - windows-arm64-msvc-module
         config: [release, debug]
-        # Under qemu, only the static glibc presets run Release as well.
+        # The musl presets build and run under qemu, so they run Debug only.
         exclude:
-          - { preset: linux-rv64-gcc-shared,         config: release }
-          - { preset: linux-rv64-gcc-module,         config: release }
-          - { preset: linux-rv64-clang-shared,       config: release }
-          - { preset: linux-rv64-clang-module,       config: release }
           - { preset: linux-rv64-musl-gcc,           config: release }
           - { preset: linux-rv64-musl-gcc-shared,    config: release }
           - { preset: linux-rv64-musl-gcc-module,    config: release }
           - { preset: linux-rv64-musl-clang,         config: release }
           - { preset: linux-rv64-musl-clang-shared,  config: release }
           - { preset: linux-rv64-musl-clang-module,  config: release }
-          - { preset: linux-arm32-gcc-shared,        config: release }
-          - { preset: linux-arm32-gcc-module,        config: release }
-          - { preset: linux-arm32-clang-shared,      config: release }
-          - { preset: linux-arm32-clang-module,      config: release }
           - { preset: linux-arm32-musl-gcc,          config: release }
           - { preset: linux-arm32-musl-gcc-shared,   config: release }
           - { preset: linux-arm32-musl-gcc-module,   config: release }
@@ -200,24 +192,24 @@ jobs:
           - { preset: linux-arm64-musl-clang,        runner: ubuntu-26.04-arm, container: arm64 }
           - { preset: linux-arm64-musl-clang-shared, runner: ubuntu-26.04-arm, container: arm64 }
           - { preset: linux-arm64-musl-clang-module, runner: ubuntu-26.04-arm, container: arm64 }
-          - { preset: linux-rv64-gcc,                runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
-          - { preset: linux-rv64-gcc-shared,         runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
-          - { preset: linux-rv64-gcc-module,         runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
-          - { preset: linux-rv64-clang,              runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
-          - { preset: linux-rv64-clang-shared,       runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
-          - { preset: linux-rv64-clang-module,       runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
+          - { preset: linux-rv64-gcc,                runner: ubuntu-26.04, cross: riscv64-linux-gnu }
+          - { preset: linux-rv64-gcc-shared,         runner: ubuntu-26.04, cross: riscv64-linux-gnu }
+          - { preset: linux-rv64-gcc-module,         runner: ubuntu-26.04, cross: riscv64-linux-gnu }
+          - { preset: linux-rv64-clang,              runner: ubuntu-26.04, toolchain: llvm, cross: riscv64-linux-gnu }
+          - { preset: linux-rv64-clang-shared,       runner: ubuntu-26.04, toolchain: llvm, cross: riscv64-linux-gnu }
+          - { preset: linux-rv64-clang-module,       runner: ubuntu-26.04, toolchain: llvm, cross: riscv64-linux-gnu }
           - { preset: linux-rv64-musl-gcc,           runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
           - { preset: linux-rv64-musl-gcc-shared,    runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
           - { preset: linux-rv64-musl-gcc-module,    runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
           - { preset: linux-rv64-musl-clang,         runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
           - { preset: linux-rv64-musl-clang-shared,  runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
           - { preset: linux-rv64-musl-clang-module,  runner: ubuntu-26.04, container: rv64, qemu: riscv64 }
-          - { preset: linux-arm32-gcc,               runner: ubuntu-26.04, container: arm32, qemu: arm }
-          - { preset: linux-arm32-gcc-shared,        runner: ubuntu-26.04, container: arm32, qemu: arm }
-          - { preset: linux-arm32-gcc-module,        runner: ubuntu-26.04, container: arm32, qemu: arm }
-          - { preset: linux-arm32-clang,             runner: ubuntu-26.04, container: arm32, qemu: arm }
-          - { preset: linux-arm32-clang-shared,      runner: ubuntu-26.04, container: arm32, qemu: arm }
-          - { preset: linux-arm32-clang-module,      runner: ubuntu-26.04, container: arm32, qemu: arm }
+          - { preset: linux-arm32-gcc,               runner: ubuntu-26.04, cross: arm-linux-gnueabihf }
+          - { preset: linux-arm32-gcc-shared,        runner: ubuntu-26.04, cross: arm-linux-gnueabihf }
+          - { preset: linux-arm32-gcc-module,        runner: ubuntu-26.04, cross: arm-linux-gnueabihf }
+          - { preset: linux-arm32-clang,             runner: ubuntu-26.04, toolchain: llvm, cross: arm-linux-gnueabihf }
+          - { preset: linux-arm32-clang-shared,      runner: ubuntu-26.04, toolchain: llvm, cross: arm-linux-gnueabihf }
+          - { preset: linux-arm32-clang-module,      runner: ubuntu-26.04, toolchain: llvm, cross: arm-linux-gnueabihf }
           - { preset: linux-arm32-musl-gcc,          runner: ubuntu-26.04, container: arm32, qemu: arm }
           - { preset: linux-arm32-musl-gcc-shared,   runner: ubuntu-26.04, container: arm32, qemu: arm }
           - { preset: linux-arm32-musl-gcc-module,   runner: ubuntu-26.04, container: arm32, qemu: arm }
@@ -257,6 +249,12 @@ jobs:
         with:
           gcc-version: ${{ env.GCC_VERSION }}
           multilib: ${{ matrix.multilib && 'true' || 'false' }}
+
+      - uses: ./.github/actions/setup-cross
+        if: matrix.cross
+        with:
+          triple: ${{ matrix.cross }}
+          gcc-version: ${{ env.GCC_VERSION }}
 
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         if: matrix.qemu

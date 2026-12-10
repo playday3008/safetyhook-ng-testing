@@ -23,7 +23,11 @@ runs:
         sudo apt-get update
         # shellcheck disable=SC2086
         sudo apt-get install -y $packages
+        # The ARM64 presets name the triple-prefixed driver, which cross-builds elsewhere.
+        triple=$(gcc-${{ inputs.gcc-version }} -dumpmachine)
         for tool in gcc g++; do
           sudo update-alternatives --install /usr/bin/$tool $tool \
             /usr/bin/$tool-${{ inputs.gcc-version }} 1000
+          sudo update-alternatives --install /usr/bin/$triple-$tool $triple-$tool \
+            /usr/bin/$triple-$tool-${{ inputs.gcc-version }} 1000
         done

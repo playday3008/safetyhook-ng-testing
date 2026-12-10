@@ -1,0 +1,25 @@
+name: Setup cross toolchain
+description: Install a GCC cross toolchain with its glibc sysroot, and qemu-user to run what it builds
+
+inputs:
+  triple:
+    description: GNU triple of the target, such as riscv64-linux-gnu
+    required: true
+  gcc-version:
+    description: GCC major version
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install cross toolchain and qemu-user
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ninja-build qemu-user-binfmt \
+          g++-${{ inputs.gcc-version }}-${{ inputs.triple }}
+        for tool in gcc g++; do
+          sudo update-alternatives --install /usr/bin/${{ inputs.triple }}-$tool ${{ inputs.triple }}-$tool \
+            /usr/bin/${{ inputs.triple }}-$tool-${{ inputs.gcc-version }} 1000
+        done
+
