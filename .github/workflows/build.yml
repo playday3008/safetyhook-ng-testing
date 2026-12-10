@@ -58,166 +58,52 @@ jobs:
             | xargs -r -P "$(nproc)" -n 1 clang-tidy -p "$dir" --warnings-as-errors='*'
 
   build:
-    name: ${{ matrix.preset }}
+    name: ${{ matrix.preset }}${{ matrix.debug_only && format(' {0}', matrix.variants) || '' }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.qemu && 240 || matrix.cross && 150 || 60 }}
+    timeout-minutes: ${{ matrix.qemu && 240 || matrix.cross && 240 || 120 }}
     strategy:
       fail-fast: false
       matrix:
-        preset:
-          - linux-x86-gcc
-          - linux-x86-gcc-shared
-          - linux-x86-gcc-module
-          - linux-x86-clang
-          - linux-x86-clang-shared
-          - linux-x86-clang-module
-          - linux-x86-musl-gcc
-          - linux-x86-musl-gcc-shared
-          - linux-x86-musl-gcc-module
-          - linux-x86-musl-clang
-          - linux-x86-musl-clang-shared
-          - linux-x86-musl-clang-module
-          - linux-x64-gcc
-          - linux-x64-gcc-shared
-          - linux-x64-gcc-module
-          - linux-x64-clang
-          - linux-x64-clang-shared
-          - linux-x64-clang-module
-          - linux-x64-musl-gcc
-          - linux-x64-musl-gcc-shared
-          - linux-x64-musl-gcc-module
-          - linux-x64-musl-clang
-          - linux-x64-musl-clang-shared
-          - linux-x64-musl-clang-module
-          - linux-arm64-gcc
-          - linux-arm64-gcc-shared
-          - linux-arm64-gcc-module
-          - linux-arm64-clang
-          - linux-arm64-clang-shared
-          - linux-arm64-clang-module
-          - linux-arm64-musl-gcc
-          - linux-arm64-musl-gcc-shared
-          - linux-arm64-musl-gcc-module
-          - linux-arm64-musl-clang
-          - linux-arm64-musl-clang-shared
-          - linux-arm64-musl-clang-module
-          - linux-rv64-gcc
-          - linux-rv64-gcc-shared
-          - linux-rv64-gcc-module
-          - linux-rv64-clang
-          - linux-rv64-clang-shared
-          - linux-rv64-clang-module
-          - linux-rv64-musl-gcc
-          - linux-rv64-musl-gcc-shared
-          - linux-rv64-musl-gcc-module
-          - linux-rv64-musl-clang
-          - linux-rv64-musl-clang-shared
-          - linux-rv64-musl-clang-module
-          - linux-arm32-gcc
-          - linux-arm32-gcc-shared
-          - linux-arm32-gcc-module
-          - linux-arm32-clang
-          - linux-arm32-clang-shared
-          - linux-arm32-clang-module
-          - linux-arm32-musl-gcc
-          - linux-arm32-musl-gcc-shared
-          - linux-arm32-musl-gcc-module
-          - linux-arm32-musl-clang
-          - linux-arm32-musl-clang-shared
-          - linux-arm32-musl-clang-module
-          - windows-x86-clang-cl
-          - windows-x86-clang-cl-shared
-          - windows-x86-msvc
-          - windows-x86-msvc-shared
-          - windows-x86-msvc-module
-          - windows-x64-clang-cl
-          - windows-x64-clang-cl-shared
-          - windows-x64-msvc
-          - windows-x64-msvc-shared
-          - windows-x64-msvc-module
-          - windows-arm64-clang-cl
-          - windows-arm64-clang-cl-shared
-          - windows-arm64-msvc
-          - windows-arm64-msvc-shared
-          - windows-arm64-msvc-module
-        # Each job builds and tests Debug and Release from one configure. The musl presets for
-        # RV64 and ARM32 build and run under qemu, so they run Debug only.
+        # Each job builds and tests the static, shared and module forms of one compiler on one
+        # target that `variants` lists, in Debug and Release. The musl presets for RV64 and ARM32
+        # build and run under qemu, so each form gets a job of its own and runs Debug only.
         include:
-          - { preset: linux-x86-gcc,                 runner: ubuntu-26.04, toolchain: gcc, multilib: true }
-          - { preset: linux-x86-gcc-shared,          runner: ubuntu-26.04, toolchain: gcc, multilib: true, exports: true }
-          - { preset: linux-x86-gcc-module,          runner: ubuntu-26.04, toolchain: gcc, multilib: true }
-          - { preset: linux-x86-clang,               runner: ubuntu-26.04, toolchain: llvm, multilib: true }
-          - { preset: linux-x86-clang-shared,        runner: ubuntu-26.04, toolchain: llvm, multilib: true, exports: true }
-          - { preset: linux-x86-clang-module,        runner: ubuntu-26.04, toolchain: llvm, multilib: true }
-          - { preset: linux-x86-musl-gcc,            runner: ubuntu-26.04, container: musl }
-          - { preset: linux-x86-musl-gcc-shared,     runner: ubuntu-26.04, container: musl }
-          - { preset: linux-x86-musl-gcc-module,     runner: ubuntu-26.04, container: musl }
-          - { preset: linux-x86-musl-clang,          runner: ubuntu-26.04, container: musl }
-          - { preset: linux-x86-musl-clang-shared,   runner: ubuntu-26.04, container: musl }
-          - { preset: linux-x86-musl-clang-module,   runner: ubuntu-26.04, container: musl }
-          - { preset: linux-x64-gcc,                 runner: ubuntu-26.04, toolchain: gcc, lib_only: true }
-          - { preset: linux-x64-gcc-shared,          runner: ubuntu-26.04, toolchain: gcc, exports: true }
-          - { preset: linux-x64-gcc-module,          runner: ubuntu-26.04, toolchain: gcc }
-          - { preset: linux-x64-clang,               runner: ubuntu-26.04, toolchain: llvm, lib_only: true }
-          - { preset: linux-x64-clang-shared,        runner: ubuntu-26.04, toolchain: llvm, exports: true }
-          - { preset: linux-x64-clang-module,        runner: ubuntu-26.04, toolchain: llvm }
-          - { preset: linux-x64-musl-gcc,            runner: ubuntu-26.04, container: musl }
-          - { preset: linux-x64-musl-gcc-shared,     runner: ubuntu-26.04, container: musl }
-          - { preset: linux-x64-musl-gcc-module,     runner: ubuntu-26.04, container: musl }
-          - { preset: linux-x64-musl-clang,          runner: ubuntu-26.04, container: musl }
-          - { preset: linux-x64-musl-clang-shared,   runner: ubuntu-26.04, container: musl }
-          - { preset: linux-x64-musl-clang-module,   runner: ubuntu-26.04, container: musl }
-          - { preset: linux-arm64-gcc,               runner: ubuntu-26.04-arm, toolchain: gcc, lib_only: true }
-          - { preset: linux-arm64-gcc-shared,        runner: ubuntu-26.04-arm, toolchain: gcc, exports: true }
-          - { preset: linux-arm64-gcc-module,        runner: ubuntu-26.04-arm, toolchain: gcc }
-          - { preset: linux-arm64-clang,             runner: ubuntu-26.04-arm, toolchain: llvm, lib_only: true }
-          - { preset: linux-arm64-clang-shared,      runner: ubuntu-26.04-arm, toolchain: llvm, exports: true }
-          - { preset: linux-arm64-clang-module,      runner: ubuntu-26.04-arm, toolchain: llvm }
-          - { preset: linux-arm64-musl-gcc,          runner: ubuntu-26.04-arm, container: arm64 }
-          - { preset: linux-arm64-musl-gcc-shared,   runner: ubuntu-26.04-arm, container: arm64 }
-          - { preset: linux-arm64-musl-gcc-module,   runner: ubuntu-26.04-arm, container: arm64 }
-          - { preset: linux-arm64-musl-clang,        runner: ubuntu-26.04-arm, container: arm64 }
-          - { preset: linux-arm64-musl-clang-shared, runner: ubuntu-26.04-arm, container: arm64 }
-          - { preset: linux-arm64-musl-clang-module, runner: ubuntu-26.04-arm, container: arm64 }
-          - { preset: linux-rv64-gcc,                runner: ubuntu-26.04, cross: riscv64-linux-gnu }
-          - { preset: linux-rv64-gcc-shared,         runner: ubuntu-26.04, cross: riscv64-linux-gnu }
-          - { preset: linux-rv64-gcc-module,         runner: ubuntu-26.04, cross: riscv64-linux-gnu }
-          - { preset: linux-rv64-clang,              runner: ubuntu-26.04, toolchain: llvm, cross: riscv64-linux-gnu }
-          - { preset: linux-rv64-clang-shared,       runner: ubuntu-26.04, toolchain: llvm, cross: riscv64-linux-gnu }
-          - { preset: linux-rv64-clang-module,       runner: ubuntu-26.04, toolchain: llvm, cross: riscv64-linux-gnu }
-          - { preset: linux-rv64-musl-gcc,           runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
-          - { preset: linux-rv64-musl-gcc-shared,    runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
-          - { preset: linux-rv64-musl-gcc-module,    runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
-          - { preset: linux-rv64-musl-clang,         runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
-          - { preset: linux-rv64-musl-clang-shared,  runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
-          - { preset: linux-rv64-musl-clang-module,  runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
-          - { preset: linux-arm32-gcc,               runner: ubuntu-26.04, cross: arm-linux-gnueabihf }
-          - { preset: linux-arm32-gcc-shared,        runner: ubuntu-26.04, cross: arm-linux-gnueabihf }
-          - { preset: linux-arm32-gcc-module,        runner: ubuntu-26.04, cross: arm-linux-gnueabihf }
-          - { preset: linux-arm32-clang,             runner: ubuntu-26.04, toolchain: llvm, cross: arm-linux-gnueabihf }
-          - { preset: linux-arm32-clang-shared,      runner: ubuntu-26.04, toolchain: llvm, cross: arm-linux-gnueabihf }
-          - { preset: linux-arm32-clang-module,      runner: ubuntu-26.04, toolchain: llvm, cross: arm-linux-gnueabihf }
-          - { preset: linux-arm32-musl-gcc,          runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
-          - { preset: linux-arm32-musl-gcc-shared,   runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
-          - { preset: linux-arm32-musl-gcc-module,   runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
-          - { preset: linux-arm32-musl-clang,        runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
-          - { preset: linux-arm32-musl-clang-shared, runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
-          - { preset: linux-arm32-musl-clang-module, runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
-          - { preset: windows-x86-clang-cl,          runner: windows-2025-vs2026 }
-          - { preset: windows-x86-clang-cl-shared,   runner: windows-2025-vs2026 }
-          - { preset: windows-x86-msvc,              runner: windows-2025-vs2026 }
-          - { preset: windows-x86-msvc-shared,       runner: windows-2025-vs2026 }
-          - { preset: windows-x86-msvc-module,       runner: windows-2025-vs2026 }
-          - { preset: windows-x64-clang-cl,          runner: windows-2025-vs2026 }
-          - { preset: windows-x64-clang-cl-shared,   runner: windows-2025-vs2026 }
-          - { preset: windows-x64-msvc,              runner: windows-2025-vs2026 }
-          - { preset: windows-x64-msvc-shared,       runner: windows-2025-vs2026 }
-          - { preset: windows-x64-msvc-module,       runner: windows-2025-vs2026 }
-          - { preset: windows-arm64-clang-cl,        runner: windows-11-vs2026-arm }
-          - { preset: windows-arm64-clang-cl-shared, runner: windows-11-vs2026-arm }
-          - { preset: windows-arm64-msvc,            runner: windows-11-vs2026-arm }
-          - { preset: windows-arm64-msvc-shared,     runner: windows-11-vs2026-arm }
-          - { preset: windows-arm64-msvc-module,     runner: windows-11-vs2026-arm }
+          - { preset: linux-x86-gcc,          variants: static shared module, runner: ubuntu-26.04, toolchain: gcc, multilib: true, exports: true }
+          - { preset: linux-x86-clang,        variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, multilib: true, exports: true }
+          - { preset: linux-x86-musl-gcc,     variants: static shared module, runner: ubuntu-26.04, container: musl }
+          - { preset: linux-x86-musl-clang,   variants: static shared module, runner: ubuntu-26.04, container: musl }
+          - { preset: linux-x64-gcc,          variants: static shared module, runner: ubuntu-26.04, toolchain: gcc, lib_only: true, exports: true }
+          - { preset: linux-x64-clang,        variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, lib_only: true, exports: true }
+          - { preset: linux-x64-musl-gcc,     variants: static shared module, runner: ubuntu-26.04, container: musl }
+          - { preset: linux-x64-musl-clang,   variants: static shared module, runner: ubuntu-26.04, container: musl }
+          - { preset: linux-arm64-gcc,        variants: static shared module, runner: ubuntu-26.04-arm, toolchain: gcc, lib_only: true, exports: true }
+          - { preset: linux-arm64-clang,      variants: static shared module, runner: ubuntu-26.04-arm, toolchain: llvm, lib_only: true, exports: true }
+          - { preset: linux-arm64-musl-gcc,   variants: static shared module, runner: ubuntu-26.04-arm, container: arm64 }
+          - { preset: linux-arm64-musl-clang, variants: static shared module, runner: ubuntu-26.04-arm, container: arm64 }
+          - { preset: linux-rv64-gcc,         variants: static shared module, runner: ubuntu-26.04, cross: riscv64-linux-gnu }
+          - { preset: linux-rv64-clang,       variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, cross: riscv64-linux-gnu }
+          - { preset: linux-rv64-musl-gcc,    variants: static,               runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
+          - { preset: linux-rv64-musl-gcc,    variants: shared,               runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
+          - { preset: linux-rv64-musl-gcc,    variants: module,               runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
+          - { preset: linux-rv64-musl-clang,  variants: static,               runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
+          - { preset: linux-rv64-musl-clang,  variants: shared,               runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
+          - { preset: linux-rv64-musl-clang,  variants: module,               runner: ubuntu-26.04, container: rv64, qemu: riscv64, debug_only: true }
+          - { preset: linux-arm32-gcc,        variants: static shared module, runner: ubuntu-26.04, cross: arm-linux-gnueabihf }
+          - { preset: linux-arm32-clang,      variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, cross: arm-linux-gnueabihf }
+          - { preset: linux-arm32-musl-gcc,   variants: static,               runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
+          - { preset: linux-arm32-musl-gcc,   variants: shared,               runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
+          - { preset: linux-arm32-musl-gcc,   variants: module,               runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
+          - { preset: linux-arm32-musl-clang, variants: static,               runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
+          - { preset: linux-arm32-musl-clang, variants: shared,               runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
+          - { preset: linux-arm32-musl-clang, variants: module,               runner: ubuntu-26.04, container: arm32, qemu: arm, debug_only: true }
+          - { preset: windows-x86-clang-cl,   variants: static shared,        runner: windows-2025-vs2026 }
+          - { preset: windows-x86-msvc,       variants: static shared module, runner: windows-2025-vs2026 }
+          - { preset: windows-x64-clang-cl,   variants: static shared,        runner: windows-2025-vs2026 }
+          - { preset: windows-x64-msvc,       variants: static shared module, runner: windows-2025-vs2026 }
+          - { preset: windows-arm64-clang-cl, variants: static shared,        runner: windows-11-vs2026-arm }
+          - { preset: windows-arm64-msvc,     variants: static shared module, runner: windows-11-vs2026-arm }
+    env:
+      CONFIGS: ${{ matrix.debug_only && 'debug' || 'debug release' }}
     defaults:
       run:
         shell: bash
@@ -248,40 +134,22 @@ jobs:
         with:
           platforms: ${{ matrix.qemu }}
 
-      - name: Build and test Debug in the container
-        if: matrix.container
-        run: tools/${{ matrix.container }}-container.sh ${{ matrix.preset }} debug
+      - name: Static
+        if: ${{ !cancelled() && contains(matrix.variants, 'static') }}
+        run: tools/ci-preset.sh ${{ matrix.preset }} "${{ matrix.container }}" ${{ env.CONFIGS }}
 
-      - name: Build and test Release in the container
-        if: ${{ !cancelled() && matrix.container && !matrix.debug_only }}
-        run: tools/${{ matrix.container }}-container.sh ${{ matrix.preset }} release
-
-      - name: Configure
-        id: configure
-        if: ${{ !matrix.container }}
-        run: cmake --preset ${{ matrix.preset }}
-
-      - name: Build Debug
-        id: build-debug
-        if: steps.configure.outcome == 'success'
-        run: cmake --build --preset ${{ matrix.preset }}-debug
-
-      - name: Test Debug
-        if: ${{ !cancelled() && steps.build-debug.outcome == 'success' }}
-        run: ctest --preset ${{ matrix.preset }}-debug
-
-      - name: Build Release
-        id: build-release
-        if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
-        run: cmake --build --preset ${{ matrix.preset }}-release
-
-      - name: Test Release
-        if: ${{ !cancelled() && steps.build-release.outcome == 'success' }}
-        run: ctest --preset ${{ matrix.preset }}-release
+      - name: Shared
+        id: shared
+        if: ${{ !cancelled() && contains(matrix.variants, 'shared') }}
+        run: tools/ci-preset.sh ${{ matrix.preset }}-shared "${{ matrix.container }}" ${{ env.CONFIGS }}
 
       - name: Check shared-library exports
-        if: ${{ !cancelled() && matrix.exports && steps.build-release.outcome == 'success' }}
-        run: tools/check-exports.sh build/${{ matrix.preset }}/lib/*/libsafetyhook-ng.so
+        if: ${{ !cancelled() && matrix.exports && steps.shared.outcome != 'skipped' }}
+        run: tools/check-exports.sh build/${{ matrix.preset }}-shared/lib/*/libsafetyhook-ng.so
+
+      - name: Module
+        if: ${{ !cancelled() && contains(matrix.variants, 'module') }}
+        run: tools/ci-preset.sh ${{ matrix.preset }}-module "${{ matrix.container }}" ${{ env.CONFIGS }}
 
       - name: Build the library without tests, exceptions or RTTI
         if: ${{ !cancelled() && matrix.lib_only }}
