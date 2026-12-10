@@ -144,12 +144,17 @@ namespace {
             }
         }
 
-        // Pin memory near the target, then retry. 8 MiB keeps a trampoline there within
-        // direct-branch reach on every architecture, the tightest being Thumb's +/-16 MiB.
-        // Pinned chunks stay mapped for the rest of the process, even after every hook using
-        // them is gone, so reserve once, up front, for all the hooks you plan.
-        constexpr std::uintptr_t reach  = std::uintptr_t {8} * 1024 * 1024;
-        const auto               target = std::bit_cast<std::uintptr_t>(&add);
+        // Pin memory near the target, then retry. The window stays within direct-branch reach
+        // of the target: half of Thumb's +/-16 MiB on ARM32, and 64 MiB elsewhere, which leaves
+        // room for a chunk even where the stack sits right next to the executable, as under
+        // qemu-user. Pinned chunks stay mapped for the rest of the process, even after every
+        // hook using them is gone, so reserve once, up front, for all the hooks you plan.
+#ifdef SHNG_ARCH_ARM32
+        constexpr std::uintptr_t reach = std::uintptr_t {8} * 1024 * 1024;
+#else
+        constexpr std::uintptr_t reach = std::uintptr_t {64} * 1024 * 1024;
+#endif
+        const auto target = std::bit_cast<std::uintptr_t>(&add);
         if (const auto r =
                 shng::alloc::reserve_pool(shng::alloc::range_around(target, target, reach), 1);
             !r) {
