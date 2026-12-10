@@ -3643,19 +3643,20 @@ TEST_CASE("a toggled hook's own trap never reaches a previous SIG_DFL", "[breakp
 namespace {
     namespace ah = test::arm32_harness;
 
+#    ifdef SHNG_TEST_INTERNALS
     /// Whether this 32-bit process runs under an arm64 kernel's freebsd32 layer: such a kernel
     /// lists aarch64 among the architectures it runs (kern.supported_archs), a 32-bit one never.
     auto under_freebsd32() -> bool {
-#    ifdef SHNG_OS_FREEBSD
+#        ifdef SHNG_OS_FREEBSD
         std::array<char, 64> archs {};
         std::size_t          len = archs.size() - 1;
         if (sysctlbyname("kern.supported_archs", archs.data(), &len, nullptr, 0) != 0) {
             return false;
         }
         return std::string_view {archs.data()}.contains("aarch64");
-#    else
+#        else
         return false;
-#    endif
+#        endif
     }
 
     // What freebsd32 (releng/15.1, sys/arm64/arm64/freebsd32_machdep.c) does to the round trip,
@@ -3684,6 +3685,7 @@ namespace {
     auto expected_apsr() -> std::uint32_t {
         return ah::round_trip::want.apsr & ah::k_apsr_flags;
     }
+#    endif
 } // namespace
 
 // Catch2's assertion macros count as branches.
@@ -3962,6 +3964,7 @@ TEST_CASE("ARM32 a hooked call into the other state returns to the original code
     }
 }
 
+#    ifdef SHNG_TEST_INTERNALS
 namespace {
     /// N, Z, C and V (bits 3:0) for which A32 condition `cond` holds.
     auto cond_holds(std::uint32_t cond, std::uint32_t nzcv) -> bool {
@@ -4001,7 +4004,6 @@ namespace {
 
 // Catch2's assertion macros count as branches.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-#    ifdef SHNG_TEST_INTERNALS
 TEST_CASE("ARM32 a conditional branch or call through a far slot never runs into a literal",
           "[breakpoint]") {
     using P        = with_alloc<none_policies, far_alloc>;

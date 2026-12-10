@@ -568,7 +568,7 @@ TEST_CASE("mid hook rejects bad arguments and records attempts", "[mid]") {
 #endif
 }
 
-#if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64)
+#if defined(SHNG_ARCH_ARM64) || (defined(SHNG_ARCH_RV64) && defined(SHNG_TEST_INTERNALS))
 namespace {
     auto word_at(std::uintptr_t address) -> std::uint32_t {
         std::uint32_t w {};

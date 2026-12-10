@@ -20,8 +20,11 @@
 
 #    include <shng/context.hpp>
 
-#    include "engine/mid_engine.hpp"
 #    include "support/code_buffer.hpp"
+
+#    ifdef SHNG_TEST_INTERNALS
+#        include "engine/mid_engine.hpp"
+#    endif
 
 namespace shng::test::arm32_harness {
     /// The T bit of cpsr.
@@ -134,6 +137,7 @@ namespace shng::test::arm32_harness {
         return make_state_code(le({0xE3A0'0007, 0xE12F'FF1E}, false), false, 0);
     }
 
+#    ifdef SHNG_TEST_INTERNALS
     /// Restores the CPU's D register count for stubs built after the scope ends.
     struct forced_d16 {
         forced_d16() { detail::arm32::force_vfp_d16(true); }
@@ -143,6 +147,7 @@ namespace shng::test::arm32_harness {
         auto operator=(forced_d16 &&) -> forced_d16 &      = delete;
         ~forced_d16() { detail::arm32::force_vfp_d16(false); }
     };
+#    endif
 
     /// Register state the round-trip harness loads before the hooked instruction (`in`) or
     /// stores after it (`out`). `r[13]` is only stored: sp at the hooked instruction. `r[15]`
@@ -271,6 +276,7 @@ namespace shng::test::arm32_harness {
         return n <= 12 || n == 14;
     }
 
+#    ifdef SHNG_TEST_INTERNALS
     /// Checks the context against `in`, then overwrites every loaded register, d0-d31, the
     /// flags and fpscr with `want`, and sp with garbage, which the stub must ignore.
     struct round_trip {
@@ -302,11 +308,11 @@ namespace shng::test::arm32_harness {
         // d16-d31 are call-clobbered, and with NEON (FreeBSD's armv7 default) an optimized
         // build copies through q8-q15, so the forced-D16 test could not tell the stub's work from
         // the callback's own. Compiled for 16 D registers, the callback leaves them alone.
-#    ifdef __clang__
+#        ifdef __clang__
         [[gnu::target("no-neon,no-d32")]]
-#    else
+#        else
         [[gnu::target("fpu=vfpv3-d16")]]
-#    endif
+#        endif
         static void callback(context &ctx) {
             for (std::size_t n = 0; n < 16; ++n) {
                 if (loaded(n) && *reg_at(ctx, n) != in.r.at(n)) {
@@ -391,5 +397,6 @@ namespace shng::test::arm32_harness {
         c.as<fn>()(&round_trip::in, &out);
         return out;
     }
+#    endif
 } // namespace shng::test::arm32_harness
 #endif
