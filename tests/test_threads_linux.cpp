@@ -38,6 +38,7 @@
 #include <shng/policy/threads.hpp>
 
 #include "support/code_buffer.hpp"
+#include "support/describe.hpp"
 #include "support/signal_stop_support.hpp"
 
 namespace {
@@ -478,9 +479,11 @@ TEST_CASE("signal_stop freeze failure is not retried with the next form", "[thre
     CHECK(stalled.release());
 
     REQUIRE_FALSE(short_hook.has_value());
+    INFO(test::describe(short_hook));
     CHECK(short_hook.error().code == errc::thread_freeze_failed);
     CHECK(short_hook.error().attempt_count == 0);
     REQUIRE_FALSE(long_hook.has_value());
+    INFO(test::describe(long_hook));
     CHECK(long_hook.error().code == errc::thread_freeze_failed);
     CHECK(long_hook.error().attempt_count == 0);
     // One freeze takes just under the timeout; two take just under twice it.

@@ -30,6 +30,7 @@
 #endif
 
 #include "support/code_buffer.hpp"
+#include "support/describe.hpp"
 #include "support/sample_code.hpp"
 
 namespace {
@@ -1263,6 +1264,7 @@ TEST_CASE("ARM32 far destination goes through a thunk in the site's state") {
 
             record::clear();
             auto hook = hook_arm32(buf, c, g);
+            INFO(test::describe(hook));
             REQUIRE(hook.has_value());
             CHECK(entry() == 2);
             CHECK(hook->original()() == 1);
@@ -1315,6 +1317,7 @@ TEST_CASE("ARM32 disable over foreign bytes at the site sends no thread there") 
         const std::uintptr_t site   = buf.address() + c.site;
         const auto           before = bytes_at(site, 4);
         auto                 hook   = hook_arm32(buf, c, far.address());
+        INFO(test::describe(hook));
         REQUIRE(hook.has_value());
         const std::uintptr_t thunk = record::last_alloc.exec;
 

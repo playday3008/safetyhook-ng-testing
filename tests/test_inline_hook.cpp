@@ -29,6 +29,7 @@
 
 #include "support/code_buffer.hpp"
 #include "support/counting_threads.hpp"
+#include "support/describe.hpp"
 #include "support/sample_code.hpp"
 
 #if defined(_MSC_VER)
@@ -1605,6 +1606,7 @@ TEST_CASE("ARM32 literal load and ADR in the stolen bytes", "[inline]") {
             // A32 steals the LDR, T32 the LDR and the ADR.
             using hook_t = inline_hook<int(), patched<patch::rel32_only>>;
             auto h = hook_t::create(reinterpret_cast<void *>(c.entry()), &slot<hook_t>::plus_100);
+            INFO(test::describe(h));
             REQUIRE(h.has_value());
             slot<hook_t>::hook = std::move(*h);
             check(slot<hook_t>::hook, 4);
@@ -1655,6 +1657,7 @@ TEST_CASE("ARM32 PIC literal-plus-pc pair in the stolen bytes", "[inline]") {
             // T32 steals the pair; A32 only the LDR, and its ADD runs in place.
             using hook_t = inline_hook<int(), patched<patch::rel32_only>>;
             auto h = hook_t::create(reinterpret_cast<void *>(c.entry()), &slot<hook_t>::plus_100);
+            INFO(test::describe(h));
             REQUIRE(h.has_value());
             CHECK(h->original_bytes().size() == 4);
             slot<hook_t>::hook = std::move(*h);
@@ -1688,6 +1691,7 @@ TEST_CASE("ARM32 conditional branch in the stolen bytes", "[inline]") {
         {
             using hook_t = inline_hook<int(int), patched<patch::rel32_only>>;
             auto h       = hook_t::create(fn, &arg_slot<hook_t>::plus_100);
+            INFO(test::describe(h));
             REQUIRE(h.has_value());
             arg_slot<hook_t>::hook = std::move(*h);
             check(arg_slot<hook_t>::hook);

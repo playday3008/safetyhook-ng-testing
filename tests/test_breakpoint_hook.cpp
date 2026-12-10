@@ -63,6 +63,7 @@
 #include "support/arm32_harness.hpp"
 #include "support/code_buffer.hpp"
 #include "support/counting_heap.hpp"
+#include "support/describe.hpp"
 
 // GCC can otherwise see through a noinline function and drop the call.
 #if defined(_MSC_VER)
@@ -2281,6 +2282,7 @@ namespace {
         auto late_cs = call_site_hook<void_fn, none_policies>::create(at(call, k_call_out_at),
                                                                       &return_41,
                                                                       {.start_disabled = true});
+        INFO(test::describe(late_cs));
         REQUIRE(late_cs.has_value());
         on_call =
             breakpoint_hook<none_policies>::create(at(call, k_call_out_at), &count_hit, {}, kind);
