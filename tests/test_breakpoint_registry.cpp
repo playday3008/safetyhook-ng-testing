@@ -1043,6 +1043,9 @@ TEST_CASE("a debug register hit is the library's in its own register at its addr
     rewritten.Dr6 = hit;
     CHECK(bp::is_own_dr_hit(address, rewritten));
     CHECK_FALSE(bp::is_own_dr_hit(address + 1, rewritten));
+    // Or a cleared register whose enable bit is still set.
+    rewritten.Dr7 = dr_reg {1} << (2 * n);
+    CHECK(bp::is_own_dr_hit(address, rewritten));
     rewritten.Dr6 |= 0x4000U;
     CHECK_FALSE(bp::is_own_dr_hit(address, rewritten));
 
