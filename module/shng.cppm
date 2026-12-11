@@ -1,8 +1,8 @@
 // C++ module interface for safetyhook-ng. The headers stay the single source of truth: they are
 // included in the global module fragment and every public name is re-exported below. Macros
-// (SHNG_API, SHNG_ARCH_*, SHNG_OS_*, and SHNG_MID_CC for mid_user_fn callbacks) do not cross a
-// module boundary; include <shng/config.hpp> alongside `import shng;` where they are
-// needed.
+// (SHNG_API, SHNG_ARCH_*, SHNG_OS_*, SHNG_HAS_HARDWARE_BREAKPOINTS, and SHNG_MID_CC for
+// mid_user_fn callbacks) do not cross a module boundary; include <shng/config.hpp> alongside
+// `import shng;` where they are needed.
 module;
 
 #include <shng.hpp>

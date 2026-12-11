@@ -170,7 +170,7 @@ namespace shng::detail::bp {
             release(r);
         }
 
-#ifdef SHNG_OS_LINUX
+#if defined(SHNG_OS_LINUX) && defined(SHNG_HAS_HARDWARE_BREAKPOINTS)
         /// What the trap handler does with a hardware breakpoint hook's trap: runs the hook if
         /// it is armed and the thread stands on the breakpoint, and otherwise leaves the thread
         /// where it is. A hook is unarmed only once its events are closed (disable() closes
@@ -192,7 +192,7 @@ namespace shng::detail::bp {
 
         /// What the trap handler does with a trap, given the context where it was taken.
         void handle_trap(int sig, siginfo_t *info, ucontext_t &uc) {
-#ifdef SHNG_OS_LINUX
+#if defined(SHNG_OS_LINUX) && defined(SHNG_HAS_HARDWARE_BREAKPOINTS)
             if (const auto hit = perf_hit_of(*info); hit) {
                 handle_perf(*hit, uc);
                 return;

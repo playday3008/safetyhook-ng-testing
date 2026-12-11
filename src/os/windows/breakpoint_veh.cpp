@@ -22,7 +22,7 @@
 
 #include "engine/breakpoint_registry.hpp"
 #include "os/windows/teb.hpp"
-#ifdef SHNG_DETAIL_BP_HARDWARE
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
 #    include "os/windows/breakpoint_dr.hpp"
 #endif
 
@@ -173,7 +173,7 @@ namespace shng::detail::bp {
             static_cast<void>(own_landing());
 #endif
             dispatch(r, native);
-#ifdef SHNG_DETAIL_BP_HARDWARE
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
             if (r.kind == breakpoint_kind::hardware && ip_of(native) == r.trap_address) {
                 // The callback left the thread on the target, where the debug register would
                 // fire again: the instruction runs from its copy in the slot instead.
@@ -184,7 +184,7 @@ namespace shng::detail::bp {
             release(r);
         }
 
-#ifdef SHNG_DETAIL_BP_HARDWARE
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
         /// A single-step exception: a hit of a hardware breakpoint hook's debug register, or
         /// somebody else's (a trap flag step, a debugger's debug register), which is passed on.
         /// The exception address of an execute breakpoint is the instruction's, which it has not
@@ -252,7 +252,7 @@ namespace shng::detail::bp {
             const DWORD code        = ep->ExceptionRecord->ExceptionCode;
             LONG        disposition = EXCEPTION_CONTINUE_SEARCH;
             if (code == EXCEPTION_BREAKPOINT
-#ifdef SHNG_DETAIL_BP_HARDWARE
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
                 || code == EXCEPTION_SINGLE_STEP
 #endif
             ) {
@@ -260,7 +260,7 @@ namespace shng::detail::bp {
                 // Read and written in place: GetLastError and SetLastError may be hooked
                 // themselves.
                 const DWORD saved_error = teb::last_error();
-#ifdef SHNG_DETAIL_BP_HARDWARE
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
                 disposition = code == EXCEPTION_SINGLE_STEP ? on_single_step(ep)
                                                             : on_breakpoint(ep);
 #else
@@ -268,7 +268,7 @@ namespace shng::detail::bp {
 #endif
                 teb::set_last_error(saved_error);
             }
-#ifdef SHNG_DETAIL_BP_HARDWARE
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
             // Every exception, passed on or not: whatever continues it continues with these
             // debug registers.
             sync_debug_registers(*ep->ContextRecord);

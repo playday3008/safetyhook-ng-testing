@@ -321,7 +321,11 @@ namespace shng {
     /// the hook stays armed. Two hooks whose callbacks each reset the other from different
     /// threads wait for each other forever.
     ///
-    /// A hardware breakpoint (breakpoint_kind::hardware) writes no code: a CPU debug register
+    /// A hardware breakpoint (breakpoint_kind::hardware) exists only where
+    /// SHNG_HAS_HARDWARE_BREAKPOINTS is defined: Linux on x86, x64, ARM64 and ARM32, and Windows
+    /// on x86 and x64. Elsewhere the enumerator is absent, so asking for one does not compile:
+    /// FreeBSD lets only a tracing process set debug registers, Linux has no perf breakpoints
+    /// on RV64, and Windows ARM64 has no implementation. It writes no code: a CPU debug register
     /// raises the trap, so original_bytes() is empty, the target's bytes never change and the
     /// observer is told nothing. The handler resumes the thread through the same slot, with the
     /// same callback contract and the same reset() protocol as a software breakpoint; disable()
@@ -396,9 +400,6 @@ namespace shng {
     /// system call) must not fork, nor enable or disable a hardware hook: it would wait for
     /// itself forever.
     ///
-    /// FreeBSD lets only a tracing process set debug registers, so a hardware hook fails with
-    /// errc::not_supported (no os_code) at creation there.
-    ///
     /// On Windows x86 and x64 each enabled hardware hook is one debug register among DR0-DR3,
     /// the same on every thread, set to the target with an execute condition of length 1 and
     /// its local enable bit in DR7. Enabling, disabling and refresh() run on a short-lived
@@ -463,11 +464,6 @@ namespace shng {
     /// but a thread suspended in the middle of Wine's handling of a hit never answers
     /// Get/SetThreadContext: enabling or disabling a hardware hook, or any freeze, while
     /// another thread hits one hangs.
-    ///
-    /// Windows ARM64 fails with errc::not_supported (no os_code) at creation. CONTEXT has eight
-    /// Bvr/Bcr pairs under CONTEXT_DEBUG_REGISTERS, but Microsoft documents neither that a
-    /// process can arm them on its own threads, nor how many the CPU honours, nor the exception
-    /// a hit raises, and an ARM64 Dr6 has no counterpart in CONTEXT to tell a hit by.
     template<policy_pack Policies = default_policies>
     class breakpoint_hook {
       public:
@@ -491,9 +487,9 @@ namespace shng {
         /// the hook is then enabled once, and an enable failure is returned as is. Fails with
         /// errc::invalid_argument for a null `target` or `fn` or a target that already has a
         /// breakpoint hook, errc::not_enough_space when the process has 256 already,
-        /// errc::not_supported where breakpoint hooks (or hardware ones) are not implemented,
-        /// and otherwise with the decoder's, the relocator's or the allocator's error; see the
-        /// class description for what enabling a hardware breakpoint can fail with.
+        /// errc::not_supported where breakpoint hooks are not implemented, and otherwise with the
+        /// decoder's, the relocator's or the allocator's error; see the class description for what
+        /// enabling a hardware breakpoint can fail with.
         [[nodiscard]] static auto create(void           *target,
                                          mid_fn          fn,
                                          const options  &o    = {},
@@ -561,6 +557,7 @@ namespace shng {
             if (auto r = detail::bp::ensure_handler(); !r) {
                 return r;
             }
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
             if (s_.kind == breakpoint_kind::hardware) {
                 // Armed before the first thread can trap on it. A thread may trap even if the
                 // arming fails in the end, so from here on one may be in the slot.
@@ -573,6 +570,7 @@ namespace shng {
                 s_.enabled = true;
                 return {};
             }
+#endif
             // Counted as possibly in memory, and armed, before the trap exists: a thread that
             // traps on it finds it armed, or at least knows whose trap it is.
             s_.rec->trap_writes.fetch_add(1);
@@ -606,12 +604,14 @@ namespace shng {
             if (!s_.enabled) {
                 return make_error(errc::not_enabled, s_.target);
             }
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
             if (s_.kind == breakpoint_kind::hardware) {
                 auto r = detail::bp::hw_disarm(*s_.rec, s_.opts);
                 s_.rec->armed.store(false);
                 s_.enabled = false;
                 return r;
             }
+#endif
             if (auto r = write_frozen({s_.back_maps.data(), s_.back_count}, original_bytes()); !r) {
                 return r;
             }
@@ -633,10 +633,14 @@ namespace shng {
         /// threads created since it was enabled. On Linux, where every thread has it, and for a
         /// software or disabled hook, a no-op.
         [[nodiscard]] auto refresh() -> std::expected<void, error> {
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
             if (s_.rec == nullptr || s_.kind != breakpoint_kind::hardware || !s_.enabled) {
                 return {};
             }
             return detail::bp::hw_refresh(*s_.rec, s_.opts);
+#else
+            return {};
+#endif
         }
 
         /// Disables, waits for the callbacks in flight, frees everything and leaves an empty
@@ -782,14 +786,13 @@ namespace shng {
             if (t == 0) {
                 return make_error(errc::invalid_argument, t);
             }
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
             if (kind != breakpoint_kind::software && kind != breakpoint_kind::hardware) {
+#else
+            if (kind != breakpoint_kind::software) {
+#endif
                 return make_error(errc::invalid_argument, t);
             }
-#ifndef SHNG_DETAIL_BP_HARDWARE
-            if (kind == breakpoint_kind::hardware) {
-                return make_error(errc::not_supported, t);
-            }
-#endif
 
             // NOLINTNEXTLINE(misc-const-correctness)
             void *space =

@@ -71,19 +71,27 @@ namespace {
 
     static_assert(std::is_same_v<decltype(shng::hook_breakpoint(nullptr, &on_hit)),
                                  std::expected<shng::breakpoint_hook<>, shng::error>>);
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
     static_assert(static_cast<int>(shng::breakpoint_kind::software) !=
                   static_cast<int>(shng::breakpoint_kind::hardware));
+#endif
 
-    // Never called: instantiates a software and a hardware breakpoint hook through the module.
+    // Never called: instantiates a software and, where there is one, a hardware breakpoint hook
+    // through the module.
     [[maybe_unused]] auto instantiate_breakpoint(void *target) -> bool {
         auto sw = shng::breakpoint_hook<>::create(target, &on_hit);
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
         auto hw = shng::breakpoint_hook<>::create(target,
                                                   &on_mid,
                                                   nullptr,
                                                   {},
                                                   shng::breakpoint_kind::hardware);
+        if (!hw) {
+            return false;
+        }
+#endif
         auto ez = shng::hook_breakpoint(target, [](shng::context &) {});
-        return sw.has_value() && hw.has_value() && ez.has_value();
+        return sw.has_value() && ez.has_value();
     }
 
     auto add_hooked(int a, int b) -> int {

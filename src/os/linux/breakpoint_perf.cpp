@@ -27,6 +27,7 @@
 #include "os/posix/breakpoint_signal.hpp"
 #include "policy/posix/signal_freeze.hpp"
 
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
 namespace shng::detail::bp {
     /// The events of one armed hardware breakpoint: for each thread hw_arm() listed, the
     /// descriptor of the event it opened for that thread, or k_none or k_unarmed.
@@ -57,7 +58,7 @@ namespace shng::detail::bp {
             return address ^ static_cast<std::uintptr_t>(k_tag);
         }
 
-#ifdef SHNG_ARCH_X86
+#    ifdef SHNG_ARCH_X86
         /// The bp_len values an x86 execute breakpoint may need. The kernel requires its own
         /// sizeof(long): 8 under an x86-64 kernel, the usual home of a 32-bit process, and 4
         /// under an i386 kernel. A process cannot read that from its own long, nor reliably
@@ -65,20 +66,20 @@ namespace shng::detail::bp {
         constexpr std::array<std::uint64_t, 2> k_lengths {HW_BREAKPOINT_LEN_8, HW_BREAKPOINT_LEN_4};
         /// Index into k_lengths of the length the kernel took last.
         constinit std::atomic<std::size_t> g_length {0};
-#endif
+#    endif
 
         /// The bp_len of an execute breakpoint for `r` but on x86: ARM32 kernels and arm64
         /// kernels running an AArch32 process want the instruction's length (2 for any Thumb
         /// instruction, whose first halfword it matches); the rest the kernel's sizeof(long),
         /// which is the process's (arm64 narrows it to the 4 of an A64 instruction itself).
         [[maybe_unused]] auto length_of([[maybe_unused]] const record &r) -> std::uint64_t {
-#ifdef SHNG_ARCH_ARM32
+#    ifdef SHNG_ARCH_ARM32
             return r.thumb ? HW_BREAKPOINT_LEN_2 : HW_BREAKPOINT_LEN_4;
-#else
+#    else
             // The kernel's own type for the length.
             // NOLINTNEXTLINE(google-runtime-int)
             return sizeof(long);
-#endif
+#    endif
         }
 
         /// The event that arms the breakpoint of `r` on one thread, and every thread that thread
@@ -121,7 +122,7 @@ namespace shng::detail::bp {
 
         /// Opens the event of `attr` for thread `tid`, settling bp_len on x86.
         auto open_on(perf_event_attr &attr, pid_t tid) -> int {
-#ifdef SHNG_ARCH_X86
+#    ifdef SHNG_ARCH_X86
             const std::size_t first = g_length.load(std::memory_order_relaxed);
             int               fd    = -EINVAL;
             for (std::size_t n = 0; n < k_lengths.size() && fd == -EINVAL; ++n) {
@@ -135,9 +136,9 @@ namespace shng::detail::bp {
                 }
             }
             return fd;
-#else
+#    else
             return open_event(attr, tid);
-#endif
+#    endif
         }
 
         /// The error for perf_event_open's errno `e`.
@@ -503,3 +504,4 @@ namespace shng::detail::bp {
         return perf_hit {.address = address, .late = (flags & k_trap_perf_async) != 0};
     }
 } // namespace shng::detail::bp
+#endif

@@ -65,6 +65,15 @@
 #    error "safetyhook-ng: RV64 needs the D extension (RV64GC, LP64D)"
 #endif
 
+// Whether breakpoint_kind::hardware exists: hardware breakpoint hooks are implemented on Linux
+// x86, x64, ARM64 and ARM32 through perf_event_open, and on Windows x86 and x64 through the
+// debug registers. Linux has no perf breakpoints on RV64, FreeBSD lets only a tracing process
+// set debug registers, and Windows ARM64 has no implementation.
+#if (defined(SHNG_OS_LINUX) && !defined(SHNG_ARCH_RV64)) || \
+    (defined(SHNG_OS_WINDOWS) && (defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)))
+#    define SHNG_HAS_HARDWARE_BREAKPOINTS
+#endif
+
 #ifdef SHNG_SHARED
 #    ifdef SHNG_OS_WINDOWS
 #        ifdef SHNG_BUILDING

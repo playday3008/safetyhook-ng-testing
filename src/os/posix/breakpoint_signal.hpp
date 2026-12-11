@@ -17,7 +17,7 @@ namespace shng::detail::bp {
     /// (trap_code() clears it).
     auto trap_address(const siginfo_t &info, const ucontext_t &uc) -> std::uintptr_t;
 
-#ifdef SHNG_OS_LINUX
+#if defined(SHNG_OS_LINUX) && defined(SHNG_HAS_HARDWARE_BREAKPOINTS)
     /// A hardware breakpoint hook's trap, as the kernel reports it.
     struct perf_hit {
         /// Where the breakpoint is: the hook's trap address.

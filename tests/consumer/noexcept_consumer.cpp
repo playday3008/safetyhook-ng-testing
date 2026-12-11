@@ -71,11 +71,16 @@ namespace {
             shng::mid_hook<>::create(target, [object](shng::context &) -> void { (void)object; });
         auto const mu = shng::mid_hook<custom_policies>::create(target, &mid_user_noop, object);
         auto const bs = shng::breakpoint_hook<custom_policies>::create(target, &mid_noop);
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
         auto const bh = shng::breakpoint_hook<>::create(target,
                                                         &mid_user_noop,
                                                         object,
                                                         {},
                                                         shng::breakpoint_kind::hardware);
+        if (!bh) {
+            return false;
+        }
+#endif
         auto const be =
             shng::hook_breakpoint(target, [object](shng::context &) -> void { (void)object; });
 #ifdef SHNG_ARCH_ARM64
@@ -110,8 +115,7 @@ namespace {
         }
 #endif
         return vm.has_value() && mh.has_value() && mc.has_value() && mu.has_value() &&
-               ph.has_value() && cs.has_value() && bs.has_value() && bh.has_value() &&
-               be.has_value();
+               ph.has_value() && cs.has_value() && bs.has_value() && be.has_value();
     }
 } // namespace
 

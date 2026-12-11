@@ -16,21 +16,15 @@
 namespace shng {
     /// How a breakpoint hook traps execution at its target.
     enum class breakpoint_kind : std::uint8_t {
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
+        /// A CPU debug register; no code is written. Only where SHNG_HAS_HARDWARE_BREAKPOINTS
+        /// is defined.
+        hardware = 1,
+#endif
         /// A trap instruction written over the start of the target.
-        software,
-        /// A CPU debug register; no code is written.
-        hardware,
+        software = 0,
     };
 } // namespace shng
-
-// Whether this OS and architecture have hardware breakpoint hooks: Linux through
-// perf_event_open, Windows x86 and x64 through the debug registers in the thread context.
-#if defined(SHNG_OS_LINUX) || \
-    (defined(SHNG_OS_WINDOWS) && (defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)))
-// Selects code at preprocessing time.
-// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
-#    define SHNG_DETAIL_BP_HARDWARE 1
-#endif
 
 /// What breakpoint_hook shares with the process-wide trap handler.
 namespace shng::detail::bp {
@@ -166,6 +160,7 @@ namespace shng::detail::bp {
     /// wait_idle(r) would never return.
     SHNG_API auto inside_own_callback(const record &r) -> bool;
 
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
     /// Arms the hardware breakpoint of `r` (kind hardware, published) on every thread of the
     /// process, so that a thread reaching `r.trap_address` traps into the handler, which runs it
     /// as for a software breakpoint once `r.armed` is set. Arms nothing and fails on any error:
@@ -194,6 +189,7 @@ namespace shng::detail::bp {
     /// threads created since it was armed; fails as hw_arm() does, leaving the threads it
     /// armed before as they were. Elsewhere a no-op, as every thread has it.
     SHNG_API auto hw_refresh(record &r, const options &o) -> std::expected<void, error>;
+#endif
 
     /// Installs the process-wide trap handler, once; later calls only report the first
     /// result's success. POSIX: sigaction(SIGTRAP), and on ARM32 sigaction(SIGILL), with

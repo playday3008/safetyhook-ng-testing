@@ -14,6 +14,8 @@
 // - breakpoint_kind::hardware writes no code at all: a CPU debug register raises the trap. Choose
 //   it for code that must not change, such as code that checksums itself. There are only a few
 //   debug registers (4 on x86), and the OS has to let a process set its own (see hardware()).
+//   It exists only where SHNG_HAS_HARDWARE_BREAKPOINTS is defined: Linux on x86, x64, ARM64
+//   and ARM32, and Windows on x86 and x64.
 //
 // The price is a kernel round trip per hit (a signal on Linux and FreeBSD, an exception on
 // Windows): microseconds, against nanoseconds for a mid hook. Prefer a mid hook on hot code.
@@ -226,11 +228,12 @@ namespace {
         return ok;
     }
 
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
     // A hardware breakpoint: no code changes, so original_bytes() is empty. Whether one can be
     // set depends on the system, so creating it fails in some places, and a program should be
     // ready for that (it can fall back to a software breakpoint):
-    // - errc::not_supported: FreeBSD (only a debugger may set debug registers), Windows ARM64,
-    //   Linux before 5.13 or with perf_event_paranoid above 2, a seccomp filter or security
+    // - errc::not_supported: Linux before 5.13 or with perf_event_paranoid above 2, a seccomp
+    // filter or security
     //   module that refuses perf_event_open (the default in many containers), CPUs or emulators
     //   without perf execute breakpoints (qemu-user among them), and virtual machines that drop
     //   debug registers. os_code holds the system's error where there is one.
@@ -268,6 +271,7 @@ namespace {
         ok      = check("bytes replaced", static_cast<int>(hook->original_bytes().size()), 0) && ok;
         return ok;
     }
+#endif
 } // namespace
 
 // std::println throws only when writing to the console fails.
@@ -277,6 +281,8 @@ auto main() -> int {
     // what it holds) before the next one is created there.
     bool ok = software();
     ok      = replace_result() && ok;
-    ok      = hardware() && ok;
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
+    ok = hardware() && ok;
+#endif
     return ok ? 0 : 1;
 }

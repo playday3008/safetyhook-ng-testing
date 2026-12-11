@@ -935,19 +935,12 @@ namespace {
         g_hits.fetch_add(1);
     }
 
-    /// Whether hardware breakpoints are refused at creation, with no OS error, on this build.
-    constexpr bool k_no_hardware =
-#if defined(SHNG_OS_FREEBSD) || (defined(SHNG_OS_WINDOWS) && defined(SHNG_ARCH_ARM64))
-        true;
-#else
-        false;
-#endif
-
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
     /// Skips the running test unless this process can arm a hardware breakpoint. Linux refuses
     /// one with the errno of perf_event_open (a kernel before 5.13, perf_event_paranoid, a CPU
     /// or an emulator without perf execute breakpoints); Windows x86/x64 with the error of
     /// Get/SetThreadContext, or ERROR_NOT_SUPPORTED if the debug registers it set did not
-    /// stick; FreeBSD and Windows ARM64 have none at all.
+    /// stick.
     void require_hardware() {
         auto code = test::make_code(k_plus1);
         REQUIRE(code.address() != 0);
@@ -959,19 +952,16 @@ namespace {
             return;
         }
         REQUIRE(h.error().code == errc::not_supported);
-        if constexpr (k_no_hardware) {
-            CHECK(h.error().os_code == 0);
-            SKIP("no hardware breakpoints a process can arm on its own threads on this OS");
-        }
         REQUIRE(h.error().os_code != 0);
-#ifdef SHNG_OS_WINDOWS
+#    ifdef SHNG_OS_WINDOWS
         SKIP("the debug registers could not be set: error " << h.error().os_code);
-#else
+#    else
         SKIP("perf_event_open refused the hardware breakpoint: errno "
              << h.error().os_code << " (" << std::strerror(static_cast<int>(h.error().os_code))
              << ")");
-#endif
+#    endif
     }
+#endif
 
 #ifdef SHNG_OS_WINDOWS
     /// Whether the process runs under Wine, whose ntdll exports wine_get_version.
@@ -2036,11 +2026,13 @@ TEST_CASE("every register round-trips through the breakpoint context", "[breakpo
     round_trip(breakpoint_kind::software);
 }
 
+#    ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
 TEST_CASE("every register round-trips through a hardware breakpoint context",
           "[breakpoint][hardware]") {
     require_hardware();
     round_trip(breakpoint_kind::hardware);
 }
+#    endif
 #endif
 
 TEST_CASE("breakpoint callback runs and the function still returns its value", "[breakpoint]") {
@@ -2326,21 +2318,25 @@ TEST_CASE("an inline or mid hook over a breakpoint hook is refused", "[breakpoin
     refuse_over_breakpoint(breakpoint_kind::software);
 }
 
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
 TEST_CASE("an inline or mid hook over a hardware breakpoint hook is refused",
           "[breakpoint][hardware]") {
     require_hardware();
     refuse_over_breakpoint(breakpoint_kind::hardware);
 }
+#endif
 
 TEST_CASE("a breakpoint hook on an inline hook's entry runs both", "[breakpoint]") {
     breakpoint_over_inline(breakpoint_kind::software);
 }
 
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
 TEST_CASE("a hardware breakpoint hook on an inline hook's entry runs both",
           "[breakpoint][hardware]") {
     require_hardware();
     breakpoint_over_inline(breakpoint_kind::hardware);
 }
+#endif
 
 TEST_CASE("breakpoint inside a breakpoint callback", "[breakpoint]") {
     auto outer_code = test::make_code(k_plus1);
@@ -2772,18 +2768,20 @@ TEST_CASE("reset from the callback with default policies while another thread ca
     reset_from_callback_while_another_runs(breakpoint_kind::software);
 }
 
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
 TEST_CASE("reset from a hardware callback with default policies while another thread calls the "
           "target",
           "[breakpoint][hardware]") {
     require_hardware();
-#ifdef SHNG_OS_WINDOWS
+#    ifdef SHNG_OS_WINDOWS
     // The freeze in disable() meets the other thread inside Wine's handling of a hit, where it
     // never answers Get/SetThreadContext: the documented Wine hang.
     SKIP("a hardware disable while another thread hits the hook hangs under Wine");
-#else
+#    else
     reset_from_callback_while_another_runs(breakpoint_kind::hardware);
-#endif
+#    endif
 }
+#endif
 
 TEST_CASE("observer sees the trap bytes with patch_kind::breakpoint", "[breakpoint]") {
     using P   = with_observer<none_policies, recording_observer>;
@@ -4130,6 +4128,7 @@ TEST_CASE("an undefined instruction under a disabled or destroyed hook reaches t
 }
 #endif
 
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
 namespace {
     /// Creates a hardware breakpoint hook with the test policies.
     template<class F>
@@ -4140,7 +4139,7 @@ namespace {
                                                       breakpoint_kind::hardware);
     }
 
-#ifdef SHNG_OS_LINUX
+#    ifdef SHNG_OS_LINUX
     /// The number of file descriptors the process has open.
     auto open_fds() -> std::size_t {
         DIR *dir = opendir("/proc/self/fd");
@@ -4182,7 +4181,7 @@ namespace {
 
     /// TRAP_PERF, which neither musl nor glibc before 2.43 defines.
     constexpr int k_trap_perf = 6;
-#endif
+#    endif
 } // namespace
 
 TEST_CASE("hardware breakpoint is created, or refused with errc::not_supported",
@@ -4191,17 +4190,6 @@ TEST_CASE("hardware breakpoint is created, or refused with errc::not_supported",
     REQUIRE(code.address() != 0);
     g_hits = 0;
     auto h = hardware_hook(at(code, k_add_at), &count_hit);
-#if defined(SHNG_OS_FREEBSD) || (defined(SHNG_OS_WINDOWS) && defined(SHNG_ARCH_ARM64))
-    REQUIRE_FALSE(h.has_value());
-    CHECK(h.error().code == errc::not_supported);
-    CHECK(h.error().os_code == 0);
-    // Refused at creation, not only when it is enabled.
-    auto disabled = hardware_hook(at(code, k_add_at), &count_hit, options {.start_disabled = true});
-    REQUIRE_FALSE(disabled.has_value());
-    CHECK(disabled.error().code == errc::not_supported);
-    CHECK(entry<int_fn>(code)(1) == 2);
-    CHECK(g_hits == 0);
-#else
     if (h.has_value()) {
         CHECK(h->kind() == breakpoint_kind::hardware);
         CHECK(h->enabled());
@@ -4224,7 +4212,6 @@ TEST_CASE("hardware breakpoint is created, or refused with errc::not_supported",
     REQUIRE(software.has_value());
     CHECK(entry<int_fn>(code)(1) == 2);
     CHECK(g_hits == 1);
-#endif
 }
 
 TEST_CASE("a software and a hardware breakpoint hook on one target refuse each other",
@@ -4284,7 +4271,7 @@ TEST_CASE("hardware breakpoint runs the callback without writing code", "[breakp
     CHECK(g_hits == 102);
 }
 
-#ifndef SHNG_OS_WINDOWS
+#    ifndef SHNG_OS_WINDOWS
 TEST_CASE("hardware breakpoint fires on a thread created after the hook",
           "[breakpoint][hardware]") {
     require_hardware();
@@ -4306,7 +4293,7 @@ TEST_CASE("hardware breakpoint fires on a thread created after the hook",
     CHECK(inner == 3);
     CHECK(g_hits == 2);
 }
-#else
+#    else
 namespace {
     /// A thread that calls `fn` each time it is asked to, and keeps the result.
     class caller_thread {
@@ -4409,7 +4396,7 @@ TEST_CASE("refresh re-arms a thread created after the hook", "[breakpoint][hardw
     CHECK(later.call() == 4);
     CHECK(g_hits == 4);
 }
-#endif
+#    endif
 
 TEST_CASE("hardware breakpoint on a thread that existed before the hook",
           "[breakpoint][hardware]") {
@@ -4449,33 +4436,33 @@ TEST_CASE("disable stops the hardware breakpoint; enable restarts it", "[breakpo
     auto code = test::make_code(k_plus1);
     REQUIRE(code.address() != 0);
     g_hits = 0;
-#ifdef SHNG_OS_LINUX
+#    ifdef SHNG_OS_LINUX
     const std::size_t fds = open_fds();
-#endif
+#    endif
     auto h = hardware_hook(at(code, k_add_at), &count_hit, options {.start_disabled = true});
     REQUIRE(h.has_value());
     CHECK_FALSE(h->enabled());
     CHECK(h->disable().error().code == errc::not_enabled);
     CHECK(entry<int_fn>(code)(1) == 2);
     CHECK(g_hits == 0);
-#ifdef SHNG_OS_LINUX
+#    ifdef SHNG_OS_LINUX
     CHECK(open_fds() == fds);
-#endif
+#    endif
 
     REQUIRE(h->enable().has_value());
     CHECK(h->enable().error().code == errc::already_enabled);
-#ifdef SHNG_OS_LINUX
+#    ifdef SHNG_OS_LINUX
     // One event per thread, at least this one.
     CHECK(open_fds() > fds);
-#endif
+#    endif
     CHECK(entry<int_fn>(code)(1) == 2);
     CHECK(g_hits == 1);
 
     REQUIRE(h->disable().has_value());
-#ifdef SHNG_OS_LINUX
+#    ifdef SHNG_OS_LINUX
     // Every event is closed.
     CHECK(open_fds() == fds);
-#endif
+#    endif
     CHECK(entry<int_fn>(code)(1) == 2);
     CHECK(g_hits == 1);
     CHECK(std::memcmp(code_at(code), k_plus1.data(), k_plus1.size()) == 0);
@@ -4485,9 +4472,9 @@ TEST_CASE("disable stops the hardware breakpoint; enable restarts it", "[breakpo
     CHECK(entry<int_fn>(code)(2) == 3);
     CHECK(g_hits == 2);
     moved.reset();
-#ifdef SHNG_OS_LINUX
+#    ifdef SHNG_OS_LINUX
     CHECK(open_fds() == fds);
-#endif
+#    endif
     CHECK(entry<int_fn>(code)(2) == 3);
     CHECK(g_hits == 2);
 }
@@ -4572,7 +4559,7 @@ namespace {
 
 // Linux: a thread created while enabling runs inherits the breakpoint from its armed creator.
 // Windows has no inheritance; what a thread created after the hook gets is tested above.
-#ifndef SHNG_OS_WINDOWS
+#    ifndef SHNG_OS_WINDOWS
 TEST_CASE("hardware breakpoint reaches threads created while it is being enabled",
           "[breakpoint][hardware]") {
     require_hardware();
@@ -4620,7 +4607,7 @@ TEST_CASE("hardware breakpoint reaches threads created while it is being enabled
         CHECK(doubled.load() == 0);
     }
 }
-#endif
+#    endif
 
 namespace {
     /// A chain of threads, each of which calls the target, creates the next and exits, so a
@@ -4674,9 +4661,9 @@ namespace {
 TEST_CASE("hardware breakpoint enable returns while threads keep replacing each other",
           "[breakpoint][hardware]") {
     require_hardware();
-#ifdef SHNG_OS_WINDOWS
+#    ifdef SHNG_OS_WINDOWS
     skip_thread_creation_during_freeze_under_wine();
-#endif
+#    endif
     auto code  = test::make_code(k_plus1);
     auto other = test::make_code(k_plus1);
     REQUIRE(code.address() != 0);
@@ -4700,7 +4687,7 @@ TEST_CASE("hardware breakpoint enable returns while threads keep replacing each 
     }
 }
 
-#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+#    if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
 TEST_CASE("fifth hardware breakpoint is not_enough_space", "[breakpoint][hardware]") {
     require_hardware();
     std::vector<test::code_buffer> codes;
@@ -4718,12 +4705,12 @@ TEST_CASE("fifth hardware breakpoint is not_enough_space", "[breakpoint][hardwar
     auto fifth = hardware_hook(at(codes[4], k_add_at), &count_hit);
     REQUIRE_FALSE(fifth.has_value());
     CHECK(fifth.error().code == errc::not_enough_space);
-#    ifdef SHNG_OS_WINDOWS
+#        ifdef SHNG_OS_WINDOWS
     // Four debug registers, and the library keeps count of its own.
     CHECK(fifth.error().os_code == 0);
-#    else
+#        else
     CHECK(fifth.error().os_code == ENOSPC);
-#    endif
+#        endif
     for (std::size_t i = 0; i < 5; ++i) {
         CHECK(entry<int_fn>(codes[i])(1) == 2);
     }
@@ -4759,9 +4746,9 @@ TEST_CASE("a hardware breakpoint callback that resumes at the target runs it onc
 TEST_CASE("a fourth hardware breakpoint enables while threads come and go",
           "[breakpoint][hardware]") {
     require_hardware();
-#    ifdef SHNG_OS_WINDOWS
+#        ifdef SHNG_OS_WINDOWS
     skip_thread_creation_during_freeze_under_wine();
-#    endif
+#        endif
     std::vector<test::code_buffer> codes;
     for (int i = 0; i < 4; ++i) {
         codes.push_back(test::make_code(k_plus1));
@@ -4799,7 +4786,7 @@ TEST_CASE("a fourth hardware breakpoint enables while threads come and go",
     spawner.join();
 }
 
-#    ifdef SHNG_OS_LINUX
+#        ifdef SHNG_OS_LINUX
 TEST_CASE("a hardware enable that fails on one thread leaves no thread armed",
           "[breakpoint][hardware]") {
     require_hardware();
@@ -4868,10 +4855,12 @@ TEST_CASE("a hardware enable that fails on one thread leaves no thread armed",
     fourth->reset();
     CHECK(open_fds() == fds - 1);
 }
+#        endif
 #    endif
 #endif
 
 #ifdef SHNG_OS_LINUX
+#    ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
 namespace {
     /// Whether the running kernel is at least `major`.`minor`, from uname's release.
     auto kernel_at_least(int major, int minor) -> bool {
@@ -4908,6 +4897,7 @@ namespace {
         return n;
     }
 } // namespace
+#    endif
 
 namespace {
     /// Hooks `name` from libc with a breakpoint of `kind` that counts hits on this thread, then
@@ -4942,6 +4932,7 @@ TEST_CASE("a breakpoint hook on syscall or pthread_sigmask does not recurse", "[
     call_libc_used_by_the_handler(breakpoint_kind::software);
 }
 
+#    ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
 TEST_CASE("a hardware breakpoint hook on syscall or pthread_sigmask does not recurse",
           "[breakpoint][hardware]") {
     require_hardware();
@@ -5052,7 +5043,7 @@ TEST_CASE("a forked child closes its copies of a hardware hook's events",
     // again, which the child's copies of the descriptors would otherwise prevent.
     REQUIRE(h->disable().has_value());
     CHECK(perf_fds() == fds);
-#    if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+#        if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
     {
         std::vector<test::code_buffer>              codes;
         std::vector<breakpoint_hook<none_policies>> hooks;
@@ -5067,7 +5058,7 @@ TEST_CASE("a forked child closes its copies of a hardware hook's events",
         CHECK(g_hits == 1);
         g_hits = 0;
     }
-#    endif
+#        endif
     for (int i = 0; i < 10; ++i) {
         CHECK(entry<int_fn>(code)(i) == i + 1);
     }
@@ -5160,9 +5151,10 @@ TEST_CASE("a foreign perf SIGTRAP reaches the previous handler past a hardware h
     CHECK(g_hits == 1);
     CHECK(previous::calls.load() == before + 1);
 }
+#    endif
 #endif
 
-#ifdef SHNG_OS_WINDOWS
+#if defined(SHNG_OS_WINDOWS) && defined(SHNG_HAS_HARDWARE_BREAKPOINTS)
 namespace {
     /// Sets debug register `slot` of the suspended or other thread `thread` to `address`,
     /// locally enabled with the R/W and LEN bits `rw_len` (Dr7 bits 16 + 4 * slot), or clears
