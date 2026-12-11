@@ -425,13 +425,17 @@ namespace shng {
     /// the register's slot not enabled there, reaches the library's handler (below).
     ///
     /// Hits. The handler takes an EXCEPTION_SINGLE_STEP whose Dr6 has the register's bit set
-    /// (and not BS, a trap flag step) at the address the register holds; every other single
-    /// step goes on to the next handler as it came. An execute breakpoint is a fault, taken
-    /// before the instruction runs: the handler clears the bit in Dr6 and resumes through the
-    /// slot, where nothing fires; so does a callback that sets the pc to the target itself,
-    /// which runs the instruction from its copy in the slot. A hit of a hook that was disabled
-    /// meanwhile, or of a register left over from one, resumes at the target with RF set and
-    /// runs the instruction unhooked. Not verified on native Windows (Wine sets RF itself):
+    /// (and not BS, a trap flag step) at the address the register holds. An enable or disable
+    /// that sets a thread's debug registers between its hit and the dispatch leaves the context
+    /// as it wrote them, with no register that accounts for the hit, so a single step without BS
+    /// at an address of the library's (one a register is armed for or was freed from) is taken
+    /// as well when no register enabled in the context fired or holds that address. Every
+    /// other single step goes on to the next handler as it came. An execute breakpoint is a
+    /// fault, taken before the instruction runs: the handler clears the bit in Dr6 and resumes
+    /// through the slot, where nothing fires; so does a callback that sets the pc to the target
+    /// itself, which runs the instruction from its copy in the slot. A hit of a hook that was
+    /// disabled meanwhile, or of a register left over from one, resumes at the target with RF set
+    /// and runs the instruction unhooked. Not verified on native Windows (Wine sets RF itself):
     /// that NtContinue keeps the RF the handler sets.
     ///
     /// Contexts in flight. The system resumes a thread from an exception with the debug

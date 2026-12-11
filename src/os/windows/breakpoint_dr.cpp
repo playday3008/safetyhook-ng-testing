@@ -347,6 +347,23 @@ namespace shng::detail::bp {
                 return true;
             }
         }
+        // No register in the context accounts for the hit when a freeze armed or disarmed a
+        // slot on this thread while the exception was on its way: Dr0-Dr3 and Dr7 are then as
+        // the freeze wrote them, and Dr6 too, or still with the bit of a register that is no
+        // longer enabled. Then the address alone says whose it is. While an enabled register
+        // fired, or holds the address and did not, Dr6 is right about it: somebody else's hit,
+        // or none of the library's.
+        for (unsigned n = 0; n < k_slots; ++n) {
+            if ((ctx.Dr7 & enable_bits(n)) != 0 &&
+                ((ctx.Dr6 & (reg {1} << n)) != 0 || dr_of(ctx, n) == address)) {
+                return false;
+            }
+        }
+        for (unsigned n = 0; n < k_slots; ++n) {
+            if (is_ours(n, address)) {
+                return true;
+            }
+        }
         return false;
     }
 

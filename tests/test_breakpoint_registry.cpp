@@ -1008,7 +1008,7 @@ namespace {
     };
 } // namespace
 
-TEST_CASE("a debug register hit is the library's only in its own register at its address without BS",
+TEST_CASE("a debug register hit is the library's in its own register at its address without BS",
           "[breakpoint][hardware]") {
     const auto   address = reinterpret_cast<std::uintptr_t>(g_never_run.data());
     armed_record a {address};
@@ -1034,6 +1034,17 @@ TEST_CASE("a debug register hit is the library's only in its own register at its
     CONTEXT bare      = dr_context(n, address, hit);
     bare.ContextFlags = CONTEXT_CONTROL;
     CHECK_FALSE(bp::is_own_dr_hit(address, bare));
+
+    // A context a freeze rewrote between the hit and its dispatch: no register enabled, and Dr6
+    // cleared or still with the bit of the register that fired. The address decides.
+    CONTEXT rewritten {};
+    rewritten.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    CHECK(bp::is_own_dr_hit(address, rewritten));
+    rewritten.Dr6 = hit;
+    CHECK(bp::is_own_dr_hit(address, rewritten));
+    CHECK_FALSE(bp::is_own_dr_hit(address + 1, rewritten));
+    rewritten.Dr6 |= 0x4000U;
+    CHECK_FALSE(bp::is_own_dr_hit(address, rewritten));
 
     // Freed, the register's address is still the library's.
     a.disarm();
