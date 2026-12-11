@@ -4,6 +4,7 @@
 
 #include <array>
 #include <expected>
+#include <format>
 #include <span>
 #include <vector>
 
@@ -20,6 +21,8 @@
 #include <shng/policy/alloc.hpp>
 #include <shng/policy/default_policies.hpp>
 #include <shng/policy/observer.hpp>
+
+#include "support/describe.hpp"
 
 namespace {
     using namespace shng;
@@ -234,6 +237,8 @@ TEST_CASE("eat hook changes GetProcAddress result", "[pe][eat]") {
 
     recording_observer::clear();
     auto h = eat_hook<export_fn, observed>::create(dll, "shng_test_export", &hooked_export);
+    INFO(std::format("module {:#x}", dll));
+    INFO(test::describe(h));
     REQUIRE(h.has_value());
     CHECK(h->slot() == entry_address);
     const std::uintptr_t now = proc(dll, "shng_test_export");
@@ -291,6 +296,8 @@ TEST_CASE("eat thunk is freed only if it was never published", "[pe][eat]") {
                                                             "shng_test_export",
                                                             &hooked_export,
                                                             options {.start_disabled = true});
+    INFO(std::format("module {:#x}", dll));
+    INFO(test::describe(unpublished));
     REQUIRE(unpublished.has_value());
     CHECK(proc(dll, "shng_test_export") == before);
     unpublished->reset();

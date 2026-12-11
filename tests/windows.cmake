@@ -4,6 +4,7 @@ target_sources(safetyhook-ng.tests PRIVATE
     test_pe_hooks_windows.cpp
     test_memory_policy_windows.cpp
     support/code_buffer.cpp
+    support/describe.cpp
 )
 target_sources(safetyhook-ng.tests PRIVATE test_threads_windows.cpp)
 # Only the x86 and x64 win_trap has a vectored handler to remove, so only there does

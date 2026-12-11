@@ -1,6 +1,7 @@
 # Tests and GOT test libraries shared by the ELF systems, Linux and FreeBSD.
 target_sources(safetyhook-ng.tests PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/support/code_buffer.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/support/describe.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/test_got_hook_elf.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/test_os.cpp"
 )
