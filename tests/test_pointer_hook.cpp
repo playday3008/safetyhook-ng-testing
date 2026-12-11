@@ -338,7 +338,10 @@ TEST_CASE("slot_cas32 swaps one 4-byte word", "[pointer]") {
     auto restore = [](const memory::restore_token &token) -> void {
         default_policies::memory::restore(token);
     };
-    const detail::slot_io io {.protect = protect, .restore = restore, .lock_timeout_ms = 1000};
+    const detail::slot_io io {.protect           = protect,
+                              .restore           = restore,
+                              .lock_timeout_ms   = 1000,
+                              .freeze_timeout_ms = 1000};
 
     // Word 1 is 4-byte aligned but, on x64, not pointer aligned.
     alignas(8) std::uint32_t words[3] {0x11111111U, 0x22222222U, 0x33333333U};
@@ -358,7 +361,8 @@ TEST_CASE("slot_cas32 swaps one 4-byte word", "[pointer]") {
 
     // Bytes 2..5 of the run hold 0x3333AABB, so a misaligned compare against 0 misses.
     auto misaligned = detail::slot_cas32(slot + 2, 0U, 1U, io);
-#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64) || \
+    (defined(SHNG_OS_WINDOWS) && defined(SHNG_ARCH_ARM64))
     REQUIRE(misaligned.has_value());
     CHECK_FALSE(*misaligned);
 #else
@@ -369,7 +373,8 @@ TEST_CASE("slot_cas32 swaps one 4-byte word", "[pointer]") {
     CHECK(words[2] == 0x33333333U);
 }
 
-#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64) || \
+    (defined(SHNG_OS_WINDOWS) && defined(SHNG_ARCH_ARM64))
 // Catch2's assertion macros count as branches.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_CASE("slot_load and slot_cas32 take a misaligned word on a read-only page", "[pointer]") {
@@ -381,7 +386,10 @@ TEST_CASE("slot_load and slot_cas32 take a misaligned word on a read-only page",
     auto restore = [](const memory::restore_token &token) -> void {
         default_policies::memory::restore(token);
     };
-    const detail::slot_io io {.protect = protect, .restore = restore, .lock_timeout_ms = 1000};
+    const detail::slot_io io {.protect           = protect,
+                              .restore           = restore,
+                              .lock_timeout_ms   = 1000,
+                              .freeze_timeout_ms = 1000};
 
     const std::size_t page = os::info().page_size;
     auto              base = os::allocate(page, os::access::read | os::access::write);

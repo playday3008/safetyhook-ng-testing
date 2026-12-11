@@ -152,9 +152,10 @@ namespace shng {
                                 from,
                                 to,
                                 slot_io {
-                                    .protect         = protect,
-                                    .restore         = restore,
-                                    .lock_timeout_ms = s_.opts.lock_timeout_ms,
+                                    .protect           = protect,
+                                    .restore           = restore,
+                                    .lock_timeout_ms   = s_.opts.lock_timeout_ms,
+                                    .freeze_timeout_ms = s_.opts.freeze_timeout_ms,
                                 });
             }
 

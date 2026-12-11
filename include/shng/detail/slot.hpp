@@ -22,7 +22,7 @@ namespace shng::detail {
                                                           protect;
         function_ref<void(const memory::restore_token &)> restore;
         std::uint32_t                                     lock_timeout_ms;
-        std::uint32_t                                     freeze_timeout_ms = 1000;
+        std::uint32_t                                     freeze_timeout_ms;
     };
 
     /// Reads the `width`-byte word at `slot`, 4 or the size of a pointer, with an acquire load.
