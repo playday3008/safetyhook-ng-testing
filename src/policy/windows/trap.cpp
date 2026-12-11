@@ -19,6 +19,8 @@
 #include <shng/os.hpp>
 #include <shng/policy/threads.hpp>
 
+#include "os/windows/thread.hpp"
+
 namespace shng::detail {
     namespace {
         using protect_fn = auto (*)(std::uintptr_t, std::size_t, os::access)
@@ -401,10 +403,6 @@ namespace shng::detail {
             }
         }
 
-        auto has_exited(HANDLE h) -> bool {
-            return WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
-        }
-
         /// Threads the sweep holds suspended, in storage allocated before anything is trapped.
         class held_set {
           public:
@@ -448,7 +446,7 @@ namespace shng::detail {
         auto inspect(HANDLE h, const section &s, held_set &held, bool &kept) -> std::uint32_t {
             kept = false;
             if (SuspendThread(h) == static_cast<DWORD>(-1)) {
-                return has_exited(h) ? 0 : GetLastError();
+                return thread_ended(h) ? 0 : GetLastError();
             }
             CONTEXT ctx {};
             ctx.ContextFlags = CONTEXT_CONTROL;
@@ -456,7 +454,7 @@ namespace shng::detail {
             if (GetThreadContext(h, &ctx) == 0) {
                 const DWORD code = GetLastError();
                 ResumeThread(h);
-                return has_exited(h) ? 0 : code;
+                return thread_ended(h) ? 0 : code;
             }
             if (!is_from(s.maps, ip_of(ctx))) {
                 ResumeThread(h);
@@ -510,7 +508,7 @@ namespace shng::detail {
                     continue;
                 }
                 if (id == 0) {
-                    code = has_exited(next) ? 0 : GetLastError();
+                    code = thread_ended(next) ? 0 : GetLastError();
                     continue;
                 }
                 code = inspect(next, s, held, owned);

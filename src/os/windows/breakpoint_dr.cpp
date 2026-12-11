@@ -17,6 +17,7 @@
 #include <shng/options.hpp>
 #include <shng/policy/threads.hpp>
 
+#include "os/windows/thread.hpp"
 #include "policy/windows/suspend_all.hpp"
 
 namespace shng::detail::bp {
@@ -150,10 +151,6 @@ namespace shng::detail::bp {
             return std::nullopt;
         }
 
-        auto has_exited(HANDLE thread) -> bool {
-            return WaitForSingleObject(thread, 0) == WAIT_OBJECT_0;
-        }
-
         enum class written : std::uint8_t { done, gone, failed };
 
         /// Writes slot `n` of suspended thread `t` for `address` (0 clears it), starting from
@@ -169,13 +166,13 @@ namespace shng::detail::bp {
             put(ctx, n, address);
             if (SetThreadContext(t.handle, &ctx) == 0) {
                 os_code = GetLastError();
-                return has_exited(t.handle) ? written::gone : written::failed;
+                return thread_ended(t.handle) ? written::gone : written::failed;
             }
             CONTEXT back {};
             back.ContextFlags = CONTEXT_DEBUG_REGISTERS;
             if (GetThreadContext(t.handle, &back) == 0) {
                 os_code = GetLastError();
-                return has_exited(t.handle) ? written::gone : written::failed;
+                return thread_ended(t.handle) ? written::gone : written::failed;
             }
             const bool stuck = address != 0 ? armed_for(back, n, address)
                                             : (back.Dr7 & enable_bits(n)) == 0;

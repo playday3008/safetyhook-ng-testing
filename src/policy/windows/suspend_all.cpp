@@ -15,6 +15,8 @@
 #include <shng/os.hpp>
 #include <shng/policy/threads.hpp>
 
+#include "os/windows/thread.hpp"
+
 namespace shng::detail {
     namespace {
         using nt_status = LONG;
@@ -87,10 +89,6 @@ namespace shng::detail {
 #endif
         }
 
-        auto has_exited(HANDLE h) -> bool {
-            return WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
-        }
-
         enum class outcome : std::uint8_t { kept, skipped, failed };
 
         /// Threads this call suspended, with their contexts, in storage allocated while nothing
@@ -139,15 +137,15 @@ namespace shng::detail {
                 return false;
             }
 
-            /// Suspends `h` and keeps it on success. A thread that has already exited is
-            /// skipped; any other failure is reported. On anything but `kept` the caller still
-            /// owns `h`.
+            /// Suspends `h` and keeps it on success. A thread that has exited or is
+            /// terminating is skipped; any other failure is reported. On anything but `kept` the
+            /// caller still owns `h`.
             auto suspend(HANDLE h, DWORD id) -> outcome {
                 if (heap_ != nullptr && !heap_locked_) {
                     heap_locked_ = HeapLock(heap_) != 0;
                 }
                 if (SuspendThread(h) == static_cast<DWORD>(-1)) {
-                    return has_exited(h) ? outcome::skipped : outcome::failed;
+                    return thread_ended(h) ? outcome::skipped : outcome::failed;
                 }
                 entry &e = items_[count_++];
                 e.handle = h;
@@ -244,7 +242,7 @@ namespace shng::detail {
                 cur            = next;
                 const DWORD id = GetThreadId(next);
                 if (id == 0) {
-                    if (!has_exited(next)) {
+                    if (!thread_ended(next)) {
                         fail(r, GetLastError());
                     }
                     continue;
@@ -303,7 +301,7 @@ namespace shng::detail {
                     continue;
                 }
                 const DWORD code = GetLastError();
-                if (!has_exited(t.handle)) {
+                if (!thread_ended(t.handle)) {
                     return code == 0 ? ERROR_GEN_FAILURE : code;
                 }
                 t.live = false;
