@@ -641,17 +641,21 @@ namespace shng::detail::bp {
         /// for an unarmed hook, its trap_writes; each is even while nothing is being published
         /// and the trap is neither in memory nor about to be, and they tell apart every record
         /// that has been at the address (the hook's counters alone do not: a new hook's start
-        /// from zero). The thread records the address and the state when it is sent back; the
-        /// same thread faulting there again in the same state means the instruction itself
-        /// faulted, and it is passed on. While the state is changing, and for a thread with no
-        /// tracking entry, the trap is retried as before.
-        auto retry_stale(std::uintptr_t code, const found &first) -> bool {
+        /// from zero). `before` is publications() from before the lookup that found `first`:
+        /// the lookup describes a state only if no publication began or ended around it, as a
+        /// hook published meanwhile at the address may have been missed by it. The thread
+        /// records the address and the state when it is sent back; the same thread faulting
+        /// there again in the same state means the instruction itself faulted, and it is passed
+        /// on. While the state is changing, and for a thread with no tracking entry, the trap is
+        /// retried as before.
+        auto retry_stale(std::uintptr_t code, const found &first, std::uint32_t before) -> bool {
             const std::uint32_t published = publications();
             // A retired hook has no count of its own; an odd value stands for it, which no
             // even trap_writes equals.
             const std::uint32_t writes = first.state == lookup::retired ? ~std::uint32_t {0}
                                                                         : first.trap_writes;
-            if ((published & 1U) != 0 || (first.state != lookup::retired && (writes & 1U) != 0)) {
+            if (published != before || (published & 1U) != 0 ||
+                (first.state != lookup::retired && (writes & 1U) != 0)) {
                 return true;
             }
             thread_state *t = own_or_claim_state();
@@ -691,7 +695,7 @@ namespace shng::detail::bp {
             if (first.state == lookup::unknown) {
                 return {.what = verdict::pass};
             }
-            return {.what = retry_stale(code, first) ? verdict::resume : verdict::pass};
+            return {.what = retry_stale(code, first, before) ? verdict::resume : verdict::pass};
         }
         // A trap byte no armed hook owned at the first lookup. It may belong to a hook armed
         // since, which the second lookup finds, because a hook is armed before its trap is
