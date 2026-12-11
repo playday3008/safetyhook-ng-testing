@@ -8,6 +8,7 @@
 #include <chrono>
 #include <expected>
 #include <span>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -28,6 +29,7 @@
 #include <shng/policy/threads.hpp>
 
 #include "support/code_buffer.hpp"
+#include "support/describe.hpp"
 #include "support/sample_code.hpp"
 
 #ifdef SHNG_ARCH_X86
@@ -364,11 +366,13 @@ TEMPLATE_TEST_CASE("hooking a function other threads are spinning in",
 
     spin_workers workers {4, target, 43, 7};
     std::size_t  failures = 0;
+    std::string  last_failure;
     for (int i = 0; i < 200; ++i) {
         auto hook =
             inline_hook<int(), stolen_policies<TestType>>::create(target, &seven, k_stolen_options);
         if (!hook) {
             ++failures;
+            last_failure = test::describe(hook);
             continue;
         }
         hook->reset();
@@ -376,6 +380,7 @@ TEMPLATE_TEST_CASE("hooking a function other threads are spinning in",
     const auto calls = workers.calls();
     workers.stop();
 
+    INFO(last_failure);
     CHECK(failures == 0);
     CHECK(workers.bad() == 0);
     CHECK(calls > 0);

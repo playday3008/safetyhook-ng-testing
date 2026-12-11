@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <expected>
+#include <format>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -717,6 +718,9 @@ namespace {
         /// Dr0-Dr3 and Dr7 of the last single-step exception, as the handler was handed them.
         std::array<std::atomic<std::uintptr_t>, 4> last_dr {};
         std::atomic<std::uintptr_t>                last_dr7 {0};
+        /// The exception address of the last single-step exception.
+        std::atomic<std::uintptr_t> last_step_address {0};
+        std::atomic<std::uint32_t>  last_step_flags {0};
         /// While set, a single-step exception waits in the handler, with `held` set, until it
         /// is cleared again.
         std::atomic<bool> hold {false};
@@ -731,6 +735,9 @@ namespace {
                 const auto dr6 = static_cast<std::uint32_t>(ctx.Dr6);
                 single_steps.fetch_add(1);
                 last_dr6.store(dr6);
+                last_step_address.store(
+                    reinterpret_cast<std::uintptr_t>(ep->ExceptionRecord->ExceptionAddress));
+                last_step_flags.store(ctx.ContextFlags);
                 last_dr[0].store(ctx.Dr0);
                 last_dr[1].store(ctx.Dr1);
                 last_dr[2].store(ctx.Dr2);
@@ -4778,6 +4785,7 @@ TEST_CASE("a fourth hardware breakpoint enables while threads come and go",
     std::this_thread::sleep_for(std::chrono::milliseconds {2});
     for (int round = 0; round < 10; ++round) {
         auto fourth = hardware_hook(at(codes[3], k_add_at), &count_hit);
+        INFO(test::describe(fourth));
         CHECK(fourth.has_value());
         if (!fourth.has_value()) {
             CHECK(fourth.error().os_code == 0);
@@ -5597,6 +5605,16 @@ TEST_CASE("a toggled hardware hook's own trap never reaches a later handler",
     const int steps = previous::single_steps.load();
     toggle_under_load(breakpoint_kind::hardware, 50);
     CHECK(previous::calls.load() == calls);
+    INFO(std::format(
+        "last single step flags {:#x} at {:#x}, Dr6 {:#x}, Dr7 {:#x}, Dr0-3 {:#x} {:#x} {:#x} {:#x}",
+        previous::last_step_flags.load(),
+        previous::last_step_address.load(),
+        previous::last_dr6.load(),
+        previous::last_dr7.load(),
+        previous::last_dr[0].load(),
+        previous::last_dr[1].load(),
+        previous::last_dr[2].load(),
+        previous::last_dr[3].load()));
     CHECK(previous::single_steps.load() == steps);
 }
 #endif
