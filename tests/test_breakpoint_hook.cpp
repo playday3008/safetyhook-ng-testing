@@ -5359,15 +5359,21 @@ TEST_CASE("a thread inside a breakpoint callback while a hardware hook is enable
     REQUIRE(soft.has_value());
 
     std::atomic<int>  result {0};
+    std::atomic<bool> started {false};
     std::atomic<bool> start {false};
     std::thread       t {[&] {
+        started.store(true);
         while (!start.load()) {
             std::this_thread::yield();
         }
         static_cast<void>(entry<int_fn>(soft_code)(1));
         result.store(entry<int_fn>(code)(5));
     }};
-    // A hardware hook reaches a thread created after it at the next refresh.
+    // A hardware hook reaches a thread created after it at the next refresh, once the thread
+    // runs: one given the register before it starts can lose it.
+    while (!started.load()) {
+        std::this_thread::yield();
+    }
     REQUIRE(soft->refresh().has_value());
     start.store(true);
     while (!entered.load()) {
@@ -5384,13 +5390,18 @@ TEST_CASE("a thread inside a breakpoint callback while a hardware hook is enable
     entered.store(false);
     release.store(false);
     std::atomic<bool> go {false};
-    std::thread       u {[&] {
+    started.store(false);
+    std::thread u {[&] {
+        started.store(true);
         while (!go.load()) {
             std::this_thread::yield();
         }
         static_cast<void>(entry<int_fn>(soft_code)(1));
         result.store(entry<int_fn>(code)(7));
     }};
+    while (!started.load()) {
+        std::this_thread::yield();
+    }
     REQUIRE(soft->refresh().has_value());
     REQUIRE(h->refresh().has_value());
     go.store(true);
