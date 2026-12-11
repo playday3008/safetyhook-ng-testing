@@ -419,10 +419,13 @@ namespace shng {
     ///   within options::freeze_timeout_ms.
     ///
     /// Threads. Debug registers belong to a thread, and a new thread starts with none, so only
-    /// the threads that exist when the hook is enabled have it. refresh() arms the threads
-    /// created since; it fails as enabling does, leaving the threads that had it armed. A
-    /// thread also gets it when an exception whose context carries CONTEXT_DEBUG_REGISTERS, with
-    /// the register's slot not enabled there, reaches the library's handler (below).
+    /// the threads that exist when the hook is enabled have it. A thread created just before,
+    /// which has not started to run yet, may lose the register when it starts: on Windows 11 a
+    /// register set on a thread before it ran was gone once it had started in about one case
+    /// in thirteen. refresh() arms the threads created since, and those; it fails as enabling
+    /// does, leaving the threads that had it armed. A thread also gets it when an exception
+    /// whose context carries CONTEXT_DEBUG_REGISTERS, with the register's slot not enabled
+    /// there, reaches the library's handler (below).
     ///
     /// Hits. The handler takes an EXCEPTION_SINGLE_STEP whose Dr6 has the register's bit set
     /// (and not BS, a trap flag step) at the address the register holds. An enable or disable

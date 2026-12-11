@@ -4306,6 +4306,7 @@ namespace {
       public:
         explicit caller_thread(int_fn *fn)
             : thread_ {[this, fn] {
+                  started_.store(true);
                   for (int want = 1;; ++want) {
                       while (asked_.load() < want) {
                           if (stop_.load()) {
@@ -4316,7 +4317,11 @@ namespace {
                       result_.store(fn(want));
                       done_.store(want);
                   }
-              }} {}
+              }} {
+            while (!started_.load()) {
+                std::this_thread::yield();
+            }
+        }
         caller_thread(const caller_thread &)                     = delete;
         auto operator=(const caller_thread &) -> caller_thread & = delete;
         caller_thread(caller_thread &&)                          = delete;
@@ -4342,6 +4347,7 @@ namespace {
         std::atomic<int>  done_ {0};
         std::atomic<int>  result_ {0};
         std::atomic<bool> stop_ {false};
+        std::atomic<bool> started_ {false};
         std::thread       thread_;
     };
 } // namespace
