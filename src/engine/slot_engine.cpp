@@ -1,9 +1,11 @@
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include <atomic>
 #include <bit>
 #include <expected>
+#include <span>
 
 #ifdef _MSC_VER
 #    include <intrin.h>
@@ -15,9 +17,17 @@
 #include <shng/error.hpp>
 #include <shng/os.hpp>
 
+#if defined(SHNG_OS_WINDOWS) && defined(SHNG_ARCH_ARM64)
+#    include <shng/options.hpp>
+#    include <shng/policy/threads.hpp>
+
+#    include "policy/windows/suspend_all.hpp"
+#endif
+
 namespace shng::detail {
     namespace {
-#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64) || \
+    (defined(SHNG_OS_WINDOWS) && defined(SHNG_ARCH_ARM64))
         constexpr bool k_misaligned_word32 = true;
 #else
         constexpr bool k_misaligned_word32 = false;
@@ -142,6 +152,47 @@ namespace shng::detail {
         }
 #endif
 
+#if defined(SHNG_OS_WINDOWS) && defined(SHNG_ARCH_ARM64)
+        /// One unaligned load of a 4-byte word that is not 4-byte aligned. Windows runs user code
+        /// with unaligned access to normal memory allowed.
+        auto load32_misaligned(std::uintptr_t slot) -> std::uint32_t {
+            const auto value = static_cast<std::uint32_t>(
+                __iso_volatile_load32(reinterpret_cast<const volatile __int32 *>(slot)));
+            std::atomic_thread_fence(std::memory_order_acquire);
+            return value;
+        }
+
+        /// Compares and writes a 4-byte word that is not 4-byte aligned with every other thread
+        /// of the process suspended. A thread stops between instructions, so one that reads the
+        /// word with one load sees it either before or after.
+        auto cas32_misaligned(std::uintptr_t slot,
+                              std::uint32_t  expected,
+                              std::uint32_t  desired,
+                              const slot_io &io) -> std::expected<bool, error> {
+            options o;
+            o.lock_timeout_ms   = io.lock_timeout_ms;
+            o.freeze_timeout_ms = io.freeze_timeout_ms;
+            bool       swapped  = false;
+            const auto frozen   = win_suspend_all_visit(
+                CONTEXT_CONTROL,
+                [&](std::span<frozen_thread> /*threads*/) -> std::expected<void, error> {
+                    std::uint32_t now = 0;
+                    std::memcpy(&now, reinterpret_cast<const void *>(slot), sizeof(now));
+                    if (now == expected) {
+                        std::memcpy(reinterpret_cast<void *>(slot), &desired, sizeof(desired));
+                        swapped = true;
+                    }
+                    return {};
+                },
+                o,
+                threads::enumerator::nt_get_next_thread);
+            if (!frozen) {
+                return std::unexpected {frozen.error()};
+            }
+            return swapped;
+        }
+#endif
+
         /// `AnyAlignment` is set only for 4-byte words; pointer slots always need natural
         /// alignment, including on x86 where they are 4 bytes too.
         template<class T, bool AnyAlignment>
@@ -170,7 +221,7 @@ namespace shng::detail {
             if (!token) {
                 return std::unexpected {token.error()};
             }
-            bool swapped = false;
+            std::expected<bool, error> swapped = false;
             if (aligned) {
                 swapped = std::atomic_ref<T> {*reinterpret_cast<T *>(slot)}.compare_exchange_strong(
                     expected,
@@ -182,6 +233,11 @@ namespace shng::detail {
                 swapped = cas32_misaligned(slot,
                                            static_cast<std::uint32_t>(expected),
                                            static_cast<std::uint32_t>(desired));
+#elif defined(SHNG_OS_WINDOWS) && defined(SHNG_ARCH_ARM64)
+                swapped = cas32_misaligned(slot,
+                                           static_cast<std::uint32_t>(expected),
+                                           static_cast<std::uint32_t>(desired),
+                                           io);
 #endif
             }
             io.restore(*token);
@@ -206,7 +262,8 @@ namespace shng::detail {
             return make_error(errc::invalid_argument, slot);
         }
         if (width == sizeof(std::uint32_t)) {
-#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64) || \
+    (defined(SHNG_OS_WINDOWS) && defined(SHNG_ARCH_ARM64))
             if (!aligned) {
                 return load32_misaligned(slot);
             }

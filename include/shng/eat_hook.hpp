@@ -259,9 +259,10 @@ namespace shng {
                 return slot_cas32(s_.slot,
                                   from,
                                   to,
-                                  slot_io {.protect         = protect,
-                                           .restore         = restore,
-                                           .lock_timeout_ms = s_.opts.lock_timeout_ms});
+                                  slot_io {.protect           = protect,
+                                           .restore           = restore,
+                                           .lock_timeout_ms   = s_.opts.lock_timeout_ms,
+                                           .freeze_timeout_ms = s_.opts.freeze_timeout_ms});
             }
 
             state s_ {};
@@ -289,12 +290,14 @@ namespace shng {
     /// creation. Disabling writes the old RVA back only if the entry still holds this hook's
     /// RVA, so an entry something else replaced since is left alone.
     ///
-    /// Threading: no thread is frozen. The entry is written with slot_cas32 between
-    /// P::memory::protect and P::memory::restore, under the process-wide freeze lock bounded by
-    /// options::lock_timeout_ms, so a concurrent lookup sees either the old or the new RVA, and
-    /// the page's protection is the same afterwards as before even while other hooks write to
-    /// the same page; lld-link can
-    /// leave the table unaligned, which slot_cas32 handles. The thunk's target is swapped with
+    /// Threading: no thread is frozen, except below. The entry is written with slot_cas32
+    /// between P::memory::protect and P::memory::restore, under the process-wide freeze lock
+    /// bounded by options::lock_timeout_ms, so a concurrent lookup sees either the old or the
+    /// new RVA, and the page's protection is the same afterwards as before even while other
+    /// hooks write to the same page. lld-link can leave the table unaligned: x86 and x64 swap
+    /// such an entry atomically, and Windows ARM64, which cannot, writes it with every other
+    /// thread suspended for at most options::freeze_timeout_ms, failing with
+    /// errc::thread_freeze_failed if they cannot be. The thunk's target is swapped with
     /// one aligned atomic store, so a thread running the thunk jumps to either the old or the
     /// new target. The observer sees patch_kind::export_slot with the old and new
     /// RVA bytes. A hook object itself is not thread-safe.
@@ -310,7 +313,8 @@ namespace shng {
         /// `o.start_disabled`, the hook is then enabled. Fails with errc::invalid_argument for a
         /// null module or destination, an invalid image, a missing or forwarded export; with the
         /// allocator's error if no thunk fits within 4 GiB above the module; with
-        /// errc::thread_freeze_failed if the freeze lock is not free within `o.lock_timeout_ms`;
+        /// errc::thread_freeze_failed if the freeze lock is not free within `o.lock_timeout_ms`, or
+        /// on Windows ARM64 if the threads cannot be suspended to write a misaligned entry;
         /// and with the memory policy's error if the export table's page cannot be made writable. A
         /// failed create leaves the entry unchanged and nothing allocated.
         [[nodiscard]] static auto create(std::uintptr_t   module,
