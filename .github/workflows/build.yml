@@ -208,3 +208,11 @@ jobs:
             pkg install -y ${{ matrix.packages }}
             mount | grep -q ' on /proc ' || mount -t procfs proc /proc
           run: sh tools/freebsd-guest-test.sh ${{ matrix.arch }}
+
+      - name: Upload the aarch64 VM serial log
+        if: failure() && matrix.arch == 'armv7'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freebsd-armv7-serial
+          path: ~/.cache/safetyhook-ng/freebsd/aarch64/serial.log
+          if-no-files-found: ignore

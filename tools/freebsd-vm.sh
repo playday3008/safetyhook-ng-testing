@@ -71,7 +71,8 @@ case $arch in
         port=2223
         # TCG is several times slower, and the first boot installs packages.
         boot_timeout=3600
-        qemu=(qemu-system-aarch64 -M virt -cpu max -smp 4 -m 4G
+        # cortex-a72 lacks FEAT_LPA2, which hangs edk2 2025.11, and keeps AArch32 at EL0 for freebsd32.
+        qemu=(qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 4 -m 4G
             -bios /usr/share/edk2/aarch64/QEMU_EFI.fd)
         ;;
     riscv64)
