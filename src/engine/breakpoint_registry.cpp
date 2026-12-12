@@ -687,11 +687,18 @@ namespace shng::detail::bp {
             return {.what = verdict::pass};
         }
 #    endif
+#    if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+        if (is_two_byte_int3_at(trap_address)) {
+            // Reported as a trap at its second byte, which may be where a hook's trap was: not
+            // a stale one, which would be resumed in the middle of the instruction.
+            return {.what = verdict::pass};
+        }
+#    endif
         if (!is_trap(trap_address)) {
             // Never a hook's address: some other trap that only looks like a breakpoint from
-            // what the OS reports (x86: the two-byte `INT 3`). Otherwise stale: the hook was
-            // disabled or removed after this thread trapped, and the instruction is back; it
-            // runs again, unless it is what faulted.
+            // what the OS reports. Otherwise stale: the hook was disabled or removed after this
+            // thread trapped, and the instruction is back; it runs again, unless it is what
+            // faulted.
             if (first.state == lookup::unknown) {
                 return {.what = verdict::pass};
             }

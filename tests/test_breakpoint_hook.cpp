@@ -2916,6 +2916,21 @@ TEST_CASE("a two-byte int 3 reaches the previous handler", "[breakpoint]") {
     CHECK(previous::calls.load() == before + 1);
     CHECK(g_hits == 0);
 }
+
+TEST_CASE("a two-byte int 3 where a hook's trap was reaches the previous handler", "[breakpoint]") {
+    REQUIRE(previous::installed);
+    auto foreign = test::make_code(k_two_byte_trap);
+    REQUIRE(foreign.address() != 0);
+    // A hook on its second byte, gone again: the address the system reports for the two-byte
+    // int 3 is the one a stale trap of that hook would have.
+    {
+        auto h = breakpoint_hook<none_policies>::create(at(foreign, 1), &count_hit);
+        REQUIRE(h.has_value());
+    }
+    const int before = previous::calls.load();
+    CHECK(entry<void_fn>(foreign)() == 7);
+    CHECK(previous::calls.load() == before + 1);
+}
 #endif
 
 #ifndef SHNG_OS_WINDOWS

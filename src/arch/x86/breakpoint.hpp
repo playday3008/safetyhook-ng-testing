@@ -11,6 +11,9 @@
 namespace shng::detail::x86 {
     /// `INT3`.
     inline constexpr std::uint8_t k_trap_opcode = 0xCC;
+    /// `INT imm8`, and the immediate that makes it the two-byte `INT 3`.
+    inline constexpr std::uint8_t k_int_n_opcode = 0xCD;
+    inline constexpr std::uint8_t k_int_n_imm3   = 0x03;
 
     auto analyze_breakpoint(std::uintptr_t target) -> std::expected<breakpoint_analysis, error>;
 

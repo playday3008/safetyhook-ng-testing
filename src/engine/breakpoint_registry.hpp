@@ -138,6 +138,14 @@ namespace shng::detail::bp {
     /// any UDF, decoded in the state bit 0 of `address` names).
     auto is_trap(std::uintptr_t address) -> bool;
 
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+    /// Whether the trap the system reports at `address` is a two-byte `INT 3` (CD 03) that is in
+    /// memory now, whose `03` is at `address`: the system reports it as it reports an `INT3` at
+    /// `address`. Looked for only within the 4 KiB page of `address`, which is mapped; one that
+    /// starts on the page before is not seen.
+    auto is_two_byte_int3_at(std::uintptr_t address) -> bool;
+#endif
+
 #ifdef SHNG_DETAIL_BP_RETURN_TRAPS
     /// Where a thread that took a trap at `trap` continues if that is a slot's return or
     /// branch trap, else 0.

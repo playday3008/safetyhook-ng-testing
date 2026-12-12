@@ -222,6 +222,18 @@ namespace shng::detail::bp {
 #endif
     }
 
+#if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+    auto is_two_byte_int3_at(std::uintptr_t address) -> bool {
+        constexpr std::uintptr_t k_min_page = 0x1000;
+        if ((address & (k_min_page - 1)) == 0) {
+            return false;
+        }
+        const auto *at = reinterpret_cast<const std::uint8_t *>(address);
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+        return at[0] == x86::k_int_n_imm3 && at[-1] == x86::k_int_n_opcode;
+    }
+#endif
+
 #if defined(SHNG_DETAIL_BP_RETURN_TRAPS) && defined(SHNG_ARCH_RV64)
     auto return_literal(std::uintptr_t address) -> std::uintptr_t {
         // A return trap is 16-aligned, so its 16 bytes lie in the page of the EBREAK; any
