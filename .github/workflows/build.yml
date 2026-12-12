@@ -61,24 +61,26 @@ jobs:
     name: ${{ matrix.preset }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ (matrix.cross || matrix.bootlin) && 240 || 120 }}
+    env:
+      SHNG_TEST_REQUIRE_HARDWARE: ${{ matrix.hardware && '1' || '' }}
     strategy:
       fail-fast: false
       matrix:
         # Each job builds and tests the static, shared and module forms of one compiler on one
         # target that `variants` lists, in Debug and Release.
         include:
-          - { preset: linux-x86-gcc,          variants: static shared module, runner: ubuntu-26.04, toolchain: gcc, multilib: true, exports: true }
-          - { preset: linux-x86-clang,        variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, multilib: true, exports: true }
-          - { preset: linux-x86-musl-gcc,     variants: static shared module, runner: ubuntu-26.04, container: musl }
-          - { preset: linux-x86-musl-clang,   variants: static shared module, runner: ubuntu-26.04, container: musl }
-          - { preset: linux-x64-gcc,          variants: static shared module, runner: ubuntu-26.04, toolchain: gcc, lib_only: true, exports: true }
-          - { preset: linux-x64-clang,        variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, lib_only: true, exports: true }
-          - { preset: linux-x64-musl-gcc,     variants: static shared module, runner: ubuntu-26.04, container: musl }
-          - { preset: linux-x64-musl-clang,   variants: static shared module, runner: ubuntu-26.04, container: musl }
-          - { preset: linux-arm64-gcc,        variants: static shared module, runner: ubuntu-26.04-arm, toolchain: gcc, lib_only: true, exports: true }
-          - { preset: linux-arm64-clang,      variants: static shared module, runner: ubuntu-26.04-arm, toolchain: llvm, lib_only: true, exports: true }
-          - { preset: linux-arm64-musl-gcc,   variants: static shared module, runner: ubuntu-26.04-arm, container: arm64 }
-          - { preset: linux-arm64-musl-clang, variants: static shared module, runner: ubuntu-26.04-arm, container: arm64 }
+          - { preset: linux-x86-gcc,          variants: static shared module, runner: ubuntu-26.04, toolchain: gcc, multilib: true, exports: true, hardware: true }
+          - { preset: linux-x86-clang,        variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, multilib: true, exports: true, hardware: true }
+          - { preset: linux-x86-musl-gcc,     variants: static shared module, runner: ubuntu-26.04, container: musl, hardware: true }
+          - { preset: linux-x86-musl-clang,   variants: static shared module, runner: ubuntu-26.04, container: musl, hardware: true }
+          - { preset: linux-x64-gcc,          variants: static shared module, runner: ubuntu-26.04, toolchain: gcc, lib_only: true, exports: true, hardware: true }
+          - { preset: linux-x64-clang,        variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, lib_only: true, exports: true, hardware: true }
+          - { preset: linux-x64-musl-gcc,     variants: static shared module, runner: ubuntu-26.04, container: musl, hardware: true }
+          - { preset: linux-x64-musl-clang,   variants: static shared module, runner: ubuntu-26.04, container: musl, hardware: true }
+          - { preset: linux-arm64-gcc,        variants: static shared module, runner: ubuntu-26.04-arm, toolchain: gcc, lib_only: true, exports: true, hardware: true }
+          - { preset: linux-arm64-clang,      variants: static shared module, runner: ubuntu-26.04-arm, toolchain: llvm, lib_only: true, exports: true, hardware: true }
+          - { preset: linux-arm64-musl-gcc,   variants: static shared module, runner: ubuntu-26.04-arm, container: arm64, hardware: true }
+          - { preset: linux-arm64-musl-clang, variants: static shared module, runner: ubuntu-26.04-arm, container: arm64, hardware: true }
           - { preset: linux-rv64-gcc,         variants: static shared module, runner: ubuntu-26.04, cross: riscv64-linux-gnu }
           - { preset: linux-rv64-clang,       variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, cross: riscv64-linux-gnu }
           - { preset: linux-rv64-musl-gcc,    variants: static shared module, runner: ubuntu-26.04, bootlin: riscv64-lp64d }
@@ -87,10 +89,10 @@ jobs:
           - { preset: linux-arm32-clang,      variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, cross: arm-linux-gnueabihf }
           - { preset: linux-arm32-musl-gcc,   variants: static shared module, runner: ubuntu-26.04, bootlin: armv7-eabihf }
           - { preset: linux-arm32-musl-clang, variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, bootlin: armv7-eabihf }
-          - { preset: windows-x86-clang-cl,   variants: static shared,        runner: windows-2025-vs2026 }
-          - { preset: windows-x86-msvc,       variants: static shared module, runner: windows-2025-vs2026 }
-          - { preset: windows-x64-clang-cl,   variants: static shared,        runner: windows-2025-vs2026 }
-          - { preset: windows-x64-msvc,       variants: static shared module, runner: windows-2025-vs2026 }
+          - { preset: windows-x86-clang-cl,   variants: static shared,        runner: windows-2025-vs2026, hardware: true }
+          - { preset: windows-x86-msvc,       variants: static shared module, runner: windows-2025-vs2026, hardware: true }
+          - { preset: windows-x64-clang-cl,   variants: static shared,        runner: windows-2025-vs2026, hardware: true }
+          - { preset: windows-x64-msvc,       variants: static shared module, runner: windows-2025-vs2026, hardware: true }
           - { preset: windows-arm64-clang-cl, variants: static shared,        runner: windows-11-vs2026-arm }
           - { preset: windows-arm64-msvc,     variants: static shared module, runner: windows-11-vs2026-arm }
     defaults:
@@ -98,6 +100,10 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Allow hardware breakpoints
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.perf_event_paranoid=2
 
       - uses: ./.github/actions/setup-llvm
         if: matrix.toolchain == 'llvm'

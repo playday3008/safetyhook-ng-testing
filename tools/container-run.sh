@@ -42,13 +42,18 @@ shng_container_run() {
     case $arch:$(uname -m) in
         arm64:aarch64) emulation=native ;;
     esac
+    if [[ -n ${SHNG_TEST_REQUIRE_HARDWARE+x} ]]; then
+        env+=(-e SHNG_TEST_REQUIRE_HARDWARE)
+    fi
     if [[ $emulation == qemu ]]; then
         env+=(-e SHNG_TEST_UNDER_QEMU=1)
     fi
 
     # keep-id maps the host user into the container, so build/ stays owned by them. The shared
     # SELinux label (:z) lets containers of several presets use the checkout at the same time.
-    exec podman run --rm "${platform[@]}" --userns=keep-id \
+    # CAP_PERFMON lets the default seccomp profile pass perf_event_open, which hardware
+    # breakpoints use.
+    exec podman run --rm "${platform[@]}" --userns=keep-id --cap-add=CAP_PERFMON \
         -v "$repo":/src:z -w /src "${env[@]}" \
         "$image" \
         bash -euo pipefail -c '

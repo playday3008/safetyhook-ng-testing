@@ -936,7 +936,8 @@ namespace {
     }
 
 #ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
-    /// Skips the running test unless this process can arm a hardware breakpoint. Linux refuses
+    /// Skips the running test unless this process can arm a hardware breakpoint, or fails it when
+    /// the environment variable SHNG_TEST_REQUIRE_HARDWARE is exactly "1". Linux refuses
     /// one with the errno of perf_event_open (a kernel before 5.13, perf_event_paranoid, a CPU
     /// or an emulator without perf execute breakpoints); Windows x86/x64 with the error of
     /// Get/SetThreadContext, or ERROR_NOT_SUPPORTED if the debug registers it set did not
@@ -954,11 +955,24 @@ namespace {
         REQUIRE(h.error().code == errc::not_supported);
         REQUIRE(h.error().os_code != 0);
 #    ifdef SHNG_OS_WINDOWS
+        char       required[2] = {};
+        const auto length      = GetEnvironmentVariableA("SHNG_TEST_REQUIRE_HARDWARE", required, 2);
+        const bool must_run    = length == 1 && required[0] == '1';
+        if (must_run) {
+            FAIL("the debug registers could not be set: error " << h.error().os_code);
+        }
         SKIP("the debug registers could not be set: error " << h.error().os_code);
 #    else
-        SKIP("perf_event_open refused the hardware breakpoint: errno "
-             << h.error().os_code << " (" << std::strerror(static_cast<int>(h.error().os_code))
-             << ")");
+        const char *required = std::getenv("SHNG_TEST_REQUIRE_HARDWARE");
+        const bool  must_run = required != nullptr && std::string_view(required) == "1";
+        const auto  refused =
+            std::format("perf_event_open refused the hardware breakpoint: errno {} ({})",
+                        h.error().os_code,
+                        std::strerror(static_cast<int>(h.error().os_code)));
+        if (must_run) {
+            FAIL(refused);
+        }
+        SKIP(refused);
 #    endif
     }
 #endif
@@ -2774,9 +2788,9 @@ TEST_CASE("reset from a hardware callback with default policies while another th
           "[breakpoint][hardware]") {
     require_hardware();
 #    ifdef SHNG_OS_WINDOWS
-    // The freeze in disable() meets the other thread inside Wine's handling of a hit, where it
-    // never answers Get/SetThreadContext: the documented Wine hang.
-    SKIP("a hardware disable while another thread hits the hook hangs under Wine");
+    // The freeze in disable() hangs when the other thread is hitting the hook: under Wine it
+    // never answers Get/SetThreadContext, and native Windows hangs too.
+    SKIP("a hardware disable while another thread hits the hook hangs on Windows");
 #    else
     reset_from_callback_while_another_runs(breakpoint_kind::hardware);
 #    endif
