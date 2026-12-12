@@ -26,6 +26,11 @@ set(_shng_target riscv64-unknown-freebsd15.1)
 set(CMAKE_C_COMPILER_TARGET   ${_shng_target})
 set(CMAKE_CXX_COMPILER_TARGET ${_shng_target})
 set(CMAKE_ASM_COMPILER_TARGET ${_shng_target})
+# clang's default for a riscv64 triple can be newer than the RV64GC the FreeBSD guest's CPU
+# implements.
+set(CMAKE_C_FLAGS_INIT   "-march=rv64gc -mabi=lp64d")
+set(CMAKE_CXX_FLAGS_INIT "-march=rv64gc -mabi=lp64d")
+set(CMAKE_ASM_FLAGS_INIT "-march=rv64gc -mabi=lp64d")
 # The FreeBSD driver would otherwise run the host's "ld", which cannot link for this target.
 set(CMAKE_EXE_LINKER_FLAGS_INIT    "-fuse-ld=lld")
 set(CMAKE_SHARED_LINKER_FLAGS_INIT "-fuse-ld=lld")

@@ -9,6 +9,8 @@
 #   SHNG_CROSS_GCC_ROOT   optional: the root of a self-contained GCC toolchain, such as one of
 #                         Bootlin's, with its sysroot in <root>/<triple>/sysroot
 #   SHNG_CROSS_GCC_FLAGS  optional: flags for that toolchain's GCC
+#   SHNG_CROSS_CLANG_FLAGS optional: flags for Clang with that toolchain, such as an -march
+#                         older than Clang's default for the triple
 # On a native host this does nothing. Elsewhere the build cross-compiles and runs under
 # qemu-user, against the sysroot of Debian's and Ubuntu's cross packages (g++-<version>-<triple>),
 # /usr/<triple>, or that of the toolchain in SHNG_CROSS_GCC_ROOT.
@@ -30,8 +32,10 @@ if(SHNG_CROSS_GCC_ROOT)
     file(GLOB shng_gcc_install_dir LIST_DIRECTORIES true
         ${SHNG_CROSS_GCC_ROOT}/lib/gcc/${SHNG_CROSS_TRIPLE}/*)
     if(CMAKE_C_COMPILER MATCHES "clang")
-        set(CMAKE_C_FLAGS_INIT "--gcc-install-dir=${shng_gcc_install_dir}")
-        set(CMAKE_CXX_FLAGS_INIT "--gcc-install-dir=${shng_gcc_install_dir}")
+        set(shng_clang_flags "--gcc-install-dir=${shng_gcc_install_dir} ${SHNG_CROSS_CLANG_FLAGS}")
+        set(CMAKE_C_FLAGS_INIT "${shng_clang_flags}")
+        set(CMAKE_CXX_FLAGS_INIT "${shng_clang_flags}")
+        set(CMAKE_ASM_FLAGS_INIT "${shng_clang_flags}")
     else()
         set(CMAKE_C_FLAGS_INIT "${SHNG_CROSS_GCC_FLAGS}")
         set(CMAKE_CXX_FLAGS_INIT "${SHNG_CROSS_GCC_FLAGS}")

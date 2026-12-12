@@ -12,7 +12,7 @@ CI builds with compiler versions that people on current mainstream distributions
 - `tools/cross.Containerfile` uses the same versions from Ubuntu (`g++-15-<triple>`, `clang-22`, `clang-tools-22`) and Ubuntu's `qemu-user`, with no `llvm.sh`.
 - GCC before 15.3 (Ubuntu 26.04 ships 15.2) ICEs in `nonnull_arg_p` when a translation unit that imports the module is built with `_FORTIFY_SOURCE` on, which Ubuntu's GCC enables by default. Fixed in 15.3 (verified with Fedora's 15.3.1 and 16.2.1). The module consumer test target gets `-U_FORTIFY_SOURCE` when the compiler is GCC older than 15.3, so the workaround leaves on its own when the floor moves. The README notes that importing the module with GCC before 15.3 needs fortify off. `_FORTIFY_SOURCE` cannot be split between the standard library and the project's code: it selects glibc's inline wrappers for a whole translation unit.
 - Documented floor: GCC 15, LLVM 22, MSVC as on VS 2026.
-- Unchanged: Windows jobs, FreeBSD (base system clang), the musl containers (Alpine's compilers), and ARM32 with its full CI.
+- Unchanged: Windows jobs, FreeBSD (base system clang, except that the riscv64 cross build pins `-march=rv64gc -mabi=lp64d` because Ubuntu's clang 22 defaults riscv64 triples to RVA23), the musl containers (Alpine's compilers), and ARM32 with its full CI.
 
 ## Approaches
 
