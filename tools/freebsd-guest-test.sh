@@ -16,38 +16,45 @@ slow='signal_stop freezes more threads than the kernel queues signals for'
 malloc='signal_stop no deadlock with malloc-hammering threads'
 
 amd64() {
+    status=0
     for preset in freebsd-x64-clang-debug freebsd-x64-clang-release freebsd-x86-clang-debug \
         freebsd-x86-clang-release freebsd-x64-clang-shared-debug freebsd-x64-clang-module-debug; do
         configure=${preset%-debug}
         configure=${configure%-release}
-        cmake --preset "$configure"
-        cmake --build --preset "$preset"
-        ctest --preset "$preset"
+        cmake --preset "$configure" || status=1
+        cmake --build --preset "$preset" || status=1
+        ctest --preset "$preset" || status=1
         if [ "$preset" = freebsd-x64-clang-shared-debug ]; then
-            tools/check-exports.sh build/"$configure"/lib/*/libsafetyhook-ng.so
+            tools/check-exports.sh build/"$configure"/lib/*/libsafetyhook-ng.so || status=1
         fi
     done
+    return "$status"
 }
 
 aarch64() {
+    status=0
     tests=build/freebsd-arm64-clang/tests
-    cmake --preset freebsd-arm64-clang
-    cmake --build --preset freebsd-arm64-clang-debug
-    ctest --preset freebsd-arm64-clang-debug -E "^threads\.freebsd\$|$slow"
-    "$tests/Debug/safetyhook-ng.tests" "[threads]~\"$slow\""
-    cmake --build --preset freebsd-arm64-clang-release
-    ctest --preset freebsd-arm64-clang-release -R 'memory|threads' -E "^threads\.freebsd\$|$slow"
-    "$tests/Release/safetyhook-ng.tests" "[threads]~\"$slow\""
+    cmake --preset freebsd-arm64-clang || status=1
+    cmake --build --preset freebsd-arm64-clang-debug || status=1
+    ctest --preset freebsd-arm64-clang-debug -E "^threads\.freebsd\$|$slow" || status=1
+    "$tests/Debug/safetyhook-ng.tests" "[threads]~\"$slow\"" || status=1
+    cmake --build --preset freebsd-arm64-clang-release || status=1
+    ctest --preset freebsd-arm64-clang-release -R 'memory|threads' -E "^threads\.freebsd\$|$slow" ||
+        status=1
+    "$tests/Release/safetyhook-ng.tests" "[threads]~\"$slow\"" || status=1
+    return "$status"
 }
 
 riscv64() {
+    status=0
     build=build/freebsd-rv64-clang
     ctest --test-dir "$build" -C Debug --output-on-failure --no-tests=error \
-        -E "^threads\.freebsd\$|$slow"
-    "$build/tests/Debug/safetyhook-ng.tests" "[threads]~\"$slow\""
+        -E "^threads\.freebsd\$|$slow" || status=1
+    "$build/tests/Debug/safetyhook-ng.tests" "[threads]~\"$slow\"" || status=1
     ctest --test-dir "$build" -C Release --output-on-failure --no-tests=error -R 'memory|threads' \
-        -E "^threads\.freebsd\$|$slow"
-    "$build/tests/Release/safetyhook-ng.tests" "[threads]~\"$slow\""
+        -E "^threads\.freebsd\$|$slow" || status=1
+    "$build/tests/Release/safetyhook-ng.tests" "[threads]~\"$slow\"" || status=1
+    return "$status"
 }
 
 # An arm64 kernel ends a 32-bit process with exit(0) when it refuses the signal context at
@@ -135,6 +142,44 @@ run_config() {
     fi
 }
 
+# run_examples <Debug|Release>: every example must exit 0 and end its output with a line "ok".
+run_examples() {
+    cfg=$1 dir=$PWD/build/freebsd-arm32-clang/examples
+    failed=
+    cmake -Dconfig="$cfg" -Ddir="$dir" -Dout=/tmp/aggregates.out.cmake -P /tmp/aggregates.cmake \
+        2>/tmp/aggregates.txt
+    if [ ! -s /tmp/aggregates.txt ]; then
+        echo "no examples listed for $cfg in $dir"
+        return 1
+    fi
+    set -f
+    while read -r line; do
+        [ -n "$line" ] || continue
+        IFS=$sep
+        # shellcheck disable=SC2086
+        set -- $line
+        unset IFS
+        name=$1 exe=$2
+        echo "== $cfg: $name"
+        r=0
+        out=$(timeout 600 "$exe" </dev/null 2>&1) || r=$?
+        if [ "$r" -eq 124 ]; then
+            printf '%s\n' "$out"
+            echo "$name: timed out after 600 s"
+            failed="$failed $name"
+        elif [ "$r" -ne 0 ] || [ "$(printf '%s\n' "$out" | tail -n 1)" != ok ]; then
+            printf '%s\n' "$out"
+            echo "$name: exit status $r, last line is not ok"
+            failed="$failed $name"
+        fi
+    done </tmp/aggregates.txt
+    set +f
+    if [ -n "$failed" ]; then
+        echo "examples failed in $cfg:$failed"
+        return 1
+    fi
+}
+
 armv7() {
     sysctl -n kern.supported_archs | grep -qw armv7
     test -x /libexec/ld-elf32.so.1
@@ -146,6 +191,8 @@ armv7() {
     run_config Debug '' "$not" || status=1
     run_config Release 'memory|threads' "\"*memory*\"$not,\"*threads*\"$not,[threads]$not" ||
         status=1
+    run_examples Debug || status=1
+    run_examples Release || status=1
     return "$status"
 }
 

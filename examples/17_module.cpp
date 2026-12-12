@@ -76,5 +76,6 @@ auto main() -> int {
         std::println(stderr, "expected 50 and 5");
         return 1;
     }
+    std::println("ok");
     return 0;
 }

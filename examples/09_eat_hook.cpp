@@ -114,5 +114,9 @@ auto main() -> int {
                "the old thunk forwards to the real one") &&
          ok;
 
-    return ok ? 0 : 1;
+    if (!ok) {
+        return 1;
+    }
+    std::println("ok");
+    return 0;
 }

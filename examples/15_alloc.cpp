@@ -256,6 +256,6 @@ auto main() -> int {
         std::println(stderr, "some allocation checks failed");
         return 1;
     }
-    std::println("all allocation checks passed");
+    std::println("ok");
     return 0;
 }

@@ -168,5 +168,6 @@ auto main() -> int {
     }
 
     std::println("every library allocation went through the counting heap");
+    std::println("ok");
     return 0;
 }

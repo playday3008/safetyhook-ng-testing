@@ -248,5 +248,9 @@ auto main() -> int {
     bool ok = plain_function();
     ok      = user_pointer() && ok;
     ok      = capturing_lambda() && ok;
-    return ok ? 0 : 1;
+    if (!ok) {
+        return 1;
+    }
+    std::println("ok");
+    return 0;
 }

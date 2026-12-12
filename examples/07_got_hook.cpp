@@ -108,5 +108,9 @@ auto main() -> int {
 
     // reset(), or destroying the hook, disables it for good.
     g_getpid.reset();
-    return ok ? 0 : 1;
+    if (!ok) {
+        return 1;
+    }
+    std::println("ok");
+    return 0;
 }

@@ -259,6 +259,6 @@ auto main() -> int {
         std::println("FAILED: the target was not restored");
         return 1;
     }
-    std::println("OK");
+    std::println("ok");
     return 0;
 }

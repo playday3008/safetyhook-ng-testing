@@ -1,8 +1,9 @@
-# Each example is a small program that checks its own result and exits non-zero on failure. It is
-# also a test, so every preset that runs the unit tests runs the examples on its OS and
-# architecture. The number in the file name is the suggested reading order; the target and test
-# names drop it (01_inline_hook.cpp builds safetyhook-ng.example.inline_hook, test
-# example.inline_hook).
+# Each example is a small program that checks its own result. It is also a test, so every preset
+# that runs the unit tests runs the examples on its OS and architecture. A run succeeds when the
+# program exits with status 0 and its last line on stdout is exactly "ok"; the FreeBSD armv7
+# runner checks the line, since an arm64 kernel can end a 32-bit process with status 0 early. The
+# number in the file name is the suggested reading order; the target and test names drop it
+# (01_inline_hook.cpp builds safetyhook-ng.example.inline_hook, test example.inline_hook).
 function(shng_add_example file)
     cmake_parse_arguments(PARSE_ARGV 1 ARG "MODULE" "" "")
     string(REGEX REPLACE "^[0-9]+_" "" name "${file}")

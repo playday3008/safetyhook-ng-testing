@@ -115,5 +115,9 @@ auto main() -> int {
                "Sleep is real again after reset") &&
          ok;
 
-    return ok ? 0 : 1;
+    if (!ok) {
+        return 1;
+    }
+    std::println("ok");
+    return 0;
 }

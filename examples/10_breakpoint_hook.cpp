@@ -284,5 +284,9 @@ auto main() -> int {
 #ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
     ok = hardware() && ok;
 #endif
-    return ok ? 0 : 1;
+    if (!ok) {
+        return 1;
+    }
+    std::println("ok");
+    return 0;
 }

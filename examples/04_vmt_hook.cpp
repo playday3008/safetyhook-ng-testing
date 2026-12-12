@@ -167,5 +167,9 @@ auto main() -> int {
     // Removes elite and frees the copy. Destroying vmt would do the same.
     vmt->reset();
 
-    return ok ? 0 : 1;
+    if (!ok) {
+        return 1;
+    }
+    std::println("ok");
+    return 0;
 }

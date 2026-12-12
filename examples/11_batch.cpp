@@ -260,6 +260,6 @@ auto main() -> int {
     g_add_hook.reset();
     g_triple_hook.reset();
     g_answer_hook.reset();
-    std::println("OK");
+    std::println("ok");
     return 0;
 }

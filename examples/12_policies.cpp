@@ -325,6 +325,6 @@ auto main() -> int {
         std::println(stderr, "some policy checks failed");
         return 1;
     }
-    std::println("all policy checks passed");
+    std::println("ok");
     return 0;
 }

@@ -255,6 +255,6 @@ auto main() -> int {
     if (patch_registry::dropped != 0) {
         return fail("the observer could not record every event");
     }
-    std::println("OK");
+    std::println("ok");
     return 0;
 }
