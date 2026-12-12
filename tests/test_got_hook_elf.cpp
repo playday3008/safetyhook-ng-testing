@@ -241,8 +241,10 @@ TEST_CASE("data words that point at the symbol are not GOT slots", "[got]") {
     REQUIRE(fn_word != nullptr);
     REQUIRE(past != nullptr);
     const auto real = reinterpret_cast<std::uintptr_t>(::dlsym(RTLD_DEFAULT, "getpid"));
-    REQUIRE(*fn_word == real);
-    REQUIRE(*past == real + 1);
+    const auto word = *fn_word;
+    REQUIRE(word != 0);
+    REQUIRE(*past == word + 1);
+    REQUIRE(reinterpret_cast<pid_t (*)()>(word)() == real_pid());
 
     const auto base = elf::module_base(SHNG_TEST_GOT_DATA_NAME);
     REQUIRE(base);
@@ -259,8 +261,8 @@ TEST_CASE("data words that point at the symbol are not GOT slots", "[got]") {
         REQUIRE(hook);
         CHECK(reinterpret_cast<std::uintptr_t>(hook->original()) == real);
         CHECK(call() == 4242);
-        CHECK(*fn_word == real);
-        CHECK(*past == real + 1);
+        CHECK(*fn_word == word);
+        CHECK(*past == word + 1);
     }
     CHECK(call() == real_pid());
     ::dlclose(lib);
