@@ -590,11 +590,17 @@ TEST_CASE("settle holds a probe signal from the freeze's range only while it wai
     }
     CHECK_FALSE(returned.load());
 
-    // A probe to a thread that marked nothing does nothing to it.
+    // A probe to a thread that marked nothing does nothing to it. The settle installs the
+    // probe's action before it publishes the signal, so the first probes may find none yet.
     while (bystander_tid.load() == 0) {
         std::this_thread::yield();
     }
-    CHECK(bp::send_exit_probe(bystander_tid.load()) == bp::probe_result::sent);
+    bp::probe_result probe = bp::send_exit_probe(bystander_tid.load());
+    while (probe == bp::probe_result::failed && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+        probe = bp::send_exit_probe(bystander_tid.load());
+    }
+    CHECK(probe == bp::probe_result::sent);
     const int seen = loops.load();
     while (loops.load() < seen + 3) {
         std::this_thread::yield();
