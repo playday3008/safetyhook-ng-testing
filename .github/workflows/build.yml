@@ -15,7 +15,7 @@ env:
   GCC_VERSION: '15'
 
 concurrency:
-  group: build-${{ github.ref }}
+  group: build-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -100,6 +100,29 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Describe the CPU
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        run: |
+          lscpu
+          if [ "${{ runner.arch }}" = ARM64 ]; then
+            cat > "$RUNNER_TEMP/ctr_el0.c" <<'EOF'
+          #include <stdint.h>
+          #include <stdio.h>
+
+          int main(void)
+          {
+              uint64_t v;
+              __asm__ volatile("mrs %0, ctr_el0" : "=r"(v));
+              printf("CTR_EL0=0x%016llx IDC=%u DIC=%u\n", (unsigned long long)v,
+                     (unsigned)((v >> 28) & 1), (unsigned)((v >> 29) & 1));
+              return 0;
+          }
+          EOF
+            cc -o "$RUNNER_TEMP/ctr_el0" "$RUNNER_TEMP/ctr_el0.c"
+            "$RUNNER_TEMP/ctr_el0"
+          fi
 
       - name: Allow hardware breakpoints
         if: runner.os == 'Linux'
@@ -208,6 +231,7 @@ jobs:
         with:
           release: ${{ matrix.release }}
           arch: ${{ matrix.vm }}
+          cpu: 4
           usesh: true
           copyback: false
           prepare: |
