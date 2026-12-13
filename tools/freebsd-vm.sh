@@ -552,7 +552,18 @@ wait_ready() {
         # which, not command -v: the guest's sh takes one name per command -v.
         check="test -f $provisioned_marker && which cmake ninja git python3 rsync"
     fi
-    until guest "$check" >/dev/null 2>&1; do
+    # rc removes the /firstboot sentinel at the end of the first boot and then reboots if a
+    # first-boot script asked for it (the images' first boot installs base updates and does).
+    # Ready means the boot is past that point and still the same boot a while later.
+    check="$check && test ! -e /firstboot && sysctl -n kern.boottime"
+    local boot again
+    while true; do
+        if boot=$(guest "$check" 2>/dev/null); then
+            sleep 20
+            if again=$(guest "$check" 2>/dev/null) && [[ $again == "$boot" ]]; then
+                return
+            fi
+        fi
         if ! vm_pid >/dev/null; then
             die "qemu exited; see $state/serial.log"
         fi
