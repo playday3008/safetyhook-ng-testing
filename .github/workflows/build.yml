@@ -177,7 +177,7 @@ jobs:
   freebsd:
     name: FreeBSD ${{ matrix.release }} ${{ matrix.arch }}
     runs-on: ubuntu-26.04
-    timeout-minutes: ${{ matrix.arch == 'amd64' && 45 || matrix.arch == 'armv7' && 300 || 180 }}
+    timeout-minutes: ${{ matrix.arch == 'amd64' && 75 || matrix.arch == 'armv7' && 300 || 180 }}
     strategy:
       fail-fast: false
       matrix:
