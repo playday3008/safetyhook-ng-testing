@@ -51,6 +51,7 @@
 #    include <dlfcn.h>
 #    include <linux/hw_breakpoint.h>
 #    include <linux/perf_event.h>
+#    include <sys/ioctl.h>
 #    include <sys/syscall.h>
 #endif
 #ifdef SHNG_OS_FREEBSD
@@ -794,9 +795,18 @@ namespace {
     /// The SIGTRAP action in place before the library installs its own, which every trap that
     /// is not a breakpoint hook's must reach. Installed before main so it precedes the first
     /// hook whatever order the tests run in.
+#    ifdef SHNG_OS_LINUX
+    /// TRAP_PERF, which neither musl nor glibc before 2.43 defines.
+    constexpr int k_trap_perf = 6;
+#    endif
+
     namespace previous {
         std::atomic<int> calls {0};
         std::atomic<int> last_code {0};
+#    ifdef SHNG_OS_LINUX
+        /// A perf watchpoint of a test's own whose SIGTRAP this handler is handed; -1 if none.
+        std::atomic<int> watchpoint_fd {-1};
+#    endif
         /// Where a test planted a trap that this handler removes when it is handed it, and
         /// the bytes it puts back (the first k_trap.size() of them); 0 if none.
         std::atomic<std::uintptr_t> planted_at {0};
@@ -868,6 +878,15 @@ namespace {
 
         void on_trap(int /*sig*/, siginfo_t *info, void *context) {
             last_code.store(info->si_code);
+#    ifdef SHNG_OS_LINUX
+            // On ARM a watchpoint reports before the access, and the kernel steps over it only
+            // up to the first instruction of this handler, so returning to the access with the
+            // watchpoint armed takes it again. Like any application with such a watchpoint,
+            // this disarms it; on x86 the access is done already.
+            if (const int fd = watchpoint_fd.load(); info->si_code == k_trap_perf && fd >= 0) {
+                ioctl(fd, PERF_EVENT_IOC_DISABLE, 0);
+            }
+#    endif
             auto      &ip = ip_of(*static_cast<ucontext_t *>(context));
             const auto at = static_cast<std::uintptr_t>(ip) - k_trap_ip_offset;
             if (const auto planted = planted_at.load(); planted != 0 && at == planted) {
@@ -4207,9 +4226,6 @@ namespace {
         return static_cast<int>(
             syscall(SYS_perf_event_open, &attr, tid, -1, -1, PERF_FLAG_FD_CLOEXEC));
     }
-
-    /// TRAP_PERF, which neither musl nor glibc before 2.43 defines.
-    constexpr int k_trap_perf = 6;
 #    endif
 } // namespace
 
@@ -5169,8 +5185,10 @@ TEST_CASE("a foreign perf SIGTRAP reaches the previous handler past a hardware h
                                        true,
                                        0x1234);
     REQUIRE(fd >= 0);
+    previous::watchpoint_fd.store(fd);
     const int before = previous::calls.load();
     watched          = 1;
+    previous::watchpoint_fd.store(-1);
     CHECK(previous::calls.load() == before + 1);
     CHECK(previous::last_code.load() == k_trap_perf);
     close(fd);
