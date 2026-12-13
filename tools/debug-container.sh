@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Runs one executable of a container preset (linux-arm64-*, linux-rv64-*, linux-arm32-*,
-# linux-x64-musl-*, linux-x86-musl-*) inside its Podman container under qemu-user with a gdbstub, for a debugger on
-# the host to attach to.
+# Runs one executable of a container preset (linux-x64-musl-*, linux-x86-musl-*) inside its
+# Podman container under qemu-user with a gdbstub, for a debugger on the host to attach to. The
+# foreign-architecture presets run in the guests of tools/linux-vm.sh instead.
 #
 #   tools/debug-container.sh <preset> <executable> [args...]
 #
@@ -19,7 +19,7 @@
 # The executable runs under the host's qemu-<arch>-static with -g, not through the binfmt
 # handler. QEMU_GDB would be inherited by every process the program starts and make each of them
 # wait on the same port; this way, a child (the tests re-run themselves for the death tests) runs
-# undebugged. The library's own traps reach the debugger as SIGTRAP (SIGILL on ARM32) and must be
+# undebugged. The library's own traps reach the debugger as SIGTRAP and must be
 # passed on without stopping; .vscode/launch.json has the lldb commands.
 set -euo pipefail
 
@@ -31,34 +31,8 @@ preset=$1 executable=$2
 shift 2
 port=${SHNG_GDB_PORT:-1234}
 
-platform=() sysroot=
+platform=()
 case $preset in
-    linux-arm64-musl-*)
-        platform=(--arch arm64) image=localhost/shng-arm64-musl-build qemu=qemu-aarch64-static
-        runner=arm64-container.sh
-        ;;
-    linux-arm64-*)
-        platform=(--arch amd64) image=localhost/shng-cross-build qemu=qemu-aarch64-static
-        sysroot=/usr/aarch64-linux-gnu runner=cross-container.sh
-        ;;
-    linux-rv64-musl-*)
-        platform=(--arch amd64) image=localhost/shng-cross-build qemu=qemu-riscv64-static
-        sysroot=/opt/riscv64-lp64d--musl/riscv64-buildroot-linux-musl/sysroot
-        runner=cross-container.sh
-        ;;
-    linux-rv64-*)
-        platform=(--arch amd64) image=localhost/shng-cross-build qemu=qemu-riscv64-static
-        sysroot=/usr/riscv64-linux-gnu runner=cross-container.sh
-        ;;
-    linux-arm32-musl-*)
-        platform=(--arch amd64) image=localhost/shng-cross-build qemu=qemu-arm-static
-        sysroot=/opt/armv7-eabihf--musl/arm-buildroot-linux-musleabihf/sysroot
-        runner=cross-container.sh
-        ;;
-    linux-arm32-*)
-        platform=(--arch amd64) image=localhost/shng-cross-build qemu=qemu-arm-static
-        sysroot=/usr/arm-linux-gnueabihf runner=cross-container.sh
-        ;;
     linux-x64-musl-*)
         platform=(--arch amd64) image=localhost/shng-musl-build qemu=qemu-x86_64-static
         runner=musl-container.sh
@@ -101,21 +75,20 @@ ln -sfn "../$preset/$executable" "$repo/build/debug-container/program"
 name=shng-debug-$port
 echo "debug-container: starting $preset/$executable, gdbstub on 127.0.0.1:$port"
 
-# Same mounts and environment as container-run.sh, plus the host's static qemu. A cross-built
-# program finds its dynamic loader, and so do the processes it starts, in the image's sysroot.
+# Same mounts and environment as container-run.sh, plus the host's static qemu.
 podman run --rm --replace --name "$name" "${platform[@]}" --userns=keep-id \
     -v "$repo":/src:z -v "$qemu_path":/usr/local/libexec/shng-qemu:ro -w /src \
-    -e SHNG_NO_COMPILE_DB_LINK=1 -e SHNG_TEST_UNDER_QEMU=1 ${sysroot:+-e QEMU_LD_PREFIX="$sysroot"} \
+    -e SHNG_NO_COMPILE_DB_LINK=1 \
     -p "127.0.0.1:$port:$port" \
     "$image" \
     bash -euo pipefail -c '
-        build_preset=$1 target=$2 port=$3 sysroot=$4 program=$5
-        shift 5
+        build_preset=$1 target=$2 port=$3 program=$4
+        shift 4
         cmake --build --preset "$build_preset" --target "$target"
         # A core dump of the guest lands next to the executable, not in the checkout root.
         cd "$(dirname "$program")"
-        exec /usr/local/libexec/shng-qemu ${sysroot:+-L "$sysroot"} -g "$port" "$program" "$@"
-    ' bash "$build_preset" "$target" "$port" "$sysroot" "/src/build/$preset/$executable" "$@" &
+        exec /usr/local/libexec/shng-qemu -g "$port" "$program" "$@"
+    ' bash "$build_preset" "$target" "$port" "/src/build/$preset/$executable" "$@" &
 podman_pid=$!
 trap 'podman rm -f -t 0 --ignore "$name" >/dev/null' INT TERM HUP
 

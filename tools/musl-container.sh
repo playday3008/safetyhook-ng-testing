@@ -12,8 +12,8 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/container-run.sh"
 
 case ${1-} in
-    linux-x64-musl-*) shng_container_run amd64 localhost/shng-musl-build musl.Containerfile native "$@" ;;
-    linux-x86-musl-*) shng_container_run 386 localhost/shng-x86-musl-build musl.Containerfile native "$@" ;;
+    linux-x64-musl-*) shng_container_run amd64 localhost/shng-musl-build musl.Containerfile test "$@" ;;
+    linux-x86-musl-*) shng_container_run 386 localhost/shng-x86-musl-build musl.Containerfile test "$@" ;;
     *)
         echo "$0 runs the linux-x64-musl-* and linux-x86-musl-* presets, not ${1-nothing}" >&2
         exit 2

@@ -62,7 +62,7 @@
             ]
         },
         {
-            // Builds and runs an executable of a linux-arm64/rv64/arm32/x64-musl preset in its
+            // Builds and runs an executable of a linux-x64-musl or linux-x86-musl preset in its
             // Podman container under qemu-user, then attaches over the gdbstub (see
             // tools/debug-container.sh). The preset must have been configured by its
             // tools/*-container.sh runner first. Each trap of the library is a round trip through

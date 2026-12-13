@@ -5,15 +5,14 @@
 #   SHNG_CROSS_TRIPLE     triple of the GNU cross toolchain, and the prefix of the GCC driver
 #                         the presets name
 #   SHNG_CROSS_CLANG      clang's --target for the same ABI
-#   SHNG_CROSS_QEMU       the qemu-user binary that runs the target's code
 #   SHNG_CROSS_GCC_ROOT   optional: the root of a self-contained GCC toolchain, such as one of
 #                         Bootlin's, with its sysroot in <root>/<triple>/sysroot
 #   SHNG_CROSS_GCC_FLAGS  optional: flags for that toolchain's GCC
 #   SHNG_CROSS_CLANG_FLAGS optional: flags for Clang with that toolchain, such as an -march
 #                         older than Clang's default for the triple
-# On a native host this does nothing. Elsewhere the build cross-compiles and runs under
-# qemu-user, against the sysroot of Debian's and Ubuntu's cross packages (g++-<version>-<triple>),
-# /usr/<triple>, or that of the toolchain in SHNG_CROSS_GCC_ROOT.
+# On a native host this does nothing. Elsewhere the build cross-compiles, against the sysroot of
+# Debian's and Ubuntu's cross packages (g++-<version>-<triple>), /usr/<triple>, or that of the
+# toolchain in SHNG_CROSS_GCC_ROOT; the tests run in a guest (tools/linux-vm.sh).
 if(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "${SHNG_CROSS_NATIVE}")
     return()
 endif()
@@ -49,12 +48,3 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
-
-# The processes a test starts run through binfmt_misc, which needs QEMU_LD_PREFIX as well to
-# find the target's dynamic loader. SHNG_TEST_UNDER_QEMU is read by the tests. qemu-user sizes
-# the guest stack from the host's RLIMIT_STACK and maps it right below the code the tests
-# allocate, so a 16 MiB limit, as on GitHub's runners, leaves no memory within Thumb's
-# +/-16 MiB of it; QEMU_STACK_SIZE pins Linux's default 8 MiB.
-set(CMAKE_CROSSCOMPILING_EMULATOR
-    env QEMU_LD_PREFIX=${shng_sysroot} QEMU_STACK_SIZE=8388608 SHNG_TEST_UNDER_QEMU=1
-        ${SHNG_CROSS_QEMU})
