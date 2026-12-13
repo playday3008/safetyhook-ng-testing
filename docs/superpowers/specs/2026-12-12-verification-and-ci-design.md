@@ -114,6 +114,8 @@ Findings from the review, by area. Findings marked plausible are fixed only once
 - pre-existing: the next publish erases a destroyed hook's tombstone once the registry is nearly full. Keep tombstones in their own small ring that publish does not clear.
 - pre-existing: the POSIX handler reads the trap address without checking it is readable. Read it fault-free (`process_vm_readv` on the own pid on Linux; an equivalent on FreeBSD) and pass on when unreadable.
 
+- observed in CI after step 1 (run 49105693295, each once, not yet reproduced): linux-x86-gcc, `reset_from_callback_while_another_runs` (test_breakpoint_hook.cpp:2792) saw a callback run after the hook had reset (`calls == after`: 3 == 2), the same family as the Windows hang and the Linux x64 failure below; windows-x86-clang-cl, "settle called between the handler and the landing fails at once" (test_breakpoint_registry.cpp:807) got `late == false`; FreeBSD riscv64 under TCG, "a return trap resumes from the thread's own entry, not the slot" (test_breakpoint_registry.cpp:1295) timed out in `wait_for(done)`. Reproduce each before deciding whether it is the library, the test or TCG speed.
+
 ### Windows debug registers and freezing
 
 - important: `foreign_use()` treats an enabled debug register holding 0 as foreign, so the 63d3dcf context keeps it and the slot stays blocked on that thread. Apply the same "enabled and nonzero and not ours" rule as `is_own_dr_hit`.
