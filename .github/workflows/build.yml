@@ -58,16 +58,23 @@ jobs:
             | xargs -r -P "$(nproc)" -n 1 clang-tidy -p "$dir" --warnings-as-errors='*'
 
   build:
-    name: ${{ matrix.preset }}
+    name: ${{ matrix.guest && format('{0} {1}', matrix.preset, matrix.variants) || matrix.preset }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ (matrix.cross || matrix.bootlin) && 240 || 120 }}
+    # A guest row runs its tests under TCG; an arm32-glibc row, the slowest, takes about 35 min on
+    # a fast host: a first boot that provisions the guest and two ctest runs.
+    timeout-minutes: ${{ matrix.guest && 180 || 120 }}
     env:
       SHNG_TEST_REQUIRE_HARDWARE: ${{ matrix.hardware && '1' || '' }}
+      SHNG_TEST_GUEST: ${{ matrix.guest }}
+      # The guests run under TCG.
+      SHNG_TEST_TIME_SCALE: ${{ matrix.guest && '4' || '' }}
     strategy:
       fail-fast: false
       matrix:
         # Each job builds and tests the static, shared and module forms of one compiler on one
-        # target that `variants` lists, in Debug and Release.
+        # target that `variants` lists, in Debug and Release. A `guest` row builds here and runs
+        # the tests in that tools/linux-vm.sh guest, booted once per job; under TCG, each form
+        # gets a job of its own.
         include:
           - { preset: linux-x86-gcc,          variants: static shared module, runner: ubuntu-26.04, toolchain: gcc, multilib: true, exports: true, hardware: true }
           - { preset: linux-x86-clang,        variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, multilib: true, exports: true, hardware: true }
@@ -81,14 +88,30 @@ jobs:
           - { preset: linux-arm64-clang,      variants: static shared module, runner: ubuntu-26.04-arm, toolchain: llvm, lib_only: true, exports: true, hardware: true }
           - { preset: linux-arm64-musl-gcc,   variants: static shared module, runner: ubuntu-26.04-arm, container: arm64, hardware: true }
           - { preset: linux-arm64-musl-clang, variants: static shared module, runner: ubuntu-26.04-arm, container: arm64, hardware: true }
-          - { preset: linux-rv64-gcc,         variants: static shared module, runner: ubuntu-26.04, bootlin: riscv64-lp64d, bootlin_libc: glibc }
-          - { preset: linux-rv64-clang,       variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, bootlin: riscv64-lp64d, bootlin_libc: glibc }
-          - { preset: linux-rv64-musl-gcc,    variants: static shared module, runner: ubuntu-26.04, bootlin: riscv64-lp64d }
-          - { preset: linux-rv64-musl-clang,  variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, bootlin: riscv64-lp64d }
-          - { preset: linux-arm32-gcc,        variants: static shared module, runner: ubuntu-26.04, cross: arm-linux-gnueabihf }
-          - { preset: linux-arm32-clang,      variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, cross: arm-linux-gnueabihf }
-          - { preset: linux-arm32-musl-gcc,   variants: static shared module, runner: ubuntu-26.04, bootlin: armv7-eabihf }
-          - { preset: linux-arm32-musl-clang, variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, bootlin: armv7-eabihf }
+          - { preset: linux-rv64-gcc,         variants: static, runner: ubuntu-26.04, bootlin: riscv64-lp64d, bootlin_libc: glibc, guest: rv64-glibc }
+          - { preset: linux-rv64-gcc,         variants: shared, runner: ubuntu-26.04, bootlin: riscv64-lp64d, bootlin_libc: glibc, guest: rv64-glibc }
+          - { preset: linux-rv64-gcc,         variants: module, runner: ubuntu-26.04, bootlin: riscv64-lp64d, bootlin_libc: glibc, guest: rv64-glibc }
+          - { preset: linux-rv64-clang,       variants: static, runner: ubuntu-26.04, toolchain: llvm, bootlin: riscv64-lp64d, bootlin_libc: glibc, guest: rv64-glibc }
+          - { preset: linux-rv64-clang,       variants: shared, runner: ubuntu-26.04, toolchain: llvm, bootlin: riscv64-lp64d, bootlin_libc: glibc, guest: rv64-glibc }
+          - { preset: linux-rv64-clang,       variants: module, runner: ubuntu-26.04, toolchain: llvm, bootlin: riscv64-lp64d, bootlin_libc: glibc, guest: rv64-glibc }
+          - { preset: linux-rv64-musl-gcc,    variants: static, runner: ubuntu-26.04, bootlin: riscv64-lp64d, guest: rv64-musl }
+          - { preset: linux-rv64-musl-gcc,    variants: shared, runner: ubuntu-26.04, bootlin: riscv64-lp64d, guest: rv64-musl }
+          - { preset: linux-rv64-musl-gcc,    variants: module, runner: ubuntu-26.04, bootlin: riscv64-lp64d, guest: rv64-musl }
+          - { preset: linux-rv64-musl-clang,  variants: static, runner: ubuntu-26.04, toolchain: llvm, bootlin: riscv64-lp64d, guest: rv64-musl }
+          - { preset: linux-rv64-musl-clang,  variants: shared, runner: ubuntu-26.04, toolchain: llvm, bootlin: riscv64-lp64d, guest: rv64-musl }
+          - { preset: linux-rv64-musl-clang,  variants: module, runner: ubuntu-26.04, toolchain: llvm, bootlin: riscv64-lp64d, guest: rv64-musl }
+          - { preset: linux-arm32-gcc,        variants: static, runner: ubuntu-26.04, cross: arm-linux-gnueabihf, guest: arm32-glibc, hardware: true }
+          - { preset: linux-arm32-gcc,        variants: shared, runner: ubuntu-26.04, cross: arm-linux-gnueabihf, guest: arm32-glibc, hardware: true }
+          - { preset: linux-arm32-gcc,        variants: module, runner: ubuntu-26.04, cross: arm-linux-gnueabihf, guest: arm32-glibc, hardware: true }
+          - { preset: linux-arm32-clang,      variants: static, runner: ubuntu-26.04, toolchain: llvm, cross: arm-linux-gnueabihf, guest: arm32-glibc, hardware: true }
+          - { preset: linux-arm32-clang,      variants: shared, runner: ubuntu-26.04, toolchain: llvm, cross: arm-linux-gnueabihf, guest: arm32-glibc, hardware: true }
+          - { preset: linux-arm32-clang,      variants: module, runner: ubuntu-26.04, toolchain: llvm, cross: arm-linux-gnueabihf, guest: arm32-glibc, hardware: true }
+          - { preset: linux-arm32-musl-gcc,   variants: static, runner: ubuntu-26.04, bootlin: armv7-eabihf, guest: arm32-musl, hardware: true }
+          - { preset: linux-arm32-musl-gcc,   variants: shared, runner: ubuntu-26.04, bootlin: armv7-eabihf, guest: arm32-musl, hardware: true }
+          - { preset: linux-arm32-musl-gcc,   variants: module, runner: ubuntu-26.04, bootlin: armv7-eabihf, guest: arm32-musl, hardware: true }
+          - { preset: linux-arm32-musl-clang, variants: static, runner: ubuntu-26.04, toolchain: llvm, bootlin: armv7-eabihf, guest: arm32-musl, hardware: true }
+          - { preset: linux-arm32-musl-clang, variants: shared, runner: ubuntu-26.04, toolchain: llvm, bootlin: armv7-eabihf, guest: arm32-musl, hardware: true }
+          - { preset: linux-arm32-musl-clang, variants: module, runner: ubuntu-26.04, toolchain: llvm, bootlin: armv7-eabihf, guest: arm32-musl, hardware: true }
           - { preset: windows-x86-clang-cl,   variants: static shared,        runner: windows-2025-vs2026, hardware: true }
           - { preset: windows-x86-msvc,       variants: static shared module, runner: windows-2025-vs2026, hardware: true }
           - { preset: windows-x64-clang-cl,   variants: static shared,        runner: windows-2025-vs2026, hardware: true }
@@ -149,6 +172,49 @@ jobs:
           bootlin: ${{ matrix.bootlin }}
           bootlin-libc: ${{ matrix.bootlin_libc || 'musl' }}
 
+      - name: Install the guest's tools
+        if: matrix.guest
+        run: |
+          case $SHNG_TEST_GUEST in
+            arm32-*) packages=(qemu-system-arm) ;;
+            rv64-*) packages=(qemu-system-riscv opensbi qemu-efi-riscv64) ;;
+          esac
+          sudo apt-get update
+          sudo apt-get install -y "${packages[@]}" qemu-utils xorriso rsync
+
+      # Only the verified downloads are cached: the overlay, seed, key and run state are made
+      # afresh by each job. The key changes with the image pins in tools/linux-vm.sh.
+      - name: Key the guest's downloads
+        id: guest-key
+        if: matrix.guest
+        run: |
+          # The image pins, the guest's table entry, the cached file names and the fetch functions.
+          config=$(awk -v g="$SHNG_TEST_GUEST" '
+            /^readonly (ubuntu|debian|alpine)_/ { print }
+            $0 == "    " g ")" { entry = seen = 1 }
+            entry { print; if ($0 == "        ;;") entry = 0 }
+            /^state=/ { names = 1 }
+            names { print; if (/^key=/) names = 0 }
+            /^fetch_[a-z_]*\(\) \{$/ { fetch = 1 }
+            fetch { print; if ($0 == "}") fetch = 0 }
+            END { exit !seen }
+          ' tools/linux-vm.sh)
+          echo "key=linux-guest-$SHNG_TEST_GUEST-$(printf '%s\n' "$config" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the guest's downloads
+        id: guest-cache
+        if: matrix.guest
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.guest-key.outputs.key }}
+          path: &guest-downloads |
+            ~/.cache/safetyhook-ng/linux/${{ matrix.guest }}/ubuntu-*
+            ~/.cache/safetyhook-ng/linux/${{ matrix.guest }}/debian-*
+            ~/.cache/safetyhook-ng/linux/${{ matrix.guest }}/alpine-*
+            ~/.cache/safetyhook-ng/linux/${{ matrix.guest }}/SHA256SUMS-*
+            ~/.cache/safetyhook-ng/linux/${{ matrix.guest }}/SHA512SUMS-*
+            !~/.cache/safetyhook-ng/linux/${{ matrix.guest }}/*.part
+
       - name: Static
         if: ${{ !cancelled() && contains(matrix.variants, 'static') }}
         run: tools/ci-preset.sh ${{ matrix.preset }} "${{ matrix.container }}" debug release
@@ -174,6 +240,22 @@ jobs:
             -DCMAKE_CXX_COMPILER=${{ matrix.toolchain == 'gcc' && 'g++' || 'clang++' }} \
             -DCMAKE_CXX_FLAGS="-fno-exceptions -fno-rtti"
           cmake --build build/lib-only
+
+      # Saved whether or not the tests passed: a failing test is no reason to download again.
+      - name: Save the guest's downloads
+        if: ${{ !cancelled() && matrix.guest && steps.guest-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.guest-key.outputs.key }}
+          path: *guest-downloads
+
+      - name: Upload the guest's serial log
+        if: (failure() || cancelled()) && matrix.guest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.preset }}-${{ matrix.variants }}-serial
+          path: ~/.cache/safetyhook-ng/linux/${{ matrix.guest }}/serial.log
+          if-no-files-found: ignore
 
   freebsd:
     name: FreeBSD ${{ matrix.release }} ${{ matrix.arch }}
