@@ -5,13 +5,13 @@
 #   tools/linux-vm.sh <guest> --ssh [command...]
 #   tools/linux-vm.sh <guest> --stop
 #
-# <guest> is arm32-glibc, arm32-musl, rv64-glibc or rv64-musl. The preset is built beforehand, on
-# the host or in a container (tools/cross-container.sh). The script boots the guest unless it runs
-# already, syncs the checkout (without build/ and .git/) and build/<preset> into the guest at the
-# absolute paths the build tree was configured with (CMAKE_HOME_DIRECTORY, so /src for a container
-# build), checks that the test executable loads there, and runs ctest --preset <preset>-<config> in
-# the guest's checkout. A diskless guest keeps both on a tmpfs mounted at the checkout path, which
-# holds one build tree at a time.
+# <guest> is arm32-glibc, arm32-musl, arm64-glibc, arm64-musl, rv64-glibc or rv64-musl. The preset
+# is built beforehand, on the host or in a container (tools/cross-container.sh). The script boots
+# the guest unless it runs already, syncs the checkout (without build/ and .git/) and build/<preset>
+# into the guest at the absolute paths the build tree was configured with (CMAKE_HOME_DIRECTORY, so
+# /src for a container build), checks that the test executable loads there, and runs ctest --preset
+# <preset>-<config> in the guest's checkout. A diskless guest keeps both on a tmpfs mounted at the
+# checkout path, which holds one build tree at a time.
 # SHNG_TEST_REQUIRE_HARDWARE and SHNG_TEST_TIME_SCALE reach the tests when they are set.
 #
 # --ssh boots the guest if needed and opens a shell in it, or runs <command> there. --stop powers
@@ -21,7 +21,8 @@
 # ssh key, firmware copies, serial.log and qemu.pid under
 # ${XDG_CACHE_HOME:-$HOME/.cache}/safetyhook-ng/linux/<guest>/, never in the repository. Every
 # download is verified against its published checksum before use. rv64-glibc boots the EDK2 RISC-V
-# firmware, found as tools/edk2-riscv.sh describes (SHNG_EDK2_RISCV_CODE, SHNG_EDK2_RISCV_VARS).
+# firmware, found as tools/edk2-riscv.sh describes (SHNG_EDK2_RISCV_CODE, SHNG_EDK2_RISCV_VARS),
+# and arm64-glibc the EDK2 AArch64 firmware (SHNG_EDK2_AARCH64_CODE, SHNG_EDK2_AARCH64_VARS).
 # A running guest and a provisioned overlay are reused. A test run holds the lock file there, so a
 # second run against the same guest fails at once instead of interleaving with the first; --ssh
 # holds it only while it boots the guest, and releases it before the session starts. The exit code
@@ -42,7 +43,7 @@ usage() {
     echo "usage: $0 <guest> <preset> [debug|release] [ctest-args...]" >&2
     echo "       $0 <guest> --ssh [command...]" >&2
     echo "       $0 <guest> --stop" >&2
-    echo "guests: arm32-glibc arm32-musl rv64-glibc rv64-musl" >&2
+    echo "guests: arm32-glibc arm32-musl arm64-glibc arm64-musl rv64-glibc rv64-musl" >&2
     exit 2
 }
 
@@ -95,6 +96,44 @@ case $guest_name in
         qemu=(qemu-system-arm -M virt,highmem=off -cpu cortex-a15 -smp 4 -m 2G)
         # The kernel has no PCI host driver for virt.
         nic_model=virtio-net-device
+        disk_model=
+        # Set at boot: it names the port the modloop and the ssh key are served on.
+        cmdline=
+        guest_user=shng
+        # The netboot system has only root until the boot setup adds the test user.
+        admin_user=root
+        as_root=
+        ;;
+    arm64-glibc)
+        port=2232
+        # TCG, and the first boot installs packages.
+        boot_timeout=3600
+        distro=ubuntu
+        ubuntu_arch=arm64
+        # neoverse-n2 has no LPA2, with which EDK2 hangs under TCG; it is the core of GitHub's
+        # arm64 runners.
+        qemu=(qemu-system-aarch64 -M virt -cpu neoverse-n2 -smp 4 -m 4G)
+        nic_model=virtio-net-pci
+        disk_model=virtio-blk-pci
+        # GRUB on the image's EFI partition boots the image's kernel with its own command line.
+        firmware=edk2-aarch64
+        cmdline=
+        guest_user=shng
+        admin_user=shng
+        as_root=sudo
+        ;;
+    arm64-musl)
+        port=2233
+        # TCG, and every boot installs packages.
+        boot_timeout=1800
+        distro=alpine
+        alpine_arch=aarch64
+        alpine_media=netboot
+        console=ttyAMA0
+        # The machine's RTC driver is built in.
+        rtc_module=
+        qemu=(qemu-system-aarch64 -M virt -cpu neoverse-n2 -smp 4 -m 4G)
+        nic_model=virtio-net-pci
         disk_model=
         # Set at boot: it names the port the modloop and the ssh key are served on.
         cmdline=
@@ -208,6 +247,9 @@ case $distro in
         # Without its RTC driver, init falls back to swclock, which starts at the build date.
         # Synced mtimes would lie in the guest's future.
         boot_setup="${rtc_module:+modprobe $rtc_module && hwclock -s && }"
+        # A kernel with no driver for the machine's RTC (arm64) leaves it so, and the guest takes
+        # the host's time.
+        boot_setup+="{ [ -e /sys/class/rtc/rtc0 ] || date -u -s @@NOW@; } && "
         boot_setup+="sysctl -qw kernel.perf_event_paranoid=2"
         # The test user logs in with root's key and may use doas without a password, as the
         # glibc guests' user may use sudo. OpenSSH refuses any login to an account whose password
@@ -414,8 +456,10 @@ fetch_ubuntu() {
     local sums=$state/SHA256SUMS-$ubuntu_serial
     local unpacked_sums=$state/SHA256SUMS-$ubuntu_serial.unpacked
     download "$url/SHA256SUMS" "$sums"
-    download "$url/unpacked/SHA256SUMS" "$unpacked_sums"
     fetch_verified "$url/$prefix.img" "$image" sha256sum "$sums" "$prefix.img"
+    # The firmware boots the image's own kernel.
+    [[ -z $firmware ]] || return 0
+    download "$url/unpacked/SHA256SUMS" "$unpacked_sums"
     fetch_verified "$url/unpacked/$prefix-vmlinuz-generic" "$kernel" \
         sha256sum "$unpacked_sums" "$prefix-vmlinuz-generic"
     fetch_verified "$url/unpacked/$prefix-initrd-generic" "$initrd" \
@@ -524,9 +568,45 @@ serve_netboot() {
     cmdline+=" pkgs=libstdc++,cmake,rsync,doas"
 }
 
+# Copies the EDK2 AArch64 firmware (64 MiB flash banks, as the virt machine requires) into the
+# state directory as tools/edk2-riscv.sh does for RISC-V: edk2-code.fd and edk2-vars-template.fd.
+prepare_edk2_aarch64() {
+    local code vars dir
+    [[ -f $state/edk2-code.fd && -f $state/edk2-vars-template.fd ]] && return 0
+    if [[ -n ${SHNG_EDK2_AARCH64_CODE:-} || -n ${SHNG_EDK2_AARCH64_VARS:-} ]]; then
+        code=${SHNG_EDK2_AARCH64_CODE:-}
+        vars=${SHNG_EDK2_AARCH64_VARS:-}
+        [[ -f $code && -f $vars ]] ||
+            die "SHNG_EDK2_AARCH64_CODE and SHNG_EDK2_AARCH64_VARS must both name existing files"
+    else
+        # Fedora (edk2-aarch64), Debian and Ubuntu (qemu-efi-aarch64).
+        for dir in /usr/share/edk2/aarch64 /usr/share/AAVMF; do
+            if [[ -f $dir/QEMU_EFI-pflash.raw && -f $dir/vars-template-pflash.raw ]]; then
+                code=$dir/QEMU_EFI-pflash.raw
+                vars=$dir/vars-template-pflash.raw
+                break
+            elif [[ -f $dir/AAVMF_CODE.fd && -f $dir/AAVMF_VARS.fd ]]; then
+                code=$dir/AAVMF_CODE.fd
+                vars=$dir/AAVMF_VARS.fd
+                break
+            fi
+        done
+        [[ -n ${code-} ]] ||
+            die "no EDK2 AArch64 firmware found in /usr/share/edk2/aarch64 or /usr/share/AAVMF;" \
+                "install it (edk2-aarch64 on Fedora, qemu-efi-aarch64 on Debian) or set" \
+                "SHNG_EDK2_AARCH64_CODE and SHNG_EDK2_AARCH64_VARS"
+    fi
+    log "using EDK2 firmware $code"
+    cp "$code" "$state/edk2-code.fd.part"
+    cp "$vars" "$state/edk2-vars-template.fd.part"
+    truncate -s 64M "$state/edk2-code.fd.part" "$state/edk2-vars-template.fd.part"
+    mv "$state/edk2-code.fd.part" "$state/edk2-code.fd"
+    mv "$state/edk2-vars-template.fd.part" "$state/edk2-vars-template.fd"
+}
+
 boot_vm() {
     local boot disks=()
-    if [[ $firmware == edk2-riscv ]]; then
+    if [[ -n $firmware ]]; then
         # The firmware follows QEMU's boot order, where bootindex puts the disk first.
         cp "$state/edk2-vars-template.fd" "$state/edk2-vars.fd"
         boot=(-drive "if=pflash,unit=0,format=raw,readonly=on,file=$(qopt "$state/edk2-code.fd")"
@@ -596,9 +676,10 @@ start_vm() {
                 serve_netboot
                 ;;
         esac
-        if [[ $firmware == edk2-riscv ]]; then
-            shng_edk2_riscv_prepare "$state"
-        fi
+        case $firmware in
+            edk2-riscv) shng_edk2_riscv_prepare "$state" ;;
+            edk2-aarch64) prepare_edk2_aarch64 ;;
+        esac
         boot_vm
         booted=1
         [[ -z $netboot ]] || unready_boot=1
@@ -664,7 +745,7 @@ wait_ready() {
             sleep 20
             if ready_check && [[ $boot_id == "$boot" ]]; then
                 if [[ -n $boot_setup ]]; then
-                    admin "$boot_setup" >/dev/null ||
+                    admin "${boot_setup//@NOW@/$(date +%s)}" >/dev/null ||
                         die "setting up the $guest_name guest failed; see $serial_log"
                 fi
                 log "$guest_name guest: $(admin "$versions" 2>/dev/null)"
