@@ -5,29 +5,36 @@
 #   tools/linux-vm.sh <guest> --ssh [command...]
 #   tools/linux-vm.sh <guest> --stop
 #
-# <guest> is arm32-glibc or arm32-musl. The preset is built beforehand, on the host or in a
-# container (tools/cross-container.sh). The script boots the guest unless it runs already, syncs the
-# checkout (without build/ and .git/) and build/<preset> into the guest at the absolute paths the
-# build tree was configured with (CMAKE_HOME_DIRECTORY, so /src for a container build), checks that
-# the test executable loads there, and runs ctest --preset <preset>-<config> in the guest's
-# checkout. A diskless guest keeps both on a tmpfs mounted at the checkout path, which holds one
-# build tree at a time.
+# <guest> is arm32-glibc, arm32-musl, rv64-glibc or rv64-musl. The preset is built beforehand, on
+# the host or in a container (tools/cross-container.sh). The script boots the guest unless it runs
+# already, syncs the checkout (without build/ and .git/) and build/<preset> into the guest at the
+# absolute paths the build tree was configured with (CMAKE_HOME_DIRECTORY, so /src for a container
+# build), checks that the test executable loads there, and runs ctest --preset <preset>-<config> in
+# the guest's checkout. A diskless guest keeps both on a tmpfs mounted at the checkout path, which
+# holds one build tree at a time.
 # SHNG_TEST_REQUIRE_HARDWARE and SHNG_TEST_TIME_SCALE reach the tests when they are set.
 #
 # --ssh boots the guest if needed and opens a shell in it, or runs <command> there. --stop powers
 # the guest off.
 #
-# Each guest keeps its image, kernel, initrd (and modloop), disk overlay, cloud-init seed, ssh key,
-# serial.log and qemu.pid under ${XDG_CACHE_HOME:-$HOME/.cache}/safetyhook-ng/linux/<guest>/,
-# never in the repository. Every download is verified against its published checksum before use.
+# Each guest keeps its image, kernel, initrd (and modloop or ISO), disk overlay, cloud-init seed,
+# ssh key, firmware copies, serial.log and qemu.pid under
+# ${XDG_CACHE_HOME:-$HOME/.cache}/safetyhook-ng/linux/<guest>/, never in the repository. Every
+# download is verified against its published checksum before use. rv64-glibc boots the EDK2 RISC-V
+# firmware, found as tools/edk2-riscv.sh describes (SHNG_EDK2_RISCV_CODE, SHNG_EDK2_RISCV_VARS).
 # A running guest and a provisioned overlay are reused. A test run holds the lock file there, so a
 # second run against the same guest fails at once instead of interleaving with the first; --ssh
 # holds it only while it boots the guest, and releases it before the session starts. The exit code
 # is ctest's, or 1 when a step before it fails or the guest dies.
 set -euo pipefail
+# shellcheck source=tools/edk2-riscv.sh
+source "$(dirname "${BASH_SOURCE[0]}")/edk2-riscv.sh"
 
 readonly ubuntu_release=26.04
 readonly ubuntu_serial=release-20261129
+readonly debian_release=13
+readonly debian_codename=trixie
+readonly debian_serial=20261209-2687
 readonly alpine_branch=v3.25
 readonly alpine_release=3.25.0
 
@@ -35,7 +42,7 @@ usage() {
     echo "usage: $0 <guest> <preset> [debug|release] [ctest-args...]" >&2
     echo "       $0 <guest> --ssh [command...]" >&2
     echo "       $0 <guest> --stop" >&2
-    echo "guests: arm32-glibc arm32-musl" >&2
+    echo "guests: arm32-glibc arm32-musl rv64-glibc rv64-musl" >&2
     exit 2
 }
 
@@ -53,9 +60,11 @@ guest_name=$1
 shift
 
 # Per guest: the ssh port, how long the first boot may take, where its files come from, the qemu
-# machine, its nic and disk device models (no disk model: diskless), the kernel command line, the
-# unprivileged user that syncs and runs the tests, and the login that checks, sets up, prepares and
-# stops the guest with the command that runs a command as root (empty when that login is root).
+# machine, its nic and disk device models (no disk model: diskless), the firmware it boots (none:
+# qemu loads the kernel and initrd), the kernel command line, the unprivileged user that syncs and
+# runs the tests, and the login that checks, sets up, prepares and stops the guest with the command
+# that runs a command as root (empty when that login is root).
+firmware=
 case $guest_name in
     arm32-glibc)
         port=2230
@@ -77,6 +86,10 @@ case $guest_name in
         boot_timeout=1800
         distro=alpine
         alpine_arch=armv7
+        alpine_media=netboot
+        console=ttyAMA0
+        # The driver of the machine's RTC, a module the initramfs lacks.
+        rtc_module=rtc-pl031
         # The kernel has no LPAE, so it cannot reach what virt places above 4 GiB otherwise.
         # shellcheck disable=SC2054
         qemu=(qemu-system-arm -M virt,highmem=off -cpu cortex-a15 -smp 4 -m 2G)
@@ -87,6 +100,44 @@ case $guest_name in
         cmdline=
         guest_user=shng
         # The netboot system has only root until the boot setup adds the test user.
+        admin_user=root
+        as_root=
+        ;;
+    rv64-glibc)
+        port=2234
+        # TCG, and the first boot installs packages.
+        boot_timeout=3600
+        distro=debian
+        debian_arch=riscv64
+        # With ACPI on, EDK2 hands the kernel no device tree, so it finds no RTC and the clock
+        # starts months in the past until NTP corrects it, which apt may run before.
+        qemu=(qemu-system-riscv64 -M "virt,acpi=off" -cpu rv64 -smp 4 -m 4G)
+        nic_model=virtio-net-pci
+        disk_model=virtio-blk-pci
+        # GRUB on the image's EFI partition boots the image's kernel with its own command line.
+        firmware=edk2-riscv
+        cmdline=
+        guest_user=shng
+        admin_user=shng
+        as_root=sudo
+        ;;
+    rv64-musl)
+        port=2235
+        # TCG, and every boot installs packages.
+        boot_timeout=1800
+        distro=alpine
+        alpine_arch=riscv64
+        alpine_media=standard
+        console=ttyS0
+        # The machine's RTC driver is built in.
+        rtc_module=
+        qemu=(qemu-system-riscv64 -M virt -cpu rv64 -smp 4 -m 4G)
+        nic_model=virtio-net-pci
+        disk_model=
+        # Set at boot: it names the port the ssh key is served on.
+        cmdline=
+        guest_user=shng
+        # The diskless system has only root until the boot setup adds the test user.
         admin_user=root
         as_root=
         ;;
@@ -104,11 +155,23 @@ case $distro in
         kernel=$state/$ubuntu_prefix-$ubuntu_serial-vmlinuz
         initrd=$state/$ubuntu_prefix-$ubuntu_serial-initrd
         ;;
+    debian)
+        image=$state/debian-$debian_release-generic-$debian_arch-$debian_serial.qcow2
+        ;;
     alpine)
-        alpine_prefix=alpine-netboot-$alpine_release-$alpine_arch
-        kernel=$state/$alpine_prefix-vmlinuz-lts
+        alpine_prefix=alpine-$alpine_media-$alpine_release-$alpine_arch
         initrd=$state/$alpine_prefix-initramfs-lts
-        modloop=$state/$alpine_prefix-modloop-lts
+        case $alpine_media in
+            netboot)
+                kernel=$state/$alpine_prefix-vmlinuz-lts
+                modloop=$state/$alpine_prefix-modloop-lts
+                ;;
+            standard)
+                iso=$state/$alpine_prefix.iso
+                # Unpacked from vmlinuz-lts, a gzipped Image, which qemu's riscv loader cannot load.
+                kernel=$state/$alpine_prefix-Image-lts
+                ;;
+        esac
         ;;
 esac
 key=$state/id_ed25519
@@ -133,7 +196,7 @@ readonly provisioned_marker=/var/lib/shng-provisioned
 boot_setup=
 netboot=
 case $distro in
-    ubuntu)
+    ubuntu | debian)
         provisioned_check="if ! test -f $provisioned_marker; then"
         provisioned_check+=" cloud-init status 2>/dev/null | grep -qx 'status: error' &&"
         provisioned_check+=" { echo 'cloud-init failed (cloud-init status: error)'; exit 3; };"
@@ -142,9 +205,10 @@ case $distro in
     alpine)
         # The initramfs installs the packages before init starts sshd.
         provisioned_check=
-        # The RTC driver is a module the initramfs lacks, so init falls back to swclock, which
-        # starts at the build date. Synced mtimes would lie in the guest's future.
-        boot_setup="modprobe rtc-pl031 && hwclock -s && sysctl -qw kernel.perf_event_paranoid=2"
+        # Without its RTC driver, init falls back to swclock, which starts at the build date.
+        # Synced mtimes would lie in the guest's future.
+        boot_setup="${rtc_module:+modprobe $rtc_module && hwclock -s && }"
+        boot_setup+="sysctl -qw kernel.perf_event_paranoid=2"
         # The test user logs in with root's key and may use doas without a password, as the
         # glibc guests' user may use sudo. OpenSSH refuses any login to an account whose password
         # field starts with '!', which is how adduser -D leaves it.
@@ -301,7 +365,7 @@ fetch_verified() {
 
 # The netboot directory publishes no checksums, so the files come from the release's netboot
 # tarball, which has a published .sha512.
-fetch_alpine() {
+fetch_alpine_netboot() {
     local url=https://dl-cdn.alpinelinux.org/alpine/$alpine_branch/releases/$alpine_arch
     local tarball=$state/$alpine_prefix.tar.gz tmp=$state/netboot f
     [[ -f $kernel && -f $initrd && -f $modloop ]] && return 0
@@ -315,6 +379,33 @@ fetch_alpine() {
         mv "$tmp/boot/$f" "$state/$alpine_prefix-$f"
     done
     rm -rf "$tmp" "$tarball"
+}
+
+# The guest boots with the release's standard ISO as its boot media; the kernel and initramfs come
+# from it.
+fetch_alpine_standard() {
+    local url=https://dl-cdn.alpinelinux.org/alpine/$alpine_branch/releases/$alpine_arch
+    local tmp=$state/iso-boot out
+    download "$url/$alpine_prefix.iso.sha512" "$iso.sha512"
+    fetch_verified "$url/$alpine_prefix.iso" "$iso" sha512sum "$iso.sha512" "$alpine_prefix.iso"
+    [[ -f $kernel && -f $initrd ]] && return 0
+    command -v xorriso >/dev/null || die "xorriso is needed to unpack $iso"
+    rm -rf "$tmp"
+    mkdir "$tmp"
+    out=$(xorriso -osirrox on -indev "$iso" -extract /boot/vmlinuz-lts "$tmp/vmlinuz-lts" \
+        -extract /boot/initramfs-lts "$tmp/initramfs-lts" 2>&1) ||
+        die "could not unpack the kernel and initramfs from $iso:"$'\n'"$out"
+    gzip -dc "$tmp/vmlinuz-lts" >"$tmp/Image-lts"
+    mv "$tmp/initramfs-lts" "$initrd"
+    mv "$tmp/Image-lts" "$kernel"
+    rm -rf "$tmp"
+}
+
+fetch_debian() {
+    local url=https://cloud.debian.org/images/cloud/$debian_codename/$debian_serial
+    local sums=$state/SHA512SUMS-$debian_serial
+    download "$url/SHA512SUMS" "$sums"
+    fetch_verified "$url/${image##*/}" "$image" sha512sum "$sums" "${image##*/}"
 }
 
 fetch_ubuntu() {
@@ -413,37 +504,52 @@ stop_http() {
     http_pid=
 }
 
-# Serves the modloop and the ssh key for the guest's boot and sets the kernel command line: the
-# initramfs installs the packages and sshd from the repository (over http, as it has no CA
-# certificates; apk checks the index signature and the package hashes), and the booted system
-# fetches the modloop and root's authorized_keys from the host. A literal key cannot go on the
-# command line, since the initramfs splits it at spaces.
+# Serves the modloop (unless the guest boots from the ISO, which holds it) and the ssh key for the
+# guest's boot and sets the kernel command line: the initramfs installs the packages and sshd from
+# the repository (over http, as it has no CA certificates; apk checks the index signature and the
+# package hashes), and the booted system fetches the modloop and root's authorized_keys from the
+# host. A literal key cannot go on the command line, since the initramfs splits it at spaces.
 serve_netboot() {
     rm -rf "$www_dir"
     mkdir "$www_dir"
-    ln "$modloop" "$www_dir/modloop-lts"
+    if [[ -n ${modloop-} ]]; then
+        ln "$modloop" "$www_dir/modloop-lts"
+    fi
     cp "$key.pub" "$www_dir/authorized_keys"
     serve_http "$www_dir"
     local host=http://10.0.2.2:$http_port
-    cmdline="console=ttyAMA0 ip=dhcp"
+    cmdline="console=$console ip=dhcp"
     cmdline+=" alpine_repo=http://dl-cdn.alpinelinux.org/alpine/$alpine_branch/main"
-    cmdline+=" modloop=$host/modloop-lts ssh_key=$host/authorized_keys"
+    cmdline+="${modloop:+ modloop=$host/modloop-lts} ssh_key=$host/authorized_keys"
     cmdline+=" pkgs=libstdc++,cmake,rsync,doas"
 }
 
 boot_vm() {
-    local disks=()
+    local boot disks=()
+    if [[ $firmware == edk2-riscv ]]; then
+        # The firmware follows QEMU's boot order, where bootindex puts the disk first.
+        cp "$state/edk2-vars-template.fd" "$state/edk2-vars.fd"
+        boot=(-drive "if=pflash,unit=0,format=raw,readonly=on,file=$(qopt "$state/edk2-code.fd")"
+            -drive "if=pflash,unit=1,format=raw,file=$(qopt "$state/edk2-vars.fd")")
+    else
+        boot=(-kernel "$kernel" -initrd "$initrd" -append "$cmdline")
+    fi
     if [[ -n $disk_model ]]; then
         disks=(-drive "file=$(qopt "$overlay"),format=qcow2,if=none,id=disk0"
-            -device "$disk_model,drive=disk0"
+            -device "$disk_model,drive=disk0${firmware:+,bootindex=0}"
             -drive "file=$(qopt "$seed"),format=raw,if=none,id=seed,readonly=on"
             -device "$disk_model,drive=seed")
+    fi
+    if [[ -n ${iso-} ]]; then
+        # The initramfs mounts it as the boot media, and the booted system's modloop comes from it.
+        disks+=(-drive "file=$(qopt "$iso"),format=raw,if=none,id=cd0,media=cdrom,readonly=on"
+            -device "virtio-scsi-pci,id=scsi0" -device "scsi-cd,bus=scsi0.0,drive=cd0")
     fi
     log "booting the $guest_name guest (ssh on 127.0.0.1:$port)"
     rm -f "$ready_stamp" "$serial_log"
     # qemu outlives this run, so it must not inherit the lock.
     "${qemu[@]}" \
-        -kernel "$kernel" -initrd "$initrd" -append "$cmdline" \
+        "${boot[@]}" \
         "${disks[@]}" \
         -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$port-:22" -device "$nic_model,netdev=net0" \
         -serial "file:$(qopt "$serial_log")" \
@@ -476,12 +582,23 @@ start_vm() {
                 fetch_ubuntu
                 prepare_disk
                 ;;
+            debian)
+                fetch_debian
+                prepare_disk
+                ;;
             alpine)
                 command -v python3 >/dev/null || die "python3 is needed to serve the netboot files"
-                fetch_alpine
+                if [[ $alpine_media == netboot ]]; then
+                    fetch_alpine_netboot
+                else
+                    fetch_alpine_standard
+                fi
                 serve_netboot
                 ;;
         esac
+        if [[ $firmware == edk2-riscv ]]; then
+            shng_edk2_riscv_prepare "$state"
+        fi
         boot_vm
         booted=1
         [[ -z $netboot ]] || unready_boot=1
