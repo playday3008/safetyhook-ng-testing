@@ -115,9 +115,12 @@ cmake_stage=$cache/cmake-$cmake_version-riscv64
 # Written by the last provisioning command, so its presence means every earlier one ran.
 readonly provisioned_marker=/var/db/shng-provisioned
 
+# Without ControlMaster and ControlPath, a ControlPersist master from the user's ssh config cannot
+# outlive the run.
 ssh_opts=(-i "$key" -p "$port"
     -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR
-    -o BatchMode=yes -o ConnectTimeout=5 -o IdentitiesOnly=yes -o AddKeysToAgent=no)
+    -o BatchMode=yes -o ConnectTimeout=5 -o IdentitiesOnly=yes -o AddKeysToAgent=no
+    -o ControlMaster=no -o ControlPath=none)
 
 guest() {
     # The command is built on this side, quoted for the guest shell.
