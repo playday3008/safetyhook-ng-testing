@@ -44,7 +44,8 @@
             "inherits": ["host-linux"],
             "toolchainFile": "${sourceDir}/cmake/toolchains/freebsd-arm32.cmake",
             "cacheVariables": {
-                "SHNG_REQUIRE_PROCESSOR": "^armv7$"
+                "SHNG_REQUIRE_PROCESSOR": "^armv7$",
+                "CMAKE_CROSSCOMPILING_EMULATOR": "${sourceDir}/tools/check-completion.sh"
             }
         },
         {
@@ -95,37 +96,37 @@
         {
             "name": "freebsd-rv64-clang",
             "displayName": "FreeBSD RV64 Clang",
-            "description": "Cross-builds FreeBSD RV64 on a Linux host. tools/freebsd-vm.sh riscv64 runs the tests in a VM, so there is no test preset.",
+            "description": "Cross-builds FreeBSD RV64 on a Linux host. The test presets run in a FreeBSD riscv64 guest at the same paths (tools/freebsd-vm.sh riscv64).",
             "inherits": ["freebsd-rv64", "clang", "freebsd", "base"]
         },
         {
             "name": "freebsd-rv64-clang-shared",
             "displayName": "FreeBSD RV64 Clang shared",
-            "description": "Cross-builds FreeBSD RV64 on a Linux host. tools/freebsd-vm.sh riscv64 runs the tests in a VM, so there is no test preset.",
+            "description": "Cross-builds FreeBSD RV64 on a Linux host. The test presets run in a FreeBSD riscv64 guest at the same paths (tools/freebsd-vm.sh riscv64).",
             "inherits": ["freebsd-rv64", "clang", "shared", "freebsd", "base"]
         },
         {
             "name": "freebsd-rv64-clang-module",
             "displayName": "FreeBSD RV64 Clang module",
-            "description": "Cross-builds FreeBSD RV64 on a Linux host. tools/freebsd-vm.sh riscv64 runs the tests in a VM, so there is no test preset.",
+            "description": "Cross-builds FreeBSD RV64 on a Linux host. The test presets run in a FreeBSD riscv64 guest at the same paths (tools/freebsd-vm.sh riscv64).",
             "inherits": ["freebsd-rv64", "clang", "module", "freebsd", "base"]
         },
         {
             "name": "freebsd-arm32-clang",
             "displayName": "FreeBSD ARM32 Clang",
-            "description": "Cross-builds FreeBSD ARM32 (armv7) on a Linux host. tools/freebsd-vm.sh armv7 runs the tests as a 32-bit process in the aarch64 VM, so there is no test preset.",
+            "description": "Cross-builds FreeBSD ARM32 (armv7) on a Linux host. The test presets run as 32-bit processes in a FreeBSD aarch64 guest at the same paths (tools/freebsd-vm.sh armv7).",
             "inherits": ["freebsd-arm32", "clang", "freebsd", "base"]
         },
         {
             "name": "freebsd-arm32-clang-shared",
             "displayName": "FreeBSD ARM32 Clang shared",
-            "description": "Cross-builds FreeBSD ARM32 (armv7) on a Linux host. tools/freebsd-vm.sh armv7 runs the tests as a 32-bit process in the aarch64 VM, so there is no test preset.",
+            "description": "Cross-builds FreeBSD ARM32 (armv7) on a Linux host. The test presets run as 32-bit processes in a FreeBSD aarch64 guest at the same paths (tools/freebsd-vm.sh armv7).",
             "inherits": ["freebsd-arm32", "clang", "shared", "freebsd", "base"]
         },
         {
             "name": "freebsd-arm32-clang-module",
             "displayName": "FreeBSD ARM32 Clang module",
-            "description": "Cross-builds FreeBSD ARM32 (armv7) on a Linux host. tools/freebsd-vm.sh armv7 runs the tests as a 32-bit process in the aarch64 VM, so there is no test preset.",
+            "description": "Cross-builds FreeBSD ARM32 (armv7) on a Linux host. The test presets run as 32-bit processes in a FreeBSD aarch64 guest at the same paths (tools/freebsd-vm.sh armv7).",
             "inherits": ["freebsd-arm32", "clang", "module", "freebsd", "base"]
         }
     ],
@@ -179,6 +180,18 @@
         {"name": "freebsd-arm64-clang-shared-release", "inherits": ["test"], "configurePreset": "freebsd-arm64-clang-shared", "configuration": "Release"},
         {"name": "freebsd-arm64-clang-shared-debug", "inherits": ["test"], "configurePreset": "freebsd-arm64-clang-shared", "configuration": "Debug"},
         {"name": "freebsd-arm64-clang-module-release", "inherits": ["test"], "configurePreset": "freebsd-arm64-clang-module", "configuration": "Release"},
-        {"name": "freebsd-arm64-clang-module-debug", "inherits": ["test"], "configurePreset": "freebsd-arm64-clang-module", "configuration": "Debug"}
+        {"name": "freebsd-arm64-clang-module-debug", "inherits": ["test"], "configurePreset": "freebsd-arm64-clang-module", "configuration": "Debug"},
+        {"name": "freebsd-rv64-clang-release", "inherits": ["test"], "configurePreset": "freebsd-rv64-clang", "configuration": "Release"},
+        {"name": "freebsd-rv64-clang-debug", "inherits": ["test"], "configurePreset": "freebsd-rv64-clang", "configuration": "Debug"},
+        {"name": "freebsd-rv64-clang-shared-release", "inherits": ["test"], "configurePreset": "freebsd-rv64-clang-shared", "configuration": "Release"},
+        {"name": "freebsd-rv64-clang-shared-debug", "inherits": ["test"], "configurePreset": "freebsd-rv64-clang-shared", "configuration": "Debug"},
+        {"name": "freebsd-rv64-clang-module-release", "inherits": ["test"], "configurePreset": "freebsd-rv64-clang-module", "configuration": "Release"},
+        {"name": "freebsd-rv64-clang-module-debug", "inherits": ["test"], "configurePreset": "freebsd-rv64-clang-module", "configuration": "Debug"},
+        {"name": "freebsd-arm32-clang-release", "inherits": ["test"], "configurePreset": "freebsd-arm32-clang", "configuration": "Release"},
+        {"name": "freebsd-arm32-clang-debug", "inherits": ["test"], "configurePreset": "freebsd-arm32-clang", "configuration": "Debug"},
+        {"name": "freebsd-arm32-clang-shared-release", "inherits": ["test"], "configurePreset": "freebsd-arm32-clang-shared", "configuration": "Release"},
+        {"name": "freebsd-arm32-clang-shared-debug", "inherits": ["test"], "configurePreset": "freebsd-arm32-clang-shared", "configuration": "Debug"},
+        {"name": "freebsd-arm32-clang-module-release", "inherits": ["test"], "configurePreset": "freebsd-arm32-clang-module", "configuration": "Release"},
+        {"name": "freebsd-arm32-clang-module-debug", "inherits": ["test"], "configurePreset": "freebsd-arm32-clang-module", "configuration": "Debug"}
     ]
 }

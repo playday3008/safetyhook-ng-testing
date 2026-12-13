@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Builds and tests a FreeBSD preset in a local qemu VM.
 #
-#   tools/freebsd-vm.sh <amd64|aarch64> <preset> [debug|release] [ctest-args...]
-#   tools/freebsd-vm.sh <riscv64|armv7> <preset> [debug|release] [catch-args...]
+#   tools/freebsd-vm.sh <amd64|aarch64|riscv64|armv7> <preset> [debug|release] [ctest-args...]
 #   tools/freebsd-vm.sh <amd64|aarch64|riscv64|armv7> --stop
 #   tools/freebsd-vm.sh <riscv64|armv7> --sysroot
 #
@@ -11,35 +10,41 @@
 #
 # riscv64 has no cloud-init image, and building in a TCG guest would take hours. The script
 # provisions the guest once over its serial console, cross-builds on the host with the
-# freebsd-rv64 toolchain file against a sysroot taken from the release's base.txz, then copies
-# the test executables into the guest and runs them without cmake: with catch-args, the test
-# binary with those arguments only; without, the whole test binary, then each add_test
-# aggregate's command line. With --sysroot, it only fetches the sysroot the freebsd-rv64 toolchain
-# file expects, and boots nothing. The EDK2 RISC-V firmware is taken from SHNG_EDK2_RISCV_CODE and
+# freebsd-rv64 toolchain file against a sysroot taken from the release's base.txz, syncs the
+# checkout and the build tree into the guest at the absolute paths the build tree was configured
+# with, and runs ctest --preset <preset>-<config> there. FreeBSD publishes no riscv64 packages for
+# 15.1, so the script cross-builds CMake from its checksum-pinned source once and copies it into
+# the guest. SHNG_TEST_TIME_SCALE reaches the tests, 4 unless set, and SHNG_TEST_REQUIRE_HARDWARE
+# when it is set. With --sysroot, it only fetches the sysroot the freebsd-rv64 toolchain file
+# expects, and boots nothing. The EDK2 RISC-V firmware is taken from SHNG_EDK2_RISCV_CODE and
 # SHNG_EDK2_RISCV_VARS when both are set, else from the first known location that has it.
 #
 # armv7 has no VM of its own: FreeBSD publishes armv7 only as a board image. It boots the aarch64
 # VM (--stop stops that VM too), cross-builds with the freebsd-arm32 toolchain file and runs the
-# tests as a 32-bit process under the arm64 kernel's freebsd32 layer, the way riscv64 runs them.
+# tests as 32-bit processes under the arm64 kernel's freebsd32 layer, the way riscv64 runs them.
+# The freebsd-arm32 presets run each test through tools/check-completion.sh, since that kernel
+# can end a 32-bit process with exit(0) before it is done.
 # Its sysroot holds the headers of the arm64 release's base.txz and the armv7 libraries of its
 # lib32.txz. The arm machine headers that base.txz ships for the lib32 build lack some that the
 # rest include, endian.h among them, so <machine/...> comes from the armv7 GENERICSD image, which
 # the guest attaches and mounts read-only; assembling the sysroot therefore boots the VM.
 #
-# The release images, the sysroot, the disk overlay, the firmware copies, the ssh key and the
-# cloud-init seed live under ${XDG_CACHE_HOME:-$HOME/.cache}/safetyhook-ng/freebsd/, never in
-# the repository. A running VM and a provisioned overlay are reused. The exit code is ctest's
-# (riscv64: 1 if any test command failed), or that of the step that failed before it.
+# The release images, the sysroot, the riscv64 CMake build, the disk overlay, the firmware copies,
+# the ssh key and the cloud-init seed live under ${XDG_CACHE_HOME:-$HOME/.cache}/safetyhook-ng/
+# freebsd/, never in the repository. A running VM and a provisioned overlay are reused. The exit
+# code is ctest's, or that of the step that failed before it.
 set -euo pipefail
 # shellcheck source=tools/edk2-riscv.sh
 source "$(dirname "${BASH_SOURCE[0]}")/edk2-riscv.sh"
 
 readonly release=15.1-RELEASE
+# The CMake whose ctest the riscv64 guest runs, cross-built from this source release.
+readonly cmake_version=4.3.0
+readonly cmake_sha256=f51b3c729f85d8dde46a92c071d2826ea6afb77d850f46894125de7cc51baa77
 readonly guest_user=shng
 
 usage() {
-    echo "usage: $0 <amd64|aarch64> <preset> [debug|release] [ctest-args...]" >&2
-    echo "       $0 <riscv64|armv7> <preset> [debug|release] [catch-args...]" >&2
+    echo "usage: $0 <amd64|aarch64|riscv64|armv7> <preset> [debug|release] [ctest-args...]" >&2
     echo "       $0 <amd64|aarch64|riscv64|armv7> --stop" >&2
     echo "       $0 <riscv64|armv7> --sysroot" >&2
     exit 2
@@ -103,6 +108,8 @@ console=$state/serial.sock
 host_marker=$state/provisioned
 # Must match the default in cmake/toolchains/freebsd-rv64.cmake and freebsd-arm32.cmake.
 sysroot=$cache/sysroot-$arch-$release
+# riscv64: the staged install of build_riscv64_cmake, unpacked into the guest's /usr/local.
+cmake_stage=$cache/cmake-$cmake_version-riscv64
 # Written by the last provisioning command, so its presence means every earlier one ran.
 readonly provisioned_marker=/var/db/shng-provisioned
 
@@ -533,75 +540,52 @@ wait_ready() {
     done
 }
 
-# Prints each add_test of the build tree's tests/ directory for <config> whose command is not
-# NOT_AVAILABLE, one per line: the name, the executable and each argument, separated by 0x1f.
-# CMake reads the generated file itself, so the arguments come out unquoted exactly as ctest
-# would pass them. Catch's discovered tests come from an include() and are left out.
-list_aggregates() {
-    local tests_dir=$1 config=$2 script rc
-    script=$(mktemp "$state/aggregates.XXXXXX")
-    cat >"$script" <<'EOF'
-set(CTEST_CONFIGURATION_TYPE "${config}")
-string(ASCII 31 sep)
-function(add_test name)
-    if(NOT "${ARGV1}" STREQUAL "NOT_AVAILABLE")
-        list(JOIN ARGV "${sep}" line)
-        message(NOTICE "${line}")
-    endif()
-endfunction()
-function(set_tests_properties)
-endfunction()
-function(subdirs)
-endfunction()
-file(READ "${dir}/CTestTestfile.cmake" text)
-string(REGEX REPLACE "\ninclude\\([^\n]*" "" text "${text}")
-file(WRITE "${out}" "${text}")
-include("${out}")
-EOF
-    rc=0
-    cmake -Dconfig="$config" -Ddir="$tests_dir" -Dout="$script.cmake" -P "$script" 2>&1 || rc=$?
-    rm -f "$script" "$script.cmake"
-    return "$rc"
+# riscv64: builds CMake (for its ctest) with the freebsd-rv64 toolchain file into $cmake_stage,
+# unless it is there already. pkg.FreeBSD.org publishes no FreeBSD:15:riscv64 ports packages, so
+# the guest cannot install cmake-core.
+build_riscv64_cmake() {
+    local tgz=$cache/cmake-$cmake_version.tar.gz work=$state/cmake-build
+    local url=https://github.com/Kitware/CMake/releases/download/v$cmake_version
+    [[ -f $cmake_stage/.complete ]] && return 0
+    download "$url/cmake-$cmake_version.tar.gz" "$tgz"
+    verify "$tgz" "$cmake_sha256"
+    log "cross-building CMake $cmake_version for the riscv64 guest"
+    rm -rf "$work" "$cmake_stage"
+    mkdir -p "$work"
+    tar -xzf "$tgz" -C "$work"
+    cmake -S "$work/cmake-$cmake_version" -B "$work/build" -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE="$repo/cmake/toolchains/freebsd-rv64.cmake" \
+        -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_USE_OPENSSL=OFF -DBUILD_CursesDialog=OFF \
+        -DBUILD_QtDialog=OFF -DBUILD_TESTING=OFF -DCMake_ENABLE_DEBUGGER=OFF \
+        >"$work/configure.log" || die "configuring CMake failed; see $work/configure.log"
+    cmake --build "$work/build" >"$work/build.log" ||
+        die "building CMake failed; see $work/build.log"
+    DESTDIR=$cmake_stage cmake --install "$work/build" --strip >/dev/null
+    rm -rf "$work"
+    touch "$cmake_stage/.complete"
 }
 
-# Runs one guest command line, a Catch test binary when <catch> is 1, with its output shown as it
-# comes. Fails if the command fails or, for a test binary, if the output lacks Catch's closing
-# summary: a process that ends early with status 0 has not passed. On an arm64 kernel, a 32-bit
-# process that takes a signal in Thumb state does exactly that (freebsd32_sigreturn in
-# sys/arm64/arm64/freebsd32_machdep.c returns 0 when set_mcontext32 refuses the context, and the
-# signal trampoline goes on to exit(0)).
-run_test() {
-    local cmd=$1 catch=$2 out rc=0
-    out=$(mktemp "$state/test-output.XXXXXX")
-    # ssh would otherwise read the caller's stdin, such as the rest of the aggregate list.
-    guest "$cmd" </dev/null | tee "$out" || rc=$?
-    if [[ $rc -eq 0 && $catch -eq 1 ]] &&
-        ! grep -qE '^(All tests passed|test cases:)' "$out"; then
-        log "no Catch summary in the output; the test binary ended early"
-        rc=1
-    fi
-    rm -f "$out"
-    return "$rc"
+# Prints the value of <name> in the CMakeCache.txt <cache>.
+cache_value() {
+    sed -n "s/^$2:[A-Z]*=//p" "$1"
 }
 
-# Cross-builds <preset> on the host, copies its test executables and shared libraries into the
-# guest and runs them there. The tests name their own modules by build-tree path and the build
-# tree's runpath finds the rest, so the outputs go to the same absolute path in the guest.
+# Cross-builds <preset> on the host, syncs the checkout and the build tree into the guest at the
+# absolute paths the build tree was configured with, which the GOT tests' module paths, the
+# runpath and ctest's generated files all name, and runs ctest --preset <preset>-<config> there.
 run_cross() {
-    local config_name build_dir tests_dir bin_dir dirs=() aggregates name cmd failed=() fields catch
-    config_name=${config^}
+    local host_build src_dir build_dir prepare ctest_cmd scale rc=0
     fetch_sysroot
     cmake --preset "$preset"
     cmake --build --preset "$preset-$config"
 
-    build_dir=$repo/build/$preset
-    tests_dir=$build_dir/tests
-    bin_dir=$tests_dir/$config_name
-    [[ -d $bin_dir ]] || die "$bin_dir does not exist"
-    dirs=("tests/$config_name")
-    if [[ -d $build_dir/lib/$config_name ]]; then
-        dirs+=("lib/$config_name")
-    fi
+    host_build=$repo/build/$preset
+    src_dir=$(cache_value "$host_build/CMakeCache.txt" CMAKE_HOME_DIRECTORY)
+    build_dir=$(cache_value "$host_build/CMakeCache.txt" CMAKE_CACHEFILE_DIR)
+    # The test preset finds the build tree at the configure preset's binaryDir.
+    [[ $build_dir == "$src_dir/build/$preset" ]] ||
+        die "$host_build was configured as $build_dir, not as $src_dir/build/$preset"
     if [[ $arch == armv7 ]]; then
         # An arm64 kernel takes 32-bit binaries only on a CPU that runs AArch32 at EL0
         # (register_elf32_brand in sys/arm64/arm64/elf32_machdep.c), and lists armv7 in
@@ -610,46 +594,42 @@ run_cross() {
             die "the aarch64 VM's CPU (${qemu[*]}) does not run AArch32 at EL0"
         guest 'test -x /libexec/ld-elf32.so.1' ||
             die "the aarch64 VM has no 32-bit libraries (lib32)"
+    else
+        build_riscv64_cmake
+        if ! guest 'ctest --version' 2>/dev/null | grep -qxF "ctest version $cmake_version"; then
+            log "installing CMake $cmake_version in the riscv64 VM"
+            tar -C "$cmake_stage/usr/local" -cf - . | guest_root 'tar -xf - -C /usr/local'
+        fi
     fi
-    log "copying ${dirs[*]} to $build_dir in the guest"
-    guest_admin "$(printf 'rm -rf %q && mkdir -p %q && chown %q %q' \
-        "$build_dir" "$build_dir" "$guest_user" "$build_dir")"
-    tar -C "$build_dir" --exclude='*.a' -cf - "${dirs[@]}" |
+
+    # The riscv64 guest has no rsync, so the checkout (without build/ and .git/) and the build
+    # tree go over as tar streams into emptied directories. Other presets' trees stay.
+    log "copying $repo to $src_dir and $host_build to $build_dir in the guest"
+    prepare=$(printf 'install -d -o %q -g %q %q %q' "$guest_user" "$guest_user" "$src_dir" \
+        "$src_dir/build")
+    prepare+=$(printf ' && find %q -mindepth 1 -maxdepth 1 ! -name build -exec rm -rf {} +' \
+        "$src_dir")
+    prepare+=$(printf ' && rm -rf %q && install -d -o %q -g %q %q' "$build_dir" "$guest_user" \
+        "$guest_user" "$build_dir")
+    guest_admin "$prepare"
+    tar -C "$repo" --exclude=./build --exclude=./.git -cf - . |
+        guest "$(printf 'tar -xf - -C %q' "$src_dir")"
+    # Objects, archives and the dependencies' git clones are build inputs only.
+    tar -C "$host_build" --exclude='*.o' --exclude='*.a' --exclude=.git -cf - . |
         guest "$(printf 'tar -xf - -C %q' "$build_dir")"
 
+    # Both guests run under TCG, which the tests' timing bounds allow for at a scale of 4.
+    scale=${SHNG_TEST_TIME_SCALE-4}
+    ctest_cmd=$(printf 'cd %q && env SHNG_TEST_TIME_SCALE=%q' "$src_dir" "$scale")
+    if [[ -n ${SHNG_TEST_REQUIRE_HARDWARE+x} ]]; then
+        ctest_cmd+=$(printf ' SHNG_TEST_REQUIRE_HARDWARE=%q' "$SHNG_TEST_REQUIRE_HARDWARE")
+    fi
+    ctest_cmd+=$(printf ' ctest --preset %q' "$preset-$config")
     if [[ $# -gt 0 ]]; then
-        local rc=0
-        run_test "$(printf 'cd %q && %q' "$tests_dir" "$bin_dir/safetyhook-ng.tests")$(printf ' %q' "$@")" 1 ||
-            rc=$?
-        exit "$rc"
+        ctest_cmd+=$(printf ' %q' "$@")
     fi
-
-    aggregates=$(list_aggregates "$tests_dir" "$config_name")
-    log "running safetyhook-ng.tests"
-    run_test "$(printf 'cd %q && %q' "$tests_dir" "$bin_dir/safetyhook-ng.tests")" 1 ||
-        failed+=("safetyhook-ng.tests")
-    while IFS=$'\x1f' read -r -a fields; do
-        [[ ${#fields[@]} -ge 2 ]] || continue
-        name=${fields[0]}
-        # Run from the directory of the add_test, as ctest does.
-        cmd=$(printf 'cd %q && %q' "$tests_dir" "${fields[1]}")
-        if [[ ${#fields[@]} -gt 2 ]]; then
-            cmd+=$(printf ' %q' "${fields[@]:2}")
-        fi
-        log "running $name"
-        catch=0
-        if [[ ${fields[1]##*/} == safetyhook-ng.tests* ]]; then
-            catch=1
-        fi
-        run_test "$cmd" "$catch" || failed+=("$name")
-    done <<<"$aggregates"
-
-    if [[ ${#failed[@]} -gt 0 ]]; then
-        log "failed: ${failed[*]}"
-        exit 1
-    fi
-    log "all test commands passed"
-    exit 0
+    guest "$ctest_cmd" || rc=$?
+    exit "$rc"
 }
 
 if [[ $1 == --stop ]]; then
