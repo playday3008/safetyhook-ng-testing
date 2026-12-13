@@ -51,9 +51,11 @@ shng_container_run() {
 
     # keep-id maps the host user into the container, so build/ stays owned by them. The shared
     # SELinux label (:z) lets containers of several presets use the checkout at the same time.
-    # CAP_PERFMON lets the default seccomp profile pass perf_event_open, which hardware
-    # breakpoints use.
-    exec podman run --rm "${platform[@]}" --userns=keep-id --cap-add=CAP_PERFMON \
+    # Hardware breakpoints use perf_event_open, which the default seccomp profile passes only
+    # with CAP_PERFMON, or, in the profile Ubuntu 26.04 ships (containers-common 0.66), only
+    # with CAP_SYS_ADMIN. Both stay inside the container's user namespace.
+    exec podman run --rm "${platform[@]}" --userns=keep-id \
+        --cap-add=CAP_PERFMON --cap-add=CAP_SYS_ADMIN \
         -v "$repo":/src:z -w /src "${env[@]}" \
         "$image" \
         bash -euo pipefail -c '
