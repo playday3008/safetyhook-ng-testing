@@ -2,7 +2,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 
 #include <algorithm>
@@ -40,6 +39,7 @@
 #include "support/code_buffer.hpp"
 #include "support/describe.hpp"
 #include "support/signal_stop_support.hpp"
+#include "support/time_scale.hpp"
 
 namespace {
     using namespace shng;
@@ -50,13 +50,6 @@ namespace {
 
     using ret43_hook = inline_hook<int(), stop_policies>;
     using retry_hook = inline_hook<int(), test::retry_policies<stop_policies>>;
-
-    /// tools/arm64-container.sh sets SHNG_TEST_UNDER_QEMU=1, as the tests run under qemu-user
-    /// there.
-    auto under_qemu() -> bool {
-        const char *v = std::getenv("SHNG_TEST_UNDER_QEMU");
-        return v != nullptr && v[0] == '1';
-    }
 
     /// The state letter /proc reports for thread `tid` of this process, or 0.
     auto task_state(pid_t tid) -> char {
@@ -109,18 +102,11 @@ namespace {
 
     /// A thread that cannot take the stop signal although signal_stop does not see it block
     /// the signal. Natively it is the parent side of a vfork, which sleeps uninterruptibly until
-    /// the child, waiting on a pipe, exits on release(). qemu-user runs vfork as fork, but a
-    /// guest thread there can simply block the signal: the SigBlk mask signal_stop reads is the
-    /// emulator's host mask, in which the guest's real-time signals have other numbers.
+    /// the child, waiting on a pipe, exits on release().
     class stalled_thread {
       public:
         stalled_thread() {
             REQUIRE(::pipe2(pipe_.data(), O_CLOEXEC) == 0);
-            if (under_qemu()) {
-                thread_ = std::thread([this] { block_and_wait(); });
-                wait_for([&] { return tid_.load() != 0; });
-                return;
-            }
             thread_ = std::thread([this] { run(); });
             wait_for([&] { return tid_.load() != 0; });
             for (int i = 0; i < 5000 && task_state(tid_.load()) != 'D'; ++i) {
@@ -158,21 +144,6 @@ namespace {
             }
             int status = 0;
             ok_.store(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status));
-        }
-
-        void block_and_wait() {
-            sigset_t set;
-            sigemptyset(&set);
-            for (int sig = SIGRTMIN; sig <= SIGRTMAX; ++sig) {
-                sigaddset(&set, sig);
-            }
-            pthread_sigmask(SIG_BLOCK, &set, nullptr);
-            tid_.store(static_cast<pid_t>(syscall(SYS_gettid)));
-            char       go      = 0;
-            const bool read_ok = ::read(pipe_[0], &go, 1) == 1;
-            // A stop signal left pending would end the process here.
-            pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
-            ok_.store(read_ok);
         }
 
         std::array<int, 2> pipe_ {-1, -1};
@@ -347,14 +318,10 @@ TEST_CASE("signal_stop no deadlock with malloc-hammering threads", "[threads]") 
 
     CHECK(failures == 0);
     // A deadlock would hang for good; the bound only has to separate that from slow progress.
-    // Under qemu-user the 100 freezes of four busy RV64 threads took up to 34 s.
-    CHECK(elapsed < (under_qemu() ? 120s : 30s));
+    CHECK(elapsed < 30s * time_scale());
 }
 
 TEST_CASE("signal_stop goes on without a thread that keeps the signal blocked", "[threads]") {
-    if (under_qemu()) {
-        SKIP("qemu-user shows its host signal mask, so a blocking guest thread is not seen");
-    }
     auto code = test::make_code(k_ret43);
     REQUIRE(code.address() != 0);
 
@@ -379,7 +346,7 @@ TEST_CASE("signal_stop goes on without a thread that keeps the signal blocked", 
     wait_for([&] { return blocked.load(); });
 
     options o;
-    o.freeze_timeout_ms = 1000;
+    o.freeze_timeout_ms = 1000 * time_scale();
     const auto start    = std::chrono::steady_clock::now();
     auto       h        = ret43_hook::create(code.as<int()>(), &seven, o);
     const auto elapsed  = std::chrono::steady_clock::now() - start;
@@ -395,15 +362,12 @@ TEST_CASE("signal_stop goes on without a thread that keeps the signal blocked", 
     INFO("error " << (h ? 0 : static_cast<int>(h.error().code)));
     CHECK(hooked);
     // The freeze waited only the settle grace for it, not the freeze timeout.
-    CHECK(elapsed < 500ms);
+    CHECK(elapsed < 500ms * time_scale());
     CHECK(still_spinning);
     CHECK(code.as<int()>()() == 43);
 }
 
 TEST_CASE("signal_stop retries when a thread takes the signal and then blocks it", "[threads]") {
-    if (under_qemu()) {
-        SKIP("qemu-user shows its host signal mask, so a blocking guest thread is not seen");
-    }
     const int sig = first_default_rt_signal();
     REQUIRE(sig != 0);
     // The first pass finds the waiter not blocking the signal, then its sigwaitinfo takes the
@@ -415,7 +379,7 @@ TEST_CASE("signal_stop retries when a thread takes the signal and then blocks it
     auto code = test::make_code(k_ret43);
     REQUIRE(code.address() != 0);
     options o;
-    o.freeze_timeout_ms = 1000;
+    o.freeze_timeout_ms = 1000 * time_scale();
     const auto start    = std::chrono::steady_clock::now();
     auto       h        = ret43_hook::create(code.as<int()>(), &seven, o);
     const auto elapsed  = std::chrono::steady_clock::now() - start;
@@ -429,7 +393,7 @@ TEST_CASE("signal_stop retries when a thread takes the signal and then blocks it
     CHECK(waiter.taken() == 1);
     CHECK(hooked);
     // A retry costs settle graces and a back-off, not the freeze timeout.
-    CHECK(elapsed < 500ms);
+    CHECK(elapsed < 500ms * time_scale());
     CHECK(code.as<int()>()() == 43);
 }
 
@@ -451,7 +415,7 @@ TEST_CASE("signal_stop fails cleanly when a thread cannot take the signal", "[th
     CHECK(stalled.release());
     REQUIRE_FALSE(h.has_value());
     CHECK(h.error().code == errc::thread_freeze_failed);
-    CHECK(elapsed < 2s);
+    CHECK(elapsed < 2s * time_scale());
     CHECK(bytes_at(code.address(), k_ret43.size()) == before);
     CHECK(code.as<int()>()() == 43);
 }
@@ -464,9 +428,7 @@ TEST_CASE("signal_stop freeze failure is not retried with the next form", "[thre
 
     stalled_thread stalled;
 
-    // Under qemu-user one RV64 freeze overran a 300 ms timeout by up to 275 ms, so the timeout
-    // there is long enough that one freeze plus that overrun stays well under two freezes.
-    const int timeout_ms = under_qemu() ? 1000 : 300;
+    const int timeout_ms = 300 * time_scale();
     options   o;
     o.freeze_timeout_ms     = timeout_ms;
     o.allow_scratch_clobber = true;
@@ -641,11 +603,6 @@ namespace {
 } // namespace
 
 TEST_CASE("signal_stop ignores a zombie thread-group leader", "[threads]") {
-    if (under_qemu()) {
-        // Checked with a plain C program: once the leader is a zombie, reading /proc/self/maps
-        // there kills qemu-user with an internal SIGSEGV.
-        SKIP("qemu-user crashes reading /proc/self/maps after the leader exits");
-    }
     const int status = run_after_leader_exit(&hook_after_leader_exit);
     INFO("child status " << status);
     REQUIRE(status != -1);
@@ -654,11 +611,6 @@ TEST_CASE("signal_stop ignores a zombie thread-group leader", "[threads]") {
 }
 
 TEST_CASE("proc_self_mem writes after the leader exits", "[threads]") {
-    if (under_qemu()) {
-        // Checked with a plain C program: once the leader is a zombie, reading /proc/self/maps
-        // there kills qemu-user with an internal SIGSEGV.
-        SKIP("qemu-user crashes reading /proc/self/maps after the leader exits");
-    }
     const int status = run_after_leader_exit(&proc_mem_after_leader_exit);
     INFO("child status " << status);
     REQUIRE(status != -1);
@@ -740,14 +692,14 @@ TEST_CASE("install times out on a freeze lock held by another thread - threads",
     REQUIRE(code.address() != 0);
     auto *target = code.as<int()>();
 
-    // Holds the freeze lock on another thread; gives it up after 3 s at the latest, so an
+    // Holds the freeze lock on another thread; gives it up after 3 s (scaled) at the latest, so an
     // install that ignores the timeout fails the checks below instead of hanging.
     std::atomic<bool> held {false};
     std::atomic<bool> release {false};
     std::thread       holder([&] {
         detail::freeze_lock_acquire();
         held.store(true);
-        const auto give_up = std::chrono::steady_clock::now() + 3s;
+        const auto give_up = std::chrono::steady_clock::now() + 3s * time_scale();
         while (!release.load() && std::chrono::steady_clock::now() < give_up) {
             std::this_thread::sleep_for(1ms);
         }
@@ -767,7 +719,7 @@ TEST_CASE("install times out on a freeze lock held by another thread - threads",
 
     REQUIRE_FALSE(hook.has_value());
     CHECK(hook.error().code == errc::thread_freeze_failed);
-    CHECK(elapsed < 1s);
+    CHECK(elapsed < 1s * time_scale());
     CHECK(std::memcmp(reinterpret_cast<const void *>(code.address()),
                       k_ret43.data(),
                       k_ret43.size()) == 0);
@@ -893,9 +845,8 @@ namespace {
     /// A T32 loop the absolute patch steals whole, spinning while the byte r2 points at is 0.
     struct thumb_loop {
         std::span<const std::uint8_t> code;
-        /// Offset of the instruction placed at the start of a page. qemu-user ends a translation
-        /// block at a page boundary and takes signals only between blocks, so this is where the
-        /// freeze can find the thread besides the loop's head.
+        /// Offset of the instruction placed at the start of a page, where the freeze can find
+        /// the thread besides the loop's head.
         std::size_t split;
         std::size_t stolen;
         /// Bytes from the trampoline's start to the end of the relocated loop.

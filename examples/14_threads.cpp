@@ -159,7 +159,7 @@ namespace {
     using compute_hook = shng::inline_hook<int(volatile int *, int),
                                            shng::with_threads<shng::default_policies, Threads>>;
 
-    // Modest counts: the example also runs under qemu-user and Wine, where each freeze is far
+    // Modest counts: the example also runs under Wine, where each freeze is far
     // slower than natively.
     constexpr std::size_t k_workers = 4;
     constexpr int         k_rounds  = 50;

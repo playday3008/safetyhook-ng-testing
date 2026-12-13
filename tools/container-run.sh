@@ -66,6 +66,9 @@ shng_container_run() {
     if [[ -n ${SHNG_TEST_REQUIRE_HARDWARE+x} ]]; then
         env+=(-e SHNG_TEST_REQUIRE_HARDWARE)
     fi
+    if [[ -n ${SHNG_TEST_TIME_SCALE+x} ]]; then
+        env+=(-e SHNG_TEST_TIME_SCALE)
+    fi
 
     # keep-id maps the host user into the container, so build/ stays owned by them. The shared
     # SELinux label (:z) lets containers of several presets use the checkout at the same time.

@@ -146,9 +146,9 @@ namespace {
 
         // Pin memory near the target, then retry. The window stays within direct-branch reach
         // of the target: half of Thumb's +/-16 MiB on ARM32, and 64 MiB elsewhere, which leaves
-        // room for a chunk even where the stack sits right next to the executable, as under
-        // qemu-user. Pinned chunks stay mapped for the rest of the process, even after every
-        // hook using them is gone, so reserve once, up front, for all the hooks you plan.
+        // room for a chunk even where the stack sits right next to the executable. Pinned chunks
+        // stay mapped for the rest of the process, even after every hook using them is gone, so
+        // reserve once, up front, for all the hooks you plan.
 #ifdef SHNG_ARCH_ARM32
         constexpr std::uintptr_t reach = std::uintptr_t {8} * 1024 * 1024;
 #else

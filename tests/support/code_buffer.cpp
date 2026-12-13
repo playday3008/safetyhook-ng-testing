@@ -26,9 +26,9 @@ namespace shng::test {
         std::expected<std::uintptr_t, error> mem = make_error(errc::no_memory_in_range);
 #ifdef SHNG_ARCH_RV64
         // Hooks that reach with JAL (a mid hook without scratch_register, a call site's thunk)
-        // need free memory within +/-1 MiB of the code. qemu-user can pack a mapping between
-        // the libraries and the stack with no such room, so a span with that much on each side
-        // is reserved, released and the code mapped in its middle.
+        // need free memory within +/-1 MiB of the code. Nothing guarantees that room beside an
+        // arbitrary mapping, so a span with that much on each side is reserved, released and the
+        // code mapped in its middle.
         constexpr std::size_t room = std::size_t {1} << 20;
         if (const auto span = os::allocate(len + (2 * room), os::access::none)) {
             os::free(*span, len + (2 * room));

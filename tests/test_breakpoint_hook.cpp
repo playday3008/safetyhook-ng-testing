@@ -3442,20 +3442,13 @@ namespace {
 TEST_CASE("reset takes its probe signal from the thread policy's range and gives it back",
           "[breakpoint]") {
     // Leaves the freeze one or two signals at the top of the range, whichever the C library
-    // has there. qemu-user cannot queue the guest's top four (61-64 under 11.1: no host
-    // signal is left for them), so there the range starts four lower.
+    // has there.
 #    ifdef SHNG_OS_FREEBSD
     // FreeBSD's real-time signals are 65-126, the C library's none of them.
     static_assert(SIGRTMAX - SIGRTMIN == 61);
     probe_in_range<60>();
 #    else
-    // NOLINTNEXTLINE(concurrency-mt-unsafe)
-    const char *qemu = std::getenv("SHNG_TEST_UNDER_QEMU");
-    if (qemu != nullptr && qemu[0] == '1') {
-        probe_in_range<25>();
-    } else {
-        probe_in_range<29>();
-    }
+    probe_in_range<29>();
 #    endif
 }
 #endif

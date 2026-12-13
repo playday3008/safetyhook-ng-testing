@@ -172,7 +172,7 @@ TEST_CASE("arm32 max_address rounds the highest mapping up to a GiB", "[os]") {
     // 2G/2G and 1G/3G splits.
     STATIC_REQUIRE(arm32_max_address(0x7F00'0000, k4) == (2 * gib) - k4);
     STATIC_REQUIRE(arm32_max_address(0x3F00'0000, k4) == gib - k4);
-    // qemu-user maps a 32-bit guest from 1 GiB up.
+    // A stack just above 1 GiB, as in a layout that maps its 32-bit address space from there.
     STATIC_REQUIRE(arm32_max_address(0x4097'B000, k4) == (2 * gib) - k4);
     // An arm64 kernel: the stack ends at 4 GiB less a page, with 4 KiB or 64 KiB pages.
     STATIC_REQUIRE(arm32_max_address(b32 - k4, k4) == b32 - k4);
@@ -205,8 +205,7 @@ TEST_CASE("arm32 max_address follows the layout in /proc/self/maps", "[os]") {
         REQUIRE(dash < space);
         const std::uint64_t lo = hex(l.substr(0, dash));
         const std::uint64_t hi = hex(l.substr(dash + 1, space - dash - 1));
-        // The vectors page sits at 0xFFFF0000, above the stack: named on a kernel, unnamed under
-        // qemu-user.
+        // The vectors page sits at 0xFFFF0000, above the stack.
         if (l.ends_with("[vectors]") || lo == 0xFFFF'0000U) {
             continue;
         }

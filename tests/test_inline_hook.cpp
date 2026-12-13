@@ -608,8 +608,7 @@ TEST_CASE("ARM64 hook keeps the landing pad of a BTI-guarded function", "[inline
         check_pad_hook<rel32_policies>(k_pacibsp43, 2);
     }
 #    ifdef SHNG_OS_LINUX
-    // Writes through /proc/self/mem leave the page protection, PROT_BTI included, untouched,
-    // also under qemu-user.
+    // Writes through /proc/self/mem leave the page protection, PROT_BTI included, untouched.
     using mem_policies = with_memory<rel32_policies, memory::linux_proc_self_mem>;
     SECTION("BTI c, proc_self_mem") {
         check_pad_hook<mem_policies>(k_bti43, 1);

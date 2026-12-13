@@ -37,6 +37,7 @@
 
 #include "support/code_buffer.hpp"
 #include "support/signal_stop_support.hpp"
+#include "support/time_scale.hpp"
 
 #if defined(SHNG_ARCH_ARM32) && defined(SHNG_TEST_INTERNALS)
 #    include "policy/posix/signal_freeze.hpp"
@@ -473,7 +474,7 @@ TEST_CASE("signal_stop no deadlock with malloc-hammering threads", "[threads]") 
     workers.stop();
 
     CHECK(failures == 0);
-    CHECK(elapsed < 30s);
+    CHECK(elapsed < 30s * time_scale());
 }
 
 TEST_CASE("signal_stop goes on without a thread that keeps the signal blocked", "[threads]") {
@@ -497,7 +498,7 @@ TEST_CASE("signal_stop goes on without a thread that keeps the signal blocked", 
     wait_for([&] { return blocked.load(); });
 
     options o;
-    o.freeze_timeout_ms = 1000;
+    o.freeze_timeout_ms = 1000 * time_scale();
     const auto start    = std::chrono::steady_clock::now();
     auto       h        = ret43_hook::create(code.as<int()>(), &seven, o);
     const auto elapsed  = std::chrono::steady_clock::now() - start;
@@ -513,7 +514,7 @@ TEST_CASE("signal_stop goes on without a thread that keeps the signal blocked", 
     INFO("error " << (h ? 0 : static_cast<int>(h.error().code)));
     CHECK(hooked);
     // The freeze waited only the settle grace for it, not the freeze timeout.
-    CHECK(elapsed < 500ms);
+    CHECK(elapsed < 500ms * time_scale());
     CHECK(still_spinning);
     CHECK(code.as<int()>()() == 43);
 }
@@ -533,7 +534,7 @@ TEST_CASE("signal_stop retries when a thread takes the signal and then blocks it
     auto code = test::make_code(k_ret43);
     REQUIRE(code.address() != 0);
     options o;
-    o.freeze_timeout_ms = 1000;
+    o.freeze_timeout_ms = 1000 * time_scale();
     const auto start    = std::chrono::steady_clock::now();
     auto       h        = ret43_hook::create(code.as<int()>(), &seven, o);
     const auto elapsed  = std::chrono::steady_clock::now() - start;
@@ -547,7 +548,7 @@ TEST_CASE("signal_stop retries when a thread takes the signal and then blocks it
     CHECK(waiter.taken() == 1);
     CHECK(hooked);
     // A retry costs settle graces and a back-off, not the freeze timeout.
-    CHECK(elapsed < 500ms);
+    CHECK(elapsed < 500ms * time_scale());
     CHECK(code.as<int()>()() == 43);
 }
 
@@ -591,7 +592,7 @@ TEST_CASE("signal_stop freezes more threads than the kernel queues signals for",
     wait_for([&] { return blocked.load() == count; });
 
     options o;
-    o.freeze_timeout_ms = 5000;
+    o.freeze_timeout_ms = 5000 * time_scale();
     const auto start    = std::chrono::steady_clock::now();
     unblock_at.store((start + 50ms).time_since_epoch().count());
     auto       h       = ret43_hook::create(code.as<int()>(), &seven, o);
@@ -607,7 +608,7 @@ TEST_CASE("signal_stop freezes more threads than the kernel queues signals for",
     CHECK(hooked);
     // The sends waited for the workers to unblock and take their signals, not for the timeout.
     CHECK(elapsed >= 50ms);
-    CHECK(elapsed < 2s);
+    CHECK(elapsed < 2s * time_scale());
     CHECK(code.as<int()>()() == 43);
 }
 
@@ -629,7 +630,7 @@ TEST_CASE("signal_stop fails cleanly when a thread cannot take the signal", "[th
     CHECK(stalled.release());
     REQUIRE_FALSE(h.has_value());
     CHECK(h.error().code == errc::thread_freeze_failed);
-    CHECK(elapsed < 2s);
+    CHECK(elapsed < 2s * time_scale());
     CHECK(bytes_at(code.address(), k_ret43.size()) == before);
     CHECK(code.as<int()>()() == 43);
 }
@@ -642,8 +643,8 @@ TEST_CASE("signal_stop freeze failure is not retried with the next form", "[thre
 
     stalled_thread stalled;
 
-    constexpr int timeout_ms = 300;
-    options       o;
+    const int timeout_ms = 300 * time_scale();
+    options   o;
     o.freeze_timeout_ms     = timeout_ms;
     o.allow_scratch_clobber = true;
     const auto short_hook =
@@ -819,14 +820,14 @@ TEST_CASE("install times out on a freeze lock held by another thread - threads",
     REQUIRE(code.address() != 0);
     auto *target = code.as<int()>();
 
-    // Holds the freeze lock on another thread; gives it up after 3 s at the latest, so an
+    // Holds the freeze lock on another thread; gives it up after 3 s (scaled) at the latest, so an
     // install that ignores the timeout fails the checks below instead of hanging.
     std::atomic<bool> held {false};
     std::atomic<bool> release {false};
     std::thread       holder([&] {
         detail::freeze_lock_acquire();
         held.store(true);
-        const auto give_up = std::chrono::steady_clock::now() + 3s;
+        const auto give_up = std::chrono::steady_clock::now() + 3s * time_scale();
         while (!release.load() && std::chrono::steady_clock::now() < give_up) {
             std::this_thread::sleep_for(1ms);
         }
@@ -846,7 +847,7 @@ TEST_CASE("install times out on a freeze lock held by another thread - threads",
 
     REQUIRE_FALSE(hook.has_value());
     CHECK(hook.error().code == errc::thread_freeze_failed);
-    CHECK(elapsed < 1s);
+    CHECK(elapsed < 1s * time_scale());
     CHECK(std::memcmp(reinterpret_cast<const void *>(code.address()),
                       k_ret43.data(),
                       k_ret43.size()) == 0);

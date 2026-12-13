@@ -235,7 +235,7 @@ namespace {
     // - errc::not_supported: Linux before 5.13 or with perf_event_paranoid above 2, a seccomp
     // filter or security
     //   module that refuses perf_event_open (the default in many containers), CPUs or emulators
-    //   without perf execute breakpoints (qemu-user among them), and virtual machines that drop
+    //   without perf execute breakpoints, and virtual machines that drop
     //   debug registers. os_code holds the system's error where there is one.
     // - errc::not_enough_space: every debug register is taken, by other hooks or a debugger; an
     //   ARM32 kernel that does not support the CPU's debug architecture (it reports none); or,

@@ -517,11 +517,6 @@ namespace {
         }
         return false;
     }
-
-    auto under_qemu() -> bool {
-        const char *v = std::getenv("SHNG_TEST_UNDER_QEMU");
-        return v != nullptr && v[0] == '1';
-    }
 } // namespace
 
 TEMPLATE_TEST_CASE("protect, restore and write keep the BTI guard of a code page",
@@ -535,9 +530,6 @@ TEMPLATE_TEST_CASE("protect, restore and write keep the BTI guard of a code page
         SKIP("this kernel or CPU has no BTI");
     }
     if (!smaps_bt(code.address())) {
-        if (under_qemu()) {
-            SKIP("qemu-user enforces PROT_BTI but lists no bt flag in /proc/self/smaps");
-        }
         FAIL("PROT_BTI is set, but /proc/self/smaps lists no bt flag for the page");
     }
 

@@ -26,6 +26,7 @@ add_executable(safetyhook-ng.tests
     test_mid_hook.cpp
     test_pointer_hook.cpp
     test_policy_concepts.cpp
+    test_time_scale.cpp
     test_rv64_inline_plan.cpp
     test_rv64_relocate.cpp
     test_rv64_stubs.cpp
@@ -115,7 +116,7 @@ set_target_properties(safetyhook-ng.tests PROPERTIES
 list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")
 include(Catch)
 # A hung test fails after its TIMEOUT instead of stalling the run. The limits are an order of
-# magnitude above the slowest emulated runs (qemu-user, TCG VMs), so slow emulation alone never
+# magnitude above the slowest emulated runs (TCG VMs), so slow emulation alone never
 # trips them; the multi-case aggregates below get the larger one.
 set(SHNG_TEST_TIMEOUT 600)
 set(SHNG_AGGREGATE_TEST_TIMEOUT 1200)

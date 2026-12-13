@@ -202,15 +202,7 @@ namespace {
         ok = check_pack<memory_pack<mem::linux_raw_syscall>>("linux_raw_syscall") && ok;
         // Writes through /proc/self/mem, which ignores page protection, so the code page is
         // never made writable.
-#    if defined(SHNG_ARCH_RV64) || defined(SHNG_ARCH_ARM32)
-        if (std::getenv("SHNG_TEST_UNDER_QEMU") != nullptr) {
-            std::println("linux_proc_self_mem: skipped, qemu-user misses writes through it");
-        } else {
-            ok = check_pack<memory_pack<mem::linux_proc_self_mem>>("linux_proc_self_mem") && ok;
-        }
-#    else
         ok = check_pack<memory_pack<mem::linux_proc_self_mem>>("linux_proc_self_mem") && ok;
-#    endif
 #elifdef SHNG_OS_FREEBSD
         ok = check_pack<memory_pack<mem::freebsd_raw_syscall>>("freebsd_raw_syscall") && ok;
         // /proc/curproc/mem exists only when procfs is mounted, which FreeBSD does not do by

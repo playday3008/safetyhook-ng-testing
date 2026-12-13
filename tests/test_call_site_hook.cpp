@@ -1010,8 +1010,8 @@ TEST_CASE("RV64 call site JAL ra beyond 1 MiB goes through a thunk in JAL reach"
     REQUIRE(buf.address() != 0);
     const auto entry = buf.as<int()>();
     const auto site  = buf.address() + k_prologue.size();
-    // 16 to 80 MiB away: beyond JAL reach. Under qemu-user, memory the emulator itself maps
-    // is hidden from the guest's view, so several distances are tried.
+    // 16 to 80 MiB away: beyond JAL reach. Memory near the site may already be taken, so several
+    // distances are tried.
     const auto far = test::make_code_away(site, std::uintptr_t {16} << 20, k_ret3);
     if (far.address() == 0) {
         SKIP("no page could be mapped 16 to 80 MiB from the call site");
