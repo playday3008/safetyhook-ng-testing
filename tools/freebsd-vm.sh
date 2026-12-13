@@ -31,6 +31,8 @@
 # the repository. A running VM and a provisioned overlay are reused. The exit code is ctest's
 # (riscv64: 1 if any test command failed), or that of the step that failed before it.
 set -euo pipefail
+# shellcheck source=tools/edk2-riscv.sh
+source "$(dirname "${BASH_SOURCE[0]}")/edk2-riscv.sh"
 
 readonly release=15.1-RELEASE
 readonly guest_user=shng
@@ -301,49 +303,6 @@ fetch_arm32_sysroot() {
     touch "$sysroot/.complete"
 }
 
-# Prints the EDK2 RISC-V code and variable store images, one per line.
-find_riscv_firmware() {
-    local dir
-    if [[ -n ${SHNG_EDK2_RISCV_CODE:-} || -n ${SHNG_EDK2_RISCV_VARS:-} ]]; then
-        [[ -f ${SHNG_EDK2_RISCV_CODE:-} && -f ${SHNG_EDK2_RISCV_VARS:-} ]] ||
-            die "SHNG_EDK2_RISCV_CODE and SHNG_EDK2_RISCV_VARS must both name existing files"
-        printf '%s\n' "$SHNG_EDK2_RISCV_CODE" "$SHNG_EDK2_RISCV_VARS"
-        return 0
-    fi
-    # Fedora (edk2-riscv64), Arch (edk2-riscv), Debian and Ubuntu (qemu-efi-riscv64).
-    for dir in /usr/share/edk2/riscv /usr/share/edk2/riscv64 /usr/share/qemu-efi-riscv64; do
-        if [[ -f $dir/RISCV_VIRT_CODE.fd && -f $dir/RISCV_VIRT_VARS.fd ]]; then
-            printf '%s\n' "$dir/RISCV_VIRT_CODE.fd" "$dir/RISCV_VIRT_VARS.fd"
-            return 0
-        fi
-    done
-    # The build QEMU itself ships, installed under its data directory.
-    for dir in /usr/share/qemu /usr/local/share/qemu; do
-        if [[ -f $dir/edk2-riscv-code.fd && -f $dir/edk2-riscv-vars.fd ]]; then
-            printf '%s\n' "$dir/edk2-riscv-code.fd" "$dir/edk2-riscv-vars.fd"
-            return 0
-        fi
-    done
-    die "no EDK2 RISC-V firmware found in /usr/share/edk2/riscv, /usr/share/edk2/riscv64," \
-        "/usr/share/qemu-efi-riscv64, /usr/share/qemu or /usr/local/share/qemu; install it" \
-        "(edk2-riscv64 on Fedora, qemu-efi-riscv64 on Debian) or set SHNG_EDK2_RISCV_CODE" \
-        "and SHNG_EDK2_RISCV_VARS"
-}
-
-# Copies the firmware into the VM's state, padded to the 32 MiB the virt machine's flash banks
-# require. boot_vm starts each boot from a fresh copy of the variable store template.
-prepare_firmware() {
-    local fw
-    [[ -f $state/edk2-code.fd && -f $state/edk2-vars-template.fd ]] && return 0
-    mapfile -t fw < <(find_riscv_firmware)
-    log "using EDK2 firmware ${fw[0]}"
-    cp "${fw[0]}" "$state/edk2-code.fd.part"
-    cp "${fw[1]}" "$state/edk2-vars-template.fd.part"
-    truncate -s 32M "$state/edk2-code.fd.part" "$state/edk2-vars-template.fd.part"
-    mv "$state/edk2-code.fd.part" "$state/edk2-code.fd"
-    mv "$state/edk2-vars-template.fd.part" "$state/edk2-vars-template.fd"
-}
-
 make_seed() {
     local dir
     dir=$(mktemp -d)
@@ -393,7 +352,7 @@ prepare_disk() {
         ssh-keygen -q -t ed25519 -N '' -C "safetyhook-ng-freebsd-vm" -f "$key"
     fi
     if [[ $arch == riscv64 ]]; then
-        prepare_firmware
+        shng_edk2_riscv_prepare "$state"
     else
         [[ -f $seed ]] || make_seed
     fi
