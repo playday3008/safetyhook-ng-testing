@@ -6,7 +6,8 @@
 #   tools/freebsd-vm.sh <riscv64|armv7> --sysroot
 #
 # amd64 and aarch64 build natively in the guest and run ctest there. They boot the cloud-init
-# image, which provisions itself on first boot.
+# image, which provisions itself on first boot. The aarch64 VM runs under TCG, so its tests get
+# SHNG_TEST_TIME_SCALE, 4 unless set non-empty.
 #
 # riscv64 has no cloud-init image, and building in a TCG guest would take hours. The script
 # provisions the guest once over its serial console, cross-builds on the host with the
@@ -14,10 +15,11 @@
 # checkout and the build tree into the guest at the absolute paths the build tree was configured
 # with, and runs ctest --preset <preset>-<config> there. FreeBSD publishes no riscv64 packages for
 # 15.1, so the script cross-builds CMake from its checksum-pinned source once and copies it into
-# the guest. SHNG_TEST_TIME_SCALE reaches the tests, 4 unless set, and SHNG_TEST_REQUIRE_HARDWARE
-# when it is set. With --sysroot, it only fetches the sysroot the freebsd-rv64 toolchain file
-# expects, and boots nothing. The EDK2 RISC-V firmware is taken from SHNG_EDK2_RISCV_CODE and
-# SHNG_EDK2_RISCV_VARS when both are set, else from the first known location that has it.
+# the guest. SHNG_TEST_TIME_SCALE reaches the tests, 4 unless set non-empty, and
+# SHNG_TEST_REQUIRE_HARDWARE when it is set. With --sysroot, it only fetches the sysroot the
+# freebsd-rv64 toolchain file expects, and boots nothing. The EDK2 RISC-V firmware is taken from
+# SHNG_EDK2_RISCV_CODE and SHNG_EDK2_RISCV_VARS when both are set, else from the first known
+# location that has it.
 #
 # armv7 has no VM of its own: FreeBSD publishes armv7 only as a board image. It boots the aarch64
 # VM (--stop stops that VM too), cross-builds with the freebsd-arm32 toolchain file and runs the
@@ -619,7 +621,7 @@ run_cross() {
         guest "$(printf 'tar -xf - -C %q' "$build_dir")"
 
     # Both guests run under TCG, which the tests' timing bounds allow for at a scale of 4.
-    scale=${SHNG_TEST_TIME_SCALE-4}
+    scale=${SHNG_TEST_TIME_SCALE:-4}
     ctest_cmd=$(printf 'cd %q && env SHNG_TEST_TIME_SCALE=%q' "$src_dir" "$scale")
     if [[ -n ${SHNG_TEST_REQUIRE_HARDWARE+x} ]]; then
         ctest_cmd+=$(printf ' SHNG_TEST_REQUIRE_HARDWARE=%q' "$SHNG_TEST_REQUIRE_HARDWARE")
@@ -667,7 +669,11 @@ build_cmd=$(printf 'cd src && cmake --preset %q && cmake --build --preset %q' \
     "$preset" "$preset-$config")
 guest "$build_cmd"
 
-ctest_cmd=$(printf 'cd src && ctest --preset %q' "$preset-$config")
+scale=
+if [[ $arch == aarch64 ]]; then
+    scale=$(printf ' SHNG_TEST_TIME_SCALE=%q' "${SHNG_TEST_TIME_SCALE:-4}")
+fi
+ctest_cmd=$(printf 'cd src && env%s ctest --preset %q' "$scale" "$preset-$config")
 if [[ $# -gt 0 ]]; then
     ctest_cmd+=$(printf ' %q' "$@")
 fi

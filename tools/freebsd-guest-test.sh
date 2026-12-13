@@ -30,7 +30,10 @@ amd64() {
     return "$status"
 }
 
+# The aarch64 guest runs under TCG on the x86_64 runner, which the tests' timing bounds allow for
+# at a scale of 4.
 aarch64() {
+    export SHNG_TEST_TIME_SCALE="${SHNG_TEST_TIME_SCALE:-4}"
     status=0
     tests=build/freebsd-arm64-clang/tests
     cmake --preset freebsd-arm64-clang || status=1
