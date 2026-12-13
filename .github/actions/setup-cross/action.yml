@@ -3,7 +3,7 @@ description: Install a GCC cross toolchain with its sysroot, and qemu-user to ru
 
 inputs:
   triple:
-    description: GNU triple of an Ubuntu cross toolchain, such as riscv64-linux-gnu
+    description: GNU triple of an Ubuntu cross toolchain, such as arm-linux-gnueabihf
     required: false
     default: ''
   gcc-version:
@@ -11,9 +11,13 @@ inputs:
     required: false
     default: ''
   bootlin:
-    description: Architecture of a Bootlin musl toolchain pinned in tools/bootlin.sha256, such as riscv64-lp64d
+    description: Architecture of a Bootlin toolchain pinned in tools/bootlin.sha256, such as riscv64-lp64d
     required: false
     default: ''
+  bootlin-libc:
+    description: C library of that Bootlin toolchain, musl or glibc
+    required: false
+    default: musl
 
 runs:
   using: composite
@@ -33,6 +37,6 @@ runs:
         fi
         bootlin=${{ inputs.bootlin }}
         if [ -n "$bootlin" ]; then
-          sudo tools/install-bootlin.sh "$bootlin"
-          echo "/opt/$bootlin--musl/bin" >> "$GITHUB_PATH"
+          sudo tools/install-bootlin.sh "$bootlin" ${{ inputs.bootlin-libc }}
+          echo "/opt/$bootlin--${{ inputs.bootlin-libc }}/bin" >> "$GITHUB_PATH"
         fi

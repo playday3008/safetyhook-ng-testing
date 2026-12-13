@@ -81,8 +81,8 @@ jobs:
           - { preset: linux-arm64-clang,      variants: static shared module, runner: ubuntu-26.04-arm, toolchain: llvm, lib_only: true, exports: true, hardware: true }
           - { preset: linux-arm64-musl-gcc,   variants: static shared module, runner: ubuntu-26.04-arm, container: arm64, hardware: true }
           - { preset: linux-arm64-musl-clang, variants: static shared module, runner: ubuntu-26.04-arm, container: arm64, hardware: true }
-          - { preset: linux-rv64-gcc,         variants: static shared module, runner: ubuntu-26.04, cross: riscv64-linux-gnu }
-          - { preset: linux-rv64-clang,       variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, cross: riscv64-linux-gnu }
+          - { preset: linux-rv64-gcc,         variants: static shared module, runner: ubuntu-26.04, bootlin: riscv64-lp64d, bootlin_libc: glibc }
+          - { preset: linux-rv64-clang,       variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, bootlin: riscv64-lp64d, bootlin_libc: glibc }
           - { preset: linux-rv64-musl-gcc,    variants: static shared module, runner: ubuntu-26.04, bootlin: riscv64-lp64d }
           - { preset: linux-rv64-musl-clang,  variants: static shared module, runner: ubuntu-26.04, toolchain: llvm, bootlin: riscv64-lp64d }
           - { preset: linux-arm32-gcc,        variants: static shared module, runner: ubuntu-26.04, cross: arm-linux-gnueabihf }
@@ -147,6 +147,7 @@ jobs:
           triple: ${{ matrix.cross }}
           gcc-version: ${{ env.GCC_VERSION }}
           bootlin: ${{ matrix.bootlin }}
+          bootlin-libc: ${{ matrix.bootlin_libc || 'musl' }}
 
       - name: Static
         if: ${{ !cancelled() && contains(matrix.variants, 'static') }}
