@@ -5,32 +5,37 @@
 #   tools/linux-vm.sh <guest> --ssh [command...]
 #   tools/linux-vm.sh <guest> --stop
 #
-# <guest> is arm32-glibc. The preset is built beforehand, on the host or in a container
-# (tools/cross-container.sh). The script boots the guest unless it runs already, syncs the checkout
-# (without build/ and .git/) and build/<preset> into the guest at the absolute paths the build tree
-# was configured with (CMAKE_HOME_DIRECTORY, so /src for a container build), checks that the test
-# executable loads there, and runs ctest --preset <preset>-<config> in the guest's checkout.
+# <guest> is arm32-glibc or arm32-musl. The preset is built beforehand, on the host or in a
+# container (tools/cross-container.sh). The script boots the guest unless it runs already, syncs the
+# checkout (without build/ and .git/) and build/<preset> into the guest at the absolute paths the
+# build tree was configured with (CMAKE_HOME_DIRECTORY, so /src for a container build), checks that
+# the test executable loads there, and runs ctest --preset <preset>-<config> in the guest's
+# checkout. A diskless guest keeps both on a tmpfs mounted at the checkout path, which holds one
+# build tree at a time.
 # SHNG_TEST_REQUIRE_HARDWARE and SHNG_TEST_TIME_SCALE reach the tests when they are set.
 #
 # --ssh boots the guest if needed and opens a shell in it, or runs <command> there. --stop powers
 # the guest off.
 #
-# Each guest keeps its image, kernel, initrd, disk overlay, cloud-init seed, ssh key, serial.log
-# and qemu.pid under ${XDG_CACHE_HOME:-$HOME/.cache}/safetyhook-ng/linux/<guest>/, never in the
-# repository. Every download is verified against its published checksum before use. A running
-# guest and a provisioned overlay are reused. Every mode but --stop holds the lock file there, so
-# a second run against the same guest fails at once instead of interleaving with the first. The
-# exit code is ctest's, or 1 when a step before it fails or the guest dies.
+# Each guest keeps its image, kernel, initrd (and modloop), disk overlay, cloud-init seed, ssh key,
+# serial.log and qemu.pid under ${XDG_CACHE_HOME:-$HOME/.cache}/safetyhook-ng/linux/<guest>/,
+# never in the repository. Every download is verified against its published checksum before use.
+# A running guest and a provisioned overlay are reused. A test run holds the lock file there, so a
+# second run against the same guest fails at once instead of interleaving with the first; --ssh
+# holds it only while it boots the guest, and releases it before the session starts. The exit code
+# is ctest's, or 1 when a step before it fails or the guest dies.
 set -euo pipefail
 
 readonly ubuntu_release=26.04
 readonly ubuntu_serial=release-20261129
+readonly alpine_branch=v3.25
+readonly alpine_release=3.25.0
 
 usage() {
     echo "usage: $0 <guest> <preset> [debug|release] [ctest-args...]" >&2
     echo "       $0 <guest> --ssh [command...]" >&2
     echo "       $0 <guest> --stop" >&2
-    echo "guests: arm32-glibc" >&2
+    echo "guests: arm32-glibc arm32-musl" >&2
     exit 2
 }
 
@@ -48,8 +53,9 @@ guest_name=$1
 shift
 
 # Per guest: the ssh port, how long the first boot may take, where its files come from, the qemu
-# machine, its nic and disk device models, the kernel command line, the login user and the command
-# that runs a command as root (empty when the user is root).
+# machine, its nic and disk device models (no disk model: diskless), the kernel command line, the
+# unprivileged user that syncs and runs the tests, and the login that checks, sets up, prepares and
+# stops the guest with the command that runs a command as root (empty when that login is root).
 case $guest_name in
     arm32-glibc)
         port=2230
@@ -62,7 +68,27 @@ case $guest_name in
         disk_model=virtio-blk-pci
         cmdline="root=LABEL=cloudimg-rootfs ro console=ttyAMA0"
         guest_user=shng
+        admin_user=shng
         as_root=sudo
+        ;;
+    arm32-musl)
+        port=2231
+        # TCG, and every boot installs packages.
+        boot_timeout=1800
+        distro=alpine
+        alpine_arch=armv7
+        # The kernel has no LPAE, so it cannot reach what virt places above 4 GiB otherwise.
+        # shellcheck disable=SC2054
+        qemu=(qemu-system-arm -M virt,highmem=off -cpu cortex-a15 -smp 4 -m 2G)
+        # The kernel has no PCI host driver for virt.
+        nic_model=virtio-net-device
+        disk_model=
+        # Set at boot: it names the port the modloop and the ssh key are served on.
+        cmdline=
+        guest_user=shng
+        # The netboot system has only root until the boot setup adds the test user.
+        admin_user=root
+        as_root=
         ;;
     *)
         usage
@@ -78,6 +104,12 @@ case $distro in
         kernel=$state/$ubuntu_prefix-$ubuntu_serial-vmlinuz
         initrd=$state/$ubuntu_prefix-$ubuntu_serial-initrd
         ;;
+    alpine)
+        alpine_prefix=alpine-netboot-$alpine_release-$alpine_arch
+        kernel=$state/$alpine_prefix-vmlinuz-lts
+        initrd=$state/$alpine_prefix-initramfs-lts
+        modloop=$state/$alpine_prefix-modloop-lts
+        ;;
 esac
 key=$state/id_ed25519
 overlay=$state/overlay.qcow2
@@ -85,6 +117,9 @@ overlay=$state/overlay.qcow2
 overlay_id=$state/overlay.id
 seed_dir=$state/seed
 seed=$state/seed.iso
+# What a netboot guest fetches from the host while it boots.
+www_dir=$state/www
+http_log=$state/http.log
 pidfile=$state/qemu.pid
 serial_log=$state/serial.log
 # The boot id of the boot wait_ready last found stable.
@@ -93,13 +128,33 @@ lockfile=$state/lock
 # Written by the last provisioning command, so its presence means every earlier one ran.
 readonly provisioned_marker=/var/lib/shng-provisioned
 # A guest shell snippet that exits 1 while provisioning runs, and prints why and exits 3 when it
-# ended without making the guest usable.
+# ended without making the guest usable; a command run as root once per boot, when the boot is
+# found stable; and whether the guest boots over the network from files this run serves.
+boot_setup=
+netboot=
 case $distro in
     ubuntu)
         provisioned_check="if ! test -f $provisioned_marker; then"
         provisioned_check+=" cloud-init status 2>/dev/null | grep -qx 'status: error' &&"
         provisioned_check+=" { echo 'cloud-init failed (cloud-init status: error)'; exit 3; };"
         provisioned_check+=" exit 1; fi"
+        ;;
+    alpine)
+        # The initramfs installs the packages before init starts sshd.
+        provisioned_check=
+        # The RTC driver is a module the initramfs lacks, so init falls back to swclock, which
+        # starts at the build date. Synced mtimes would lie in the guest's future.
+        boot_setup="modprobe rtc-pl031 && hwclock -s && sysctl -qw kernel.perf_event_paranoid=2"
+        # The test user logs in with root's key and may use doas without a password, as the
+        # glibc guests' user may use sudo. OpenSSH refuses any login to an account whose password
+        # field starts with '!', which is how adduser -D leaves it.
+        boot_setup+=" && { id $guest_user >/dev/null 2>&1 || adduser -D $guest_user; }"
+        boot_setup+=" && sed -i 's/^$guest_user:!:/$guest_user:*:/' /etc/shadow"
+        boot_setup+=" && install -d -m 700 -o $guest_user -g $guest_user /home/$guest_user/.ssh"
+        boot_setup+=" && install -m 600 -o $guest_user -g $guest_user /root/.ssh/authorized_keys"
+        boot_setup+=" /home/$guest_user/.ssh/authorized_keys"
+        boot_setup+=" && echo 'permit nopass $guest_user' >/etc/doas.d/$guest_user.conf"
+        netboot=1
         ;;
 esac
 
@@ -112,10 +167,21 @@ ssh_opts=(-i "$key" -p "$port"
     -o ControlMaster=no -o ControlPath=none
     -o ServerAliveInterval=15 -o ServerAliveCountMax=8)
 
-guest() {
+# Runs <command> in the guest as <user>.
+ssh_as() {
+    local user=$1
+    shift
     # The command is built on this side, quoted for the guest shell.
     # shellcheck disable=SC2029
-    ssh "${ssh_opts[@]}" "$guest_user@127.0.0.1" "$@"
+    ssh "${ssh_opts[@]}" "$user@127.0.0.1" "$@"
+}
+
+guest() {
+    ssh_as "$guest_user" "$@"
+}
+
+admin() {
+    ssh_as "$admin_user" "$@"
 }
 
 # Prints the ssh command line for rsync -e, which splits on spaces and honors single quotes, a
@@ -180,18 +246,29 @@ stop_vm() {
         rm -f "$pidfile"
         return 0
     fi
-    log "shutting down the $guest_name guest"
-    guest "${as_root:+$as_root }poweroff" >/dev/null 2>&1 || true
-    if ! wait_qemu_exit "$pid" 300; then
-        log "the guest did not power off, terminating qemu"
-        kill -TERM "$pid" 2>/dev/null || true
-        if ! wait_qemu_exit "$pid" 10; then
-            log "qemu did not exit, killing it"
-            kill -KILL "$pid" 2>/dev/null || true
-            wait_qemu_exit "$pid" 10 || die "qemu (pid $pid) survived SIGKILL"
+    if [[ -n $netboot && ! -f $ready_stamp ]]; then
+        # Its sshd may never come up, and it has no disk to shut down cleanly.
+        log "the $guest_name guest never became ready, terminating qemu"
+        kill_qemu "$pid"
+    else
+        log "shutting down the $guest_name guest"
+        admin "${as_root:+$as_root }poweroff" >/dev/null 2>&1 || true
+        if ! wait_qemu_exit "$pid" 300; then
+            log "the guest did not power off, terminating qemu"
+            kill_qemu "$pid"
         fi
     fi
     rm -f "$pidfile"
+}
+
+# Sends qemu (<pid>) SIGTERM, and SIGKILL if it still runs 10 s later.
+kill_qemu() {
+    kill -TERM "$1" 2>/dev/null || true
+    if ! wait_qemu_exit "$1" 10; then
+        log "qemu did not exit, killing it"
+        kill -KILL "$1" 2>/dev/null || true
+        wait_qemu_exit "$1" 10 || die "qemu (pid $1) survived SIGKILL"
+    fi
 }
 
 # Downloads <url> to <file> unless it is there already.
@@ -220,6 +297,24 @@ fetch_verified() {
         die "checksum mismatch for $url (got $got, want $want)"
     fi
     mv "$file.part" "$file"
+}
+
+# The netboot directory publishes no checksums, so the files come from the release's netboot
+# tarball, which has a published .sha512.
+fetch_alpine() {
+    local url=https://dl-cdn.alpinelinux.org/alpine/$alpine_branch/releases/$alpine_arch
+    local tarball=$state/$alpine_prefix.tar.gz tmp=$state/netboot f
+    [[ -f $kernel && -f $initrd && -f $modloop ]] && return 0
+    download "$url/$alpine_prefix.tar.gz.sha512" "$tarball.sha512"
+    fetch_verified "$url/$alpine_prefix.tar.gz" "$tarball" sha512sum "$tarball.sha512" \
+        "$alpine_prefix.tar.gz"
+    rm -rf "$tmp"
+    mkdir "$tmp"
+    tar -xzf "$tarball" -C "$tmp" boot/vmlinuz-lts boot/initramfs-lts boot/modloop-lts
+    for f in vmlinuz-lts initramfs-lts modloop-lts; do
+        mv "$tmp/boot/$f" "$state/$alpine_prefix-$f"
+    done
+    rm -rf "$tmp" "$tarball"
 }
 
 fetch_ubuntu() {
@@ -281,13 +376,10 @@ EOF
     fi
 }
 
-# Creates the ssh key and the seed, and a fresh overlay unless the current one was provisioned from
-# the same base image and seed (which holds the key).
+# Creates the seed, and a fresh overlay unless the current one was provisioned from the same base
+# image and seed (which holds the key).
 prepare_disk() {
     local id
-    if [[ ! -f $key ]]; then
-        ssh-keygen -q -t ed25519 -N '' -C "safetyhook-ng-linux-vm-$guest_name" -f "$key"
-    fi
     make_seed
     id=$({ echo "$image"; cat "$seed_dir/meta-data" "$seed_dir/user-data"; } | sha256sum)
     if [[ ! -f $overlay || ! -f $overlay_id || $(<"$overlay_id") != "$id" ]]; then
@@ -295,6 +387,48 @@ prepare_disk() {
         qemu-img create -q -f qcow2 -F qcow2 -b "$image" "$overlay" 20G
         echo "$id" >"$overlay_id"
     fi
+}
+
+# Serves <dir> over HTTP on a free port of the host's loopback, which qemu's user network shows the
+# guest as 10.0.2.2, and sets http_port.
+serve_http() {
+    local i
+    # The server must not keep the lock should this run die without stopping it.
+    python3 -I -u -m http.server 0 --bind 127.0.0.1 --directory "$1" \
+        >"$http_log" 2>&1 {lock_fd}>&- &
+    http_pid=$!
+    for ((i = 0; i < 100; i++)); do
+        http_port=$(sed -n 's/^Serving HTTP on [^ ]* port \([0-9]*\) .*/\1/p' "$http_log")
+        [[ -z $http_port ]] || return 0
+        kill -0 "$http_pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    die "the HTTP server did not start; see $http_log"
+}
+
+stop_http() {
+    [[ -n ${http_pid-} ]] || return 0
+    kill "$http_pid" 2>/dev/null || true
+    wait "$http_pid" 2>/dev/null || true
+    http_pid=
+}
+
+# Serves the modloop and the ssh key for the guest's boot and sets the kernel command line: the
+# initramfs installs the packages and sshd from the repository (over http, as it has no CA
+# certificates; apk checks the index signature and the package hashes), and the booted system
+# fetches the modloop and root's authorized_keys from the host. A literal key cannot go on the
+# command line, since the initramfs splits it at spaces.
+serve_netboot() {
+    rm -rf "$www_dir"
+    mkdir "$www_dir"
+    ln "$modloop" "$www_dir/modloop-lts"
+    cp "$key.pub" "$www_dir/authorized_keys"
+    serve_http "$www_dir"
+    local host=http://10.0.2.2:$http_port
+    cmdline="console=ttyAMA0 ip=dhcp"
+    cmdline+=" alpine_repo=http://dl-cdn.alpinelinux.org/alpine/$alpine_branch/main"
+    cmdline+=" modloop=$host/modloop-lts ssh_key=$host/authorized_keys"
+    cmdline+=" pkgs=libstdc++,cmake,rsync,doas"
 }
 
 boot_vm() {
@@ -324,16 +458,53 @@ take_lock() {
     flock -n "$lock_fd"
 }
 
-# Boots the guest unless it runs already and waits until it is ready.
+# Boots the guest unless it runs already and waits until it is ready. A netboot guest whose boot
+# never became ready is booted afresh: its command line names the port of a server that is gone.
 start_vm() {
-    if ! vm_pid >/dev/null; then
-        case $distro in
-            ubuntu) fetch_ubuntu ;;
-        esac
-        prepare_disk
-        boot_vm
+    local pid booted=
+    if [[ -n $netboot && ! -f $ready_stamp ]] && pid=$(vm_pid); then
+        log "the $guest_name guest never became ready, booting it afresh"
+        kill_qemu "$pid"
+        rm -f "$pidfile"
     fi
-    wait_ready
+    if ! vm_pid >/dev/null; then
+        if [[ ! -f $key ]]; then
+            ssh-keygen -q -t ed25519 -N '' -C "safetyhook-ng-linux-vm-$guest_name" -f "$key"
+        fi
+        case $distro in
+            ubuntu)
+                fetch_ubuntu
+                prepare_disk
+                ;;
+            alpine)
+                command -v python3 >/dev/null || die "python3 is needed to serve the netboot files"
+                fetch_alpine
+                serve_netboot
+                ;;
+        esac
+        boot_vm
+        booted=1
+        [[ -z $netboot ]] || unready_boot=1
+    fi
+    wait_ready "$booted"
+    unready_boot=
+    stop_http
+}
+
+# Stops the HTTP server, and a netboot guest this run booted that is not ready yet. Run by the
+# EXIT trap.
+# shellcheck disable=SC2329
+on_exit() {
+    local pid
+    stop_http
+    if [[ -n ${unready_boot-} ]]; then
+        unready_boot=
+        if pid=$(vm_pid); then
+            log "stopping the $guest_name guest, which never became ready"
+            kill_qemu "$pid"
+        fi
+        rm -f "$pidfile"
+    fi
 }
 
 # Sets boot_id to the guest's boot id once provisioning finished and the tools are there. Fails
@@ -344,17 +515,29 @@ ready_check() {
     check="${provisioned_check:+$provisioned_check; }for t in cmake rsync; do"
     check+=" command -v \$t >/dev/null || { echo \"\$t is not installed\"; exit 3; }; done;"
     check+=" cat /proc/sys/kernel/random/boot_id"
-    out=$(guest "$check" 2>/dev/null) || rc=$?
+    out=$(admin "$check" 2>/dev/null) || rc=$?
     ((rc != 3)) || die "provisioning the $guest_name guest failed: $out; see $serial_log"
     ((rc == 0)) || return 1
     boot_id=$out
 }
 
+# Serial console lines after which a boot cannot become ready.
+boot_failure='Kernel panic - not syncing|Gave up waiting for root'
+boot_failure+='|emergency recovery shell|packages install completed with errors'
+readonly boot_failure
+# One line naming what a moving package branch may change between boots.
+# shellcheck disable=SC2016
+versions='printf "kernel %s, %s, %s\n" "$(uname -r)" "$(cmake --version | head -n 1)"'
+# shellcheck disable=SC2016
+versions+=' "$(rsync --version | head -n 1 | tr -s " ")"'
+readonly versions
+
 # Ready means provisioned, and the same boot (by boot id) on two checks 20 s apart: cloud-init or
 # a package may reboot the guest during its first boot, past the point where it first looks ready.
-# A boot found stable once stays so for later runs.
+# A boot found stable once stays so for later runs. A non-empty <booted> says this run booted the
+# guest, which it then stops when the guest is not ready in time.
 wait_ready() {
-    local deadline=$((SECONDS + boot_timeout)) boot
+    local booted=$1 deadline=$((SECONDS + boot_timeout)) boot pid
     while true; do
         if ready_check; then
             boot=$boot_id
@@ -363,6 +546,11 @@ wait_ready() {
             fi
             sleep 20
             if ready_check && [[ $boot_id == "$boot" ]]; then
+                if [[ -n $boot_setup ]]; then
+                    admin "$boot_setup" >/dev/null ||
+                        die "setting up the $guest_name guest failed; see $serial_log"
+                fi
+                log "$guest_name guest: $(admin "$versions" 2>/dev/null)"
                 echo "$boot" >"$ready_stamp"
                 return
             fi
@@ -370,10 +558,18 @@ wait_ready() {
         if ! vm_pid >/dev/null; then
             die "qemu exited; see $serial_log"
         fi
-        if grep -qaE 'Kernel panic - not syncing|Gave up waiting for root' "$serial_log" 2>/dev/null; then
-            die "the guest kernel failed to boot; see $serial_log"
+        if grep -qaE "$boot_failure" "$serial_log" 2>/dev/null; then
+            if pid=$(vm_pid); then
+                kill_qemu "$pid"
+            fi
+            rm -f "$pidfile"
+            die "the guest failed to boot; see $serial_log"
         fi
         if ((SECONDS >= deadline)); then
+            if [[ -n $booted ]] && pid=$(vm_pid); then
+                kill_qemu "$pid"
+                rm -f "$pidfile"
+            fi
             die "the guest was not ready after ${boot_timeout}s; see $serial_log"
         fi
         sleep 5
@@ -384,6 +580,10 @@ wait_ready() {
 cache_value() {
     sed -n "s/^$2:[A-Z]*=//p" "$1"
 }
+
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [[ $1 == --stop ]]; then
     [[ $# -eq 1 ]] || usage
@@ -431,11 +631,44 @@ test_exe=tests/${config^}/safetyhook-ng.tests
 take_lock || die "another run is using the $guest_name guest (lock $lockfile)"
 start_vm
 
+priv=${as_root:+$as_root }
+prepare=
+if [[ -z $disk_model ]]; then
+    # The tmpfs is sized for the checkout and this build tree as synced below, plus room for the
+    # run, and must leave the guest's system some memory. Other presets' trees go first, as they
+    # would take the guest's memory, and so does a tmpfs left at another checkout path.
+    size=$(du -sb --exclude=.git --exclude=build "$repo" | cut -f1)
+    size=$((size + $(du -sb --exclude='*.o' --exclude='*.a' --exclude=.git "$host_build" |
+        cut -f1)))
+    size=$((size / 1048576 + 512))
+    mem=$(admin "awk '/^MemTotal:/ { print int(\$2 / 1024) }' /proc/meminfo") ||
+        die "could not read the guest's memory size; see $serial_log"
+    ((size + 512 <= mem)) ||
+        die "the checkout and $preset need a ${size} MiB tmpfs; with 512 MiB for the system" \
+            "that exceeds the guest's ${mem} MiB"
+    # $m, $t and $(id ...) are the guest shell's. /proc/mounts escapes a space as \040.
+    # shellcheck disable=SC2016
+    prepare=$(printf 'awk %q /proc/mounts | while read -r m; do m=$(printf %%b "$m");' \
+        '$1 == "shng-tree" { print $2 }')
+    # shellcheck disable=SC2016
+    prepare+=$(printf ' [ "$m" = %q ] || %sumount "$m"; done;' "$src_dir" "$priv")
+    prepare+=$(printf ' if mountpoint -q %q; then' "$src_dir")
+    # shellcheck disable=SC2016
+    prepare+=$(printf ' for t in %q/*; do [ "$t" = %q ] || rm -rf "$t"; done;' \
+        "$src_dir/build" "$build_dir")
+    prepare+=$(printf ' %smount -o remount,size=%sm %q;' "$priv" "$size" "$src_dir")
+    prepare+=$(printf ' else %smkdir -p %q && %smount -t tmpfs -o size=%sm,mode=0755' \
+        "$priv" "$src_dir" "$priv" "$size")
+    # shellcheck disable=SC2016
+    prepare+=$(printf ',uid=$(id -u %q),gid=$(id -g %q) shng-tree %q; fi && ' \
+        "$guest_user" "$guest_user" "$src_dir")
+fi
+prepare+=$(printf '%sinstall -d -o %q -g %q %q %q %q' "$priv" \
+    "$guest_user" "$guest_user" "$src_dir" "$src_dir/build" "$build_dir")
 rc=0
-guest "$(printf '%sinstall -d -o %q -g %q %q && mkdir -p %q' "${as_root:+$as_root }" \
-    "$guest_user" "$guest_user" "$src_dir" "$build_dir")" || rc=$?
+admin "$prepare" || rc=$?
 ((rc != 255)) || lost_guest
-((rc == 0)) || die "could not create $src_dir in the guest"
+((rc == 0)) || die "could not prepare $src_dir in the guest; see $serial_log"
 
 # -s hands the remote paths to rsync unparsed by the guest shell.
 log "syncing $repo to $src_dir and $host_build to $build_dir in the guest"
