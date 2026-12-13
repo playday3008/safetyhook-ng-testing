@@ -91,9 +91,10 @@ case $guest_name in
         console=ttyAMA0
         # The driver of the machine's RTC, a module the initramfs lacks.
         rtc_module=rtc-pl031
-        # The kernel has no LPAE, so it cannot reach what virt places above 4 GiB otherwise.
+        # The kernel has no LPAE, so it cannot reach what virt places above 4 GiB otherwise. 3 GiB
+        # is what fits below that, and the tmpfs needs it for a preset's Debug and Release trees.
         # shellcheck disable=SC2054
-        qemu=(qemu-system-arm -M virt,highmem=off -cpu cortex-a15 -smp 4 -m 2G)
+        qemu=(qemu-system-arm -M virt,highmem=off -cpu cortex-a15 -smp 4 -m 3G)
         # The kernel has no PCI host driver for virt.
         nic_model=virtio-net-device
         disk_model=
