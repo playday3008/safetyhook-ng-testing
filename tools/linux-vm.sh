@@ -18,11 +18,11 @@
 # Each guest keeps its image, kernel, initrd, disk overlay, cloud-init seed, ssh key, serial.log
 # and qemu.pid under ${XDG_CACHE_HOME:-$HOME/.cache}/safetyhook-ng/linux/<guest>/, never in the
 # repository. Every download is verified against its published checksum before use. A running
-# guest and a provisioned overlay are reused. The exit code is ctest's, or 1 when a step before it
-# fails or the guest dies.
+# guest and a provisioned overlay are reused. Every mode but --stop holds the lock file there, so
+# a second run against the same guest fails at once instead of interleaving with the first. The
+# exit code is ctest's, or 1 when a step before it fails or the guest dies.
 set -euo pipefail
 
-readonly guest_user=shng
 readonly ubuntu_release=26.04
 readonly ubuntu_serial=release-20261129
 
@@ -48,7 +48,8 @@ guest_name=$1
 shift
 
 # Per guest: the ssh port, how long the first boot may take, where its files come from, the qemu
-# machine and the kernel command line.
+# machine, its nic and disk device models, the kernel command line, the login user and the command
+# that runs a command as root (empty when the user is root).
 case $guest_name in
     arm32-glibc)
         port=2230
@@ -57,7 +58,11 @@ case $guest_name in
         distro=ubuntu
         ubuntu_arch=armhf
         qemu=(qemu-system-arm -M virt -cpu cortex-a15 -smp 4 -m 3G)
+        nic_model=virtio-net-pci
+        disk_model=virtio-blk-pci
         cmdline="root=LABEL=cloudimg-rootfs ro console=ttyAMA0"
+        guest_user=shng
+        as_root=sudo
         ;;
     *)
         usage
@@ -84,8 +89,19 @@ pidfile=$state/qemu.pid
 serial_log=$state/serial.log
 # The boot id of the boot wait_ready last found stable.
 ready_stamp=$state/ready-boot-id
+lockfile=$state/lock
 # Written by the last provisioning command, so its presence means every earlier one ran.
 readonly provisioned_marker=/var/lib/shng-provisioned
+# A guest shell snippet that exits 1 while provisioning runs, and prints why and exits 3 when it
+# ended without making the guest usable.
+case $distro in
+    ubuntu)
+        provisioned_check="if ! test -f $provisioned_marker; then"
+        provisioned_check+=" cloud-init status 2>/dev/null | grep -qx 'status: error' &&"
+        provisioned_check+=" { echo 'cloud-init failed (cloud-init status: error)'; exit 3; };"
+        provisioned_check+=" exit 1; fi"
+        ;;
+esac
 
 # ServerAlive ends a session whose guest stopped answering, such as a hung or panicked kernel.
 # Without ControlMaster and ControlPath, a ControlPersist master from the user's ssh config cannot
@@ -122,9 +138,16 @@ vm_pid() {
     [[ -f $pidfile ]] || return 1
     pid=$(<"$pidfile")
     [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null || return 1
-    # A stale pidfile may name an unrelated process that reused the pid.
-    grep -qaF "$(qopt "$overlay")" "/proc/$pid/cmdline" 2>/dev/null || return 1
+    # A stale pidfile may name an unrelated process that reused the pid. A zombie has an empty
+    # cmdline.
+    grep -qaF "$pidfile" "/proc/$pid/cmdline" 2>/dev/null || return 1
     echo "$pid"
+}
+
+# Exits after rsync to the guest failed with status <rc>, during <what>.
+sync_failed() {
+    vm_pid >/dev/null || lost_guest
+    die "$2 failed (rsync status $1); see $serial_log"
 }
 
 # Exits after an ssh session to the guest broke (ssh's status 255), saying whether qemu is gone.
@@ -138,22 +161,35 @@ lost_guest() {
     die "lost the ssh connection to the guest; see $serial_log"
 }
 
+# Waits up to <seconds> for qemu (<pid>) to be gone; fails if it still runs. A killed qemu takes a
+# while to release the guest's memory, and its cmdline reads empty meanwhile.
+wait_qemu_exit() {
+    local i state
+    for ((i = 0; i <= $2 * 2; i++)); do
+        state=$(awk '{ print $3 }' "/proc/$1/stat" 2>/dev/null) || return 0
+        [[ $state != Z ]] || return 0
+        ((i == $2 * 2)) || sleep 0.5
+    done
+    return 1
+}
+
 stop_vm() {
-    local pid i
+    local pid
     if ! pid=$(vm_pid); then
         log "no $guest_name guest running"
         rm -f "$pidfile"
         return 0
     fi
     log "shutting down the $guest_name guest"
-    guest sudo poweroff >/dev/null 2>&1 || true
-    for ((i = 0; i < 300; i++)); do
-        kill -0 "$pid" 2>/dev/null || break
-        sleep 1
-    done
-    if kill -0 "$pid" 2>/dev/null; then
-        log "the guest did not power off, killing qemu"
-        kill "$pid"
+    guest "${as_root:+$as_root }poweroff" >/dev/null 2>&1 || true
+    if ! wait_qemu_exit "$pid" 300; then
+        log "the guest did not power off, terminating qemu"
+        kill -TERM "$pid" 2>/dev/null || true
+        if ! wait_qemu_exit "$pid" 10; then
+            log "qemu did not exit, killing it"
+            kill -KILL "$pid" 2>/dev/null || true
+            wait_qemu_exit "$pid" 10 || die "qemu (pid $pid) survived SIGKILL"
+        fi
     fi
     rm -f "$pidfile"
 }
@@ -168,27 +204,22 @@ download() {
 }
 
 # Downloads <url> to <file> unless it is there already. The download takes the name <file> only
-# once its SHA-256 matches <want>.
+# once its checksum, computed by <sum-command> (sha256sum, sha512sum), matches the one the list
+# <sums>, in that command's output format, gives for <name>.
 fetch_verified() {
-    local url=$1 file=$2 want=$3 got
+    local url=$1 file=$2 sumcmd=$3 sums=$4 name=$5 want got
     [[ -f $file ]] && return 0
+    # Lines read "<hash> *<name>" (binary mode) or "<hash>  <name>".
+    want=$(awk -v f="$name" '$2 == f || $2 == "*" f { print $1; exit }' "$sums")
+    [[ -n $want ]] || die "$name is not listed in $sums"
     log "downloading $url"
     curl -fL --retry 3 -o "$file.part" "$url"
-    got=$(sha256sum "$file.part" | awk '{ print $1 }')
+    got=$("$sumcmd" "$file.part" | awk '{ print $1 }')
     if [[ $got != "$want" ]]; then
         rm -f "$file.part"
         die "checksum mismatch for $url (got $got, want $want)"
     fi
     mv "$file.part" "$file"
-}
-
-# Prints the SHA-256 that the sha256sum-format list <sums> gives for <name>.
-listed_sha256() {
-    local sums=$1 name=$2 want
-    # Lines read "<hash> *<name>" (binary mode) or "<hash>  <name>".
-    want=$(awk -v f="$name" '$2 == f || $2 == "*" f { print $1; exit }' "$sums")
-    [[ -n $want ]] || die "$name is not listed in $sums"
-    echo "$want"
 }
 
 fetch_ubuntu() {
@@ -198,11 +229,11 @@ fetch_ubuntu() {
     local unpacked_sums=$state/SHA256SUMS-$ubuntu_serial.unpacked
     download "$url/SHA256SUMS" "$sums"
     download "$url/unpacked/SHA256SUMS" "$unpacked_sums"
-    fetch_verified "$url/$prefix.img" "$image" "$(listed_sha256 "$sums" "$prefix.img")"
+    fetch_verified "$url/$prefix.img" "$image" sha256sum "$sums" "$prefix.img"
     fetch_verified "$url/unpacked/$prefix-vmlinuz-generic" "$kernel" \
-        "$(listed_sha256 "$unpacked_sums" "$prefix-vmlinuz-generic")"
+        sha256sum "$unpacked_sums" "$prefix-vmlinuz-generic"
     fetch_verified "$url/unpacked/$prefix-initrd-generic" "$initrd" \
-        "$(listed_sha256 "$unpacked_sums" "$prefix-initrd-generic")"
+        sha256sum "$unpacked_sums" "$prefix-initrd-generic"
 }
 
 make_seed() {
@@ -267,21 +298,34 @@ prepare_disk() {
 }
 
 boot_vm() {
+    local disks=()
+    if [[ -n $disk_model ]]; then
+        disks=(-drive "file=$(qopt "$overlay"),format=qcow2,if=none,id=disk0"
+            -device "$disk_model,drive=disk0"
+            -drive "file=$(qopt "$seed"),format=raw,if=none,id=seed,readonly=on"
+            -device "$disk_model,drive=seed")
+    fi
     log "booting the $guest_name guest (ssh on 127.0.0.1:$port)"
     rm -f "$ready_stamp" "$serial_log"
+    # qemu outlives this run, so it must not inherit the lock.
     "${qemu[@]}" \
         -kernel "$kernel" -initrd "$initrd" -append "$cmdline" \
-        -drive "file=$(qopt "$overlay"),format=qcow2,if=virtio" \
-        -drive "file=$(qopt "$seed"),format=raw,if=virtio,readonly=on" \
-        -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$port-:22" \
+        "${disks[@]}" \
+        -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$port-:22" -device "$nic_model,netdev=net0" \
         -serial "file:$(qopt "$serial_log")" \
         -display none \
-        -daemonize -pidfile "$pidfile"
+        -daemonize -pidfile "$pidfile" {lock_fd}>&-
+}
+
+# Takes the guest's lock without waiting; fails if another run holds it.
+take_lock() {
+    mkdir -p "$state"
+    exec {lock_fd}>>"$lockfile"
+    flock -n "$lock_fd"
 }
 
 # Boots the guest unless it runs already and waits until it is ready.
 start_vm() {
-    mkdir -p "$state"
     if ! vm_pid >/dev/null; then
         case $distro in
             ubuntu) fetch_ubuntu ;;
@@ -292,20 +336,33 @@ start_vm() {
     wait_ready
 }
 
+# Sets boot_id to the guest's boot id once provisioning finished and the tools are there. Fails
+# while the guest is not reachable or still provisions, and exits when provisioning ended without
+# the tools.
+ready_check() {
+    local check out rc=0
+    check="${provisioned_check:+$provisioned_check; }for t in cmake rsync; do"
+    check+=" command -v \$t >/dev/null || { echo \"\$t is not installed\"; exit 3; }; done;"
+    check+=" cat /proc/sys/kernel/random/boot_id"
+    out=$(guest "$check" 2>/dev/null) || rc=$?
+    ((rc != 3)) || die "provisioning the $guest_name guest failed: $out; see $serial_log"
+    ((rc == 0)) || return 1
+    boot_id=$out
+}
+
 # Ready means provisioned, and the same boot (by boot id) on two checks 20 s apart: cloud-init or
 # a package may reboot the guest during its first boot, past the point where it first looks ready.
 # A boot found stable once stays so for later runs.
 wait_ready() {
-    local deadline=$((SECONDS + boot_timeout)) boot again
-    local check="test -f $provisioned_marker && command -v cmake >/dev/null &&"
-    check+=" command -v rsync >/dev/null && cat /proc/sys/kernel/random/boot_id"
+    local deadline=$((SECONDS + boot_timeout)) boot
     while true; do
-        if boot=$(guest "$check" 2>/dev/null); then
+        if ready_check; then
+            boot=$boot_id
             if [[ -f $ready_stamp && $(<"$ready_stamp") == "$boot" ]]; then
                 return
             fi
             sleep 20
-            if again=$(guest "$check" 2>/dev/null) && [[ $again == "$boot" ]]; then
+            if ready_check && [[ $boot_id == "$boot" ]]; then
                 echo "$boot" >"$ready_stamp"
                 return
             fi
@@ -335,7 +392,14 @@ if [[ $1 == --stop ]]; then
 fi
 if [[ $1 == --ssh ]]; then
     shift
-    start_vm
+    # A shell may join a guest that a run is using, but only that run boots it. The session itself
+    # does not hold the lock, so it does not block runs.
+    if take_lock; then
+        start_vm
+    else
+        vm_pid >/dev/null || die "another run is booting the $guest_name guest (lock $lockfile)"
+    fi
+    exec {lock_fd}>&-
     if [[ $# -eq 0 ]]; then
         exec ssh -t "${ssh_opts[@]}" "$guest_user@127.0.0.1"
     fi
@@ -364,10 +428,11 @@ test_exe=tests/${config^}/safetyhook-ng.tests
     die "$host_build/$test_exe does not exist;" \
         "build it first (tools/cross-container.sh $preset $config)"
 
+take_lock || die "another run is using the $guest_name guest (lock $lockfile)"
 start_vm
 
 rc=0
-guest "$(printf 'sudo install -d -o %q -g %q %q && mkdir -p %q' \
+guest "$(printf '%sinstall -d -o %q -g %q %q && mkdir -p %q' "${as_root:+$as_root }" \
     "$guest_user" "$guest_user" "$src_dir" "$build_dir")" || rc=$?
 ((rc != 255)) || lost_guest
 ((rc == 0)) || die "could not create $src_dir in the guest"
@@ -376,11 +441,11 @@ guest "$(printf 'sudo install -d -o %q -g %q %q && mkdir -p %q' \
 log "syncing $repo to $src_dir and $host_build to $build_dir in the guest"
 rsync -a -s --delete --exclude=/build/ --exclude=/.git/ -e "$(rsync_rsh)" \
     "$repo/" "$guest_user@127.0.0.1:$src_dir/" || rc=$?
-((rc == 0)) || { vm_pid >/dev/null || lost_guest; die "syncing the checkout failed"; }
+((rc == 0)) || sync_failed "$rc" "syncing the checkout"
 # Objects, archives and the dependencies' git clones are build inputs only.
 rsync -a -s --delete --exclude='*.o' --exclude='*.a' --exclude=.git/ -e "$(rsync_rsh)" \
     "$host_build/" "$guest_user@127.0.0.1:$build_dir/" || rc=$?
-((rc == 0)) || { vm_pid >/dev/null || lost_guest; die "syncing the build tree failed"; }
+((rc == 0)) || sync_failed "$rc" "syncing the build tree"
 
 # A binary that needs a newer glibc or a library the guest lacks fails here, once, rather than as
 # every ctest entry failing to run.
