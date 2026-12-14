@@ -5,11 +5,13 @@
     ((defined(SHNG_OS_LINUX) || defined(SHNG_OS_FREEBSD)) &&                             \
      (defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64) || defined(SHNG_ARCH_ARM32)))
 
+#    include <cinttypes>
 #    include <csignal>
 #    include <cstddef>
 #    include <cstdint>
 #    include <cstdio>
 #    include <cstdlib>
+#    include <cstring>
 
 #    include <algorithm>
 #    include <array>
@@ -40,7 +42,6 @@
 #    include <shng/mid_hook.hpp>
 #    include <shng/options.hpp>
 #    include <shng/os.hpp>
-#    include <shng/policy/default_policies.hpp>
 #    include <shng/policy/threads.hpp>
 
 #    include "engine/breakpoint_registry.hpp"
@@ -50,8 +51,10 @@
 #        include "os/windows/teb.hpp"
 #    else
 #        include "os/posix/breakpoint_signal.hpp"
+#        include "policy/posix/signal_freeze.hpp"
 #    endif
 #    include "support/code_buffer.hpp"
+#    include "support/time_scale.hpp"
 
 namespace {
     using namespace shng::detail;
@@ -172,7 +175,8 @@ namespace {
     /// Waits for `done`, for a long time: a loaded machine must not fail the test, and a
     /// thread that never gets there must not hang it.
     auto wait_for(const std::atomic<bool> &done,
-                  std::chrono::seconds     limit = std::chrono::seconds {20}) -> bool {
+                  std::chrono::seconds limit = std::chrono::seconds {20} * shng::test::time_scale())
+        -> bool {
         const auto deadline = std::chrono::steady_clock::now() + limit;
         while (!done.load()) {
             if (std::chrono::steady_clock::now() >= deadline) {
@@ -181,6 +185,85 @@ namespace {
             std::this_thread::sleep_for(std::chrono::milliseconds {1});
         }
         return true;
+    }
+
+#    ifdef SHNG_OS_WINDOWS
+    /// Where `thread` is, from its context while it is suspended; 0 if that cannot be read.
+    auto sampled_pc(HANDLE thread) -> std::uintptr_t {
+        if (SuspendThread(thread) == static_cast<DWORD>(-1)) {
+            return 0;
+        }
+        CONTEXT ctx {};
+        ctx.ContextFlags  = CONTEXT_CONTROL;
+        std::uintptr_t pc = 0;
+        if (GetThreadContext(thread, &ctx) != FALSE) {
+#        ifdef SHNG_ARCH_X64
+            pc = ctx.Rip;
+#        else
+            pc = ctx.Eip;
+#        endif
+        }
+        ResumeThread(thread);
+        return pc;
+    }
+#    else
+    constinit std::atomic<std::uintptr_t> g_sampled_pc {0};
+    constinit std::atomic<bool>           g_sampled {false};
+
+    // NOLINTNEXTLINE(misc-const-correctness)
+    void record_pc(int /*sig*/, siginfo_t * /*info*/, void *ctx) {
+        g_sampled_pc.store(freeze::ip(*static_cast<const ucontext_t *>(ctx)));
+        g_sampled.store(true);
+    }
+
+    /// Where `thread` is: the pc a SIGUSR1 interrupts it at, or 0 if it does not take the
+    /// signal within 5 s. The signal's previous action is back afterwards.
+    auto sampled_pc(pthread_t thread) -> std::uintptr_t {
+        struct sigaction sa {};
+        struct sigaction saved {};
+        sa.sa_sigaction = &record_pc;
+        sa.sa_flags     = SA_SIGINFO | SA_RESTART;
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(SIGUSR1, &sa, &saved) != 0) {
+            return 0;
+        }
+        g_sampled.store(false);
+        std::uintptr_t pc = 0;
+        if (pthread_kill(thread, SIGUSR1) == 0 && wait_for(g_sampled, std::chrono::seconds {5})) {
+            pc = g_sampled_pc.load();
+        } else {
+            // Ignoring the signal discards it if it is still pending, so the previous action
+            // never sees it.
+            struct sigaction ignore {};
+            ignore.sa_handler = SIG_IGN;
+            sigemptyset(&ignore.sa_mask);
+            sigaction(SIGUSR1, &ignore, nullptr);
+        }
+        sigaction(SIGUSR1, &saved, nullptr);
+        return pc;
+    }
+#    endif
+
+    /// Ends the run with where a worker that never finished is: `pc`, its offsets from `slot`
+    /// and `target`, and the four bytes now at `slot`. Joining the worker would hang.
+    [[noreturn]] void
+        stuck(const char *what, std::uintptr_t pc, std::uintptr_t slot, std::uintptr_t target) {
+        std::array<std::uint8_t, 4> bytes {};
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast,performance-no-int-to-ptr)
+        std::memcpy(bytes.data(), reinterpret_cast<const void *>(slot), bytes.size());
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+        std::fprintf(stderr,
+                     "%s: the worker never finished; pc 0x%" PRIxPTR " (slot %+" PRIdPTR
+                     ", target %+" PRIdPTR "), bytes at slot %02x %02x %02x %02x\n",
+                     what,
+                     pc,
+                     static_cast<std::intptr_t>(pc - slot),
+                     static_cast<std::intptr_t>(pc - target),
+                     bytes.at(0),
+                     bytes.at(1),
+                     bytes.at(2),
+                     bytes.at(3));
+        std::_Exit(EXIT_FAILURE);
     }
 
 #    if defined(SHNG_ARCH_ARM64) || defined(SHNG_ARCH_RV64) || defined(SHNG_ARCH_ARM32)
@@ -1267,9 +1350,12 @@ TEST_CASE("a return trap resumes from the thread's own entry, not the slot", "[b
     REQUIRE(bp::ensure_handler().has_value());
 
     static std::atomic<bool> entered {false};
+    static std::atomic<int>  entries {0};
     entered = false;
+    entries = 0;
     bp::record rec {};
     rec.fn = [](shng::context & /*ctx*/, void * /*user*/) {
+        entries.fetch_add(1);
         entered.store(true);
     };
     rec.trap_address = target.address();
@@ -1303,7 +1389,15 @@ TEST_CASE("a return trap resumes from the thread's own entry, not the slot", "[b
     poke(slot.address() + k_return_trap_at + 12, static_cast<std::uint32_t>(wrong >> 32U));
     // The thread takes the return trap, and its own entry says where it goes.
     poke(slot.address(), k_unspin);
-    CHECK(wait_for(done));
+    if (!wait_for(done)) {
+        std::array<char, 128> what {};
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+        std::snprintf(what.data(),
+                      what.size(),
+                      "a return trap resumes from the thread's own entry (callback entries: %d)",
+                      entries.load());
+        stuck(what.data(), sampled_pc(thread.native_handle()), slot.address(), target.address());
+    }
     thread.join();
     CHECK(result.load() == 1);
 }
@@ -1380,30 +1474,12 @@ TEST_CASE("a hook's own trap in flight is retried and never passed on", "[breakp
     // The disable completes: the instruction is back, then the count.
     poke(trap, code_at(k_carry, k_carry_at));
     r.trap_writes.fetch_add(1);
-    bool finished = wait_for(done);
-    // qemu-system TCG (aarch64 guests, with ARM64 and ARM32 processes) can go on running its
-    // stale translation of the trap after the word is back: the worker keeps trapping at an
-    // instruction memory no longer holds, and a write from the kernel frees it. A write-protect
-    // cycle on the page before writing the word again makes the emulator see the store; a worker
-    // still stuck ends the run here rather than hang it in join().
-    for (int attempt = 0; attempt < 3 && !finished; ++attempt) {
-        WARN("the worker still traps at the restored instruction; writing it again");
-        using M         = shng::default_policies::memory;
-        const auto page = trap & ~(shng::os::info().page_size - 1);
-        if (auto token = M::protect(page, 1, shng::os::access::read | shng::os::access::execute)) {
-            M::restore(*token);
-        }
-        poke(trap, code_at(k_carry, k_carry_at));
-        finished = wait_for(done, std::chrono::seconds {5});
+    if (!wait_for(done)) {
+        stuck("a hook's own trap in flight",
+              sampled_pc(worker.native_handle()),
+              trap,
+              code.address());
     }
-    if (!finished) {
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
-        std::fprintf(stderr,
-                     "a hook's own trap in flight: the worker never got past the restored "
-                     "instruction; ending the run instead of waiting for it forever\n");
-        std::_Exit(EXIT_FAILURE);
-    }
-    CHECK(finished);
     worker.join();
     // The instruction under the trap ran.
     CHECK(result.load() == 1);
