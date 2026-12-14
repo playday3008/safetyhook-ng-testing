@@ -156,9 +156,9 @@ namespace shng::detail::bp {
                     return make_error(errc::bad_allocation, address, code);
                 // EINVAL (or E2BIG): a kernel before 5.13, which has no sigtrap; ENOENT,
                 // EOPNOTSUPP, ENODEV: no perf execute breakpoints on this kernel or CPU (ENOENT
-                // also when the kernel's breakpoint bookkeeping failed at boot); ENOSYS:
-                // an emulator without perf_event_open (qemu-user); EACCES, EPERM:
-                // perf_event_paranoid, a security module or a seccomp filter.
+                // also when the kernel's breakpoint bookkeeping failed at boot); ENOSYS: a
+                // kernel without perf events; EACCES, EPERM: perf_event_paranoid, a security
+                // module or a seccomp filter.
                 default:
                     return make_error(errc::not_supported, address, code);
             }

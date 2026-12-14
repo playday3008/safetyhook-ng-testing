@@ -9,12 +9,11 @@
 // own fpregset_t puts the registers first, which is not the record's layout).
 //
 // The kernel writes that record whenever the CPU has FP/SIMD, and sigreturn loads the
-// registers from it. With an SVE record present as well, Linux's sigreturn still takes the low
-// 128 bits of each Z register from the fpsimd record (restore_sve_fpsimd_context, then
-// fpsimd_update_current_state); qemu-user's takes the whole Z register from the SVE record.
-// So q0-q31 are written to both, and the bits above 128 come back from the SVE record
-// unchanged either way. A frame without the fpsimd record (a CPU without FP/SIMD) reads
-// q0-q31, fpsr and fpcr as zero and is not written.
+// registers from it. With an SVE record present as well, sigreturn still takes the low 128 bits
+// of each Z register from the fpsimd record (restore_sve_fpsimd_context, then
+// fpsimd_update_current_state), and the bits above 128 come back from the SVE record, which is
+// not written. A frame without the fpsimd record (a CPU without FP/SIMD) reads q0-q31, fpsr and
+// fpcr as zero and is not written.
 
 #include <csignal>
 #include <cstddef>
@@ -106,34 +105,6 @@ namespace shng::detail::bp {
             const record_at r = find_record(uc, k_fpsimd_magic);
             return r.size >= k_fpsimd_size ? r.at : nullptr;
         }
-
-        /// Writes q0-q31 into the low 128 bits of each Z register of the frame's SVE record,
-        /// if it has one with register contents (SVE_MAGIC 0x53564501: u16 vl at 8; the Z
-        /// registers from offset 16, vl bytes each, little-endian as STR Zn stores them).
-        /// Linux takes those bits from the fpsimd record anyway; qemu-user's sigreturn takes
-        /// them from here, so both agree only if both are written.
-        void store_sve_low(const ucontext_t &uc, const context &ctx) {
-            constexpr std::uint32_t k_sve_magic = 0x5356'4501U;
-            constexpr std::size_t   k_sve_regs  = 16;
-            const record_at         r           = find_record(uc, k_sve_magic);
-            if (r.size <= k_sve_regs) {
-                // No record, or only the header (the thread had no live SVE state).
-                return;
-            }
-            std::uint16_t vl = 0;
-            // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
-            std::memcpy(&vl, r.at + 8, sizeof(vl));
-            if (vl < sizeof(arm64::qreg) || k_sve_regs + (32 * std::size_t {vl}) > r.size) {
-                return;
-            }
-            const auto *q = reinterpret_cast<const std::uint8_t *>(&ctx.q0);
-            for (std::size_t n = 0; n < 32; ++n) {
-                std::memcpy(r.at + k_sve_regs + (n * vl),
-                            q + (n * sizeof(arm64::qreg)),
-                            sizeof(arm64::qreg));
-            }
-            // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
-        }
     } // namespace
 
     auto trap_address(const siginfo_t &info, const ucontext_t &uc) -> std::uintptr_t {
@@ -183,7 +154,6 @@ namespace shng::detail::bp {
             std::memcpy(fp + k_fpsr_at, &fpsr, sizeof(fpsr));
             std::memcpy(fp + k_fpcr_at, &fpcr, sizeof(fpcr));
             std::memcpy(fp + k_vregs_at, &ctx.q0, k_q_bytes);
-            store_sve_low(native, ctx);
         }
         // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
     }

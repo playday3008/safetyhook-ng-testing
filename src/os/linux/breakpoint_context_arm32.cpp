@@ -129,9 +129,9 @@ namespace shng::detail::bp {
 
     auto trap_address(const siginfo_t &info, const ucontext_t &uc) -> std::uintptr_t {
         // An unclaimed undefined instruction is sent as SIGILL with ILL_ILLOPC and the saved pc
-        // on it (do_undefinstr); qemu-user sends ILL_ILLOPN. Bit 0 carries the state it was
-        // taken in, which decides how the instruction there is read.
-        if (info.si_signo != SIGILL || (info.si_code != ILL_ILLOPC && info.si_code != ILL_ILLOPN)) {
+        // on it (do_undefinstr). Bit 0 carries the state it was taken in, which decides how the
+        // instruction there is read.
+        if (info.si_signo != SIGILL || info.si_code != ILL_ILLOPC) {
             return 0;
         }
         const auto pc = static_cast<std::uintptr_t>(uc.uc_mcontext.arm_pc);

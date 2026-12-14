@@ -170,8 +170,8 @@ namespace shng::detail::bp {
     /// Arms the hardware breakpoint of `r` (kind hardware, published) on every thread of the
     /// process, so that a thread reaching `r.trap_address` traps into the handler, which runs it
     /// as for a software breakpoint once `r.armed` is set. Arms nothing and fails on any error:
-    /// errc::not_supported (with the OS error in os_code where there is one) where the OS, the
-    /// CPU or an emulator provides no hardware breakpoint this process can use,
+    /// errc::not_supported (with the OS error in os_code where there is one) where the OS or the
+    /// CPU provides no hardware breakpoint this process can use,
     /// errc::not_enough_space when a thread has no free one (or, on Linux, the process no free
     /// file descriptor, or more than k_max_hw_threads threads have to be armed). Linux: one
     /// perf_event_open execute breakpoint per thread, which threads it creates later inherit; the

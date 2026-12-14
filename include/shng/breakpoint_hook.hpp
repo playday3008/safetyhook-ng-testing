@@ -81,7 +81,7 @@ namespace shng {
     ///   (`BRK #0` of a debugger, `__builtin_trap`, ...) as to `INT3` above.
     /// - On Linux ARM32 the trap is an undefined instruction, A32 `UDF #0x5348` or, over the first
     ///   halfword of a Thumb instruction, T16 `UDF #0x53`, which the kernel delivers as SIGILL
-    ///   with ILL_ILLOPC and the pc on it (qemu-user: ILL_ILLOPN); what is said of SIGTRAP above
+    ///   with ILL_ILLOPC and the pc on it; what is said of SIGTRAP above
     ///   holds for SIGILL there, and the rules for `INT3` apply to every UDF, read in the state
     ///   the thread executes it in. A hooked instruction that the CPU does not implement, and
     ///   so raises SIGILL itself without being a UDF, is taken for a stale trap once its hook is
