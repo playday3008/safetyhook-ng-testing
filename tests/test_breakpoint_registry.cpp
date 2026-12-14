@@ -17,6 +17,7 @@
 #    include <array>
 #    include <atomic>
 #    include <chrono>
+#    include <expected>
 #    include <memory>
 #    include <thread>
 #    include <type_traits>
@@ -39,6 +40,7 @@
 
 #    include <shng/context.hpp>
 #    include <shng/detail/breakpoint.hpp>
+#    include <shng/error.hpp>
 #    include <shng/mid_hook.hpp>
 #    include <shng/options.hpp>
 #    include <shng/os.hpp>
@@ -1676,6 +1678,60 @@ TEST_CASE("a stale trap taken again from a nested frame is retried", "[breakpoin
     // The outer frame faulting again: the instruction itself faulted.
     CHECK(bp::resolve(at, k_outer).what == bp::verdict::pass);
     bp::retract(r);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("a destroyed hook's tombstone survives publishes into a full registry", "[breakpoint]") {
+    constexpr std::uintptr_t k_sp = 0x8000;
+    const auto               code = shng::test::make_code(k_target);
+    REQUIRE(code.address() != 0);
+    const std::uintptr_t at = code.address();
+    bp::record           r {};
+    r.fn           = &no_callback;
+    r.trap_address = at;
+    REQUIRE(bp::publish(r).has_value());
+
+    // Filled to capacity rather than to k_max_breakpoints, as other tests may hold entries.
+    // The fillers' addresses are never read by publish() or retract().
+    constexpr std::uintptr_t k_fillers = 0x1000;
+    const auto  fillers = std::make_unique<std::array<bp::record, bp::k_max_breakpoints + 1>>();
+    std::size_t count   = 0;
+    std::expected<void, shng::error> published;
+    for (;; ++count) {
+        bp::record &f  = fillers->at(count);
+        f.fn           = &no_callback;
+        f.trap_address = k_fillers + count;
+        published      = bp::publish(f);
+        if (!published.has_value()) {
+            break;
+        }
+    }
+    REQUIRE(published.error().code == shng::errc::not_enough_space);
+    bp::retract(r);
+    // Takes the entry `r` left.
+    REQUIRE(bp::publish(fillers->at(count)).has_value());
+    ++count;
+
+    SECTION("a trap there is resumed") {
+        CHECK(bp::resolve(at, k_sp).what == bp::verdict::resume);
+    }
+    SECTION("until k_max_tombstones later removals have pushed it out") {
+        --count;
+        bp::retract(fillers->at(count));
+        bp::record other {};
+        other.fn            = &no_callback;
+        other.trap_address  = k_fillers + bp::k_max_breakpoints + 1;
+        std::size_t removed = 0;
+        while (removed < bp::k_max_tombstones + 1 && bp::publish(other).has_value()) {
+            bp::retract(other);
+            ++removed;
+        }
+        REQUIRE(removed == bp::k_max_tombstones + 1);
+        CHECK(bp::resolve(at, k_sp).what == bp::verdict::pass);
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        bp::retract(fillers->at(i));
+    }
 }
 
 TEST_CASE("a hook's own trap in flight is retried and never passed on", "[breakpoint]") {

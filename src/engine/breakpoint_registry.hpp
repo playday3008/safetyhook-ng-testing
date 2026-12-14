@@ -35,6 +35,10 @@
 /// takes no lock, touches no heap and reads only the constinit registry and the records it
 /// points to.
 namespace shng::detail::bp {
+    /// Software hook removals whose address the registry remembers: the evidence that a trap
+    /// at an address with no hook is a stale one of a removed hook.
+    inline constexpr std::size_t k_max_tombstones = 256;
+
     /// What the registry knows about a trap address.
     enum class lookup : std::uint8_t {
         /// An armed hook: run its callback. The record is counted in its `active`.
@@ -42,7 +46,8 @@ namespace shng::detail::bp {
         /// A hook that is not armed. A trap taken there is stale if the instruction is back,
         /// and otherwise the hook's own or somebody else's, by `found::trap_writes`.
         unarmed,
-        /// No hook now, but the last one an entry held was at this address.
+        /// No hook now, but a software hook at this address was among the last
+        /// k_max_tombstones removed.
         retired,
         /// Nothing is known about the address.
         unknown,

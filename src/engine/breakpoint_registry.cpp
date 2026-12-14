@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -41,13 +42,12 @@ namespace shng::detail::bp {
             std::atomic<record *>       rec {nullptr};
             /// Handlers between reading `rec` and counting themselves in the record.
             std::atomic<std::uint32_t> users {0};
-            /// The address the entry last held, kept after retract() until the entry is
-            /// published again: the evidence that a trap there is a stale one of ours.
-            std::atomic<std::uintptr_t> last_address {0};
-            /// When the entry was last retracted, in retractions; 0 if never. Written under
-            /// the writer lock. publish() takes the free entry retracted longest ago, so a
-            /// tombstone outlives as many later hooks as there are free entries.
-            std::uint64_t retired_at {};
+        };
+
+        /// The address of a removed software hook, kept until k_max_tombstones later removals
+        /// have overwritten it.
+        struct tombstone {
+            std::atomic<std::uintptr_t> address {0};
         };
 
         // The accesses below use the default sequentially consistent order. Two pairs need it:
@@ -59,10 +59,13 @@ namespace shng::detail::bp {
         static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
 
         constinit std::array<entry, k_max_breakpoints> g_entries {};
+        /// A ring written at g_retractions.
+        constinit std::array<tombstone, k_max_tombstones> g_tombstones {};
         /// One past the highest entry ever published, so a handler scans only those.
         constinit std::atomic<std::size_t> g_bound {0};
-        /// Retractions so far. Written under the writer lock.
-        constinit std::uint64_t g_retractions {0};
+        /// Tombstones written so far; the next one goes to slot `g_retractions %
+        /// k_max_tombstones`. Written under the writer lock, after the slot.
+        constinit std::atomic<std::size_t> g_retractions {0};
         /// See publications(). Written under the writer lock.
         constinit std::atomic<std::uint32_t> g_publications {0};
         /// Serialises publish() and retract(). Never taken by a handler.
@@ -266,7 +269,7 @@ namespace shng::detail::bp {
             // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             entry &e = g_entries[i];
             if (e.rec.load() == nullptr) {
-                if (free == nullptr || e.retired_at < free->retired_at) {
+                if (free == nullptr) {
                     free  = &e;
                     index = i;
                 }
@@ -278,10 +281,8 @@ namespace shng::detail::bp {
             return make_error(errc::not_enough_space, address);
         }
         // The record before the address: a handler that finds the address finds the record.
-        // The tombstone goes last, so the entry's old address is known until the new one is.
         free->rec.store(&r);
         free->address.store(address);
-        free->last_address.store(0);
         if (g_bound.load() <= index) {
             g_bound.store(index + 1);
         }
@@ -304,10 +305,15 @@ namespace shng::detail::bp {
             // The tombstone first, so a handler never finds the address in neither place. A
             // hardware breakpoint wrote nothing, so a trap there later is not a stale one of
             // its; the perf handler knows its own traps without the registry.
-            found->last_address.store(r.kind == breakpoint_kind::software ? r.trap_address : 0);
+            if (r.kind == breakpoint_kind::software) {
+                const std::size_t n = g_retractions.load();
+                // Index reduced modulo the capacity.
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                g_tombstones[n % k_max_tombstones].address.store(r.trap_address);
+                g_retractions.store(n + 1);
+            }
             found->address.store(0);
             found->rec.store(nullptr);
-            found->retired_at = ++g_retractions;
         }
         // A handler that loaded `rec` before the store above holds `users` until it has counted
         // itself in the record. The entry may be published again meanwhile; a handler still
@@ -513,14 +519,12 @@ namespace shng::detail::bp {
     }
 
     auto acquire(std::uintptr_t trap_address, breakpoint_kind kind) -> found {
-        const auto bound   = g_bound.load();
-        bool       retired = false;
+        const auto bound = g_bound.load();
         for (std::size_t i = 0; i < bound; ++i) {
             // Index bounded by g_bound, which never exceeds the capacity.
             // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             entry &e = g_entries[i];
             if (e.address.load() != trap_address) {
-                retired = retired || e.last_address.load() == trap_address;
                 continue;
             }
             e.users.fetch_add(1);
@@ -541,11 +545,22 @@ namespace shng::detail::bp {
                 e.users.fetch_sub(1);
                 return {.state = lookup::unarmed, .rec = nullptr, .trap_writes = writes};
             }
-            e.users.fetch_sub(1);
             // Retracted between the two loads; its tombstone is in place by now.
-            retired = retired || e.last_address.load() == trap_address;
+            e.users.fetch_sub(1);
         }
-        return {.state = retired ? lookup::retired : lookup::unknown, .rec = nullptr};
+        // No live record: the tombstones, newest first. A slot overwritten under the scan is a
+        // miss. The count is loaded after the entries, so it covers every removal whose entry
+        // the scan found empty.
+        const std::size_t retractions = g_retractions.load();
+        const std::size_t written     = std::min(retractions, k_max_tombstones);
+        for (std::size_t i = 1; i <= written; ++i) {
+            // Index reduced modulo the capacity.
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+            if (g_tombstones[(retractions - i) % k_max_tombstones].address.load() == trap_address) {
+                return {.state = lookup::retired, .rec = nullptr};
+            }
+        }
+        return {.state = lookup::unknown, .rec = nullptr};
     }
 
     void release(record &r) {
