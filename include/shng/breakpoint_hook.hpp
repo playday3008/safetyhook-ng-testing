@@ -267,7 +267,9 @@ namespace shng {
     ///
     /// The slot is leaked instead of freed whenever that cannot be established:
     /// - reset() called from inside the hook's own callback, where the wait would never end
-    ///   (the callable is leaked too);
+    ///   (the callable is leaked too). Such a reset() does not wait for other threads either,
+    ///   so a thread that trapped before the disable may still enter the callback after
+    ///   reset() has returned, on the leaked callable;
     /// - a thread that does not answer the probe within options::freeze_timeout_ms, which
     ///   reset() then waits out: one that keeps the probe signal blocked (a thread that
     ///   blocks every signal, say in sigwait, after having hit the hook), or is stopped, or

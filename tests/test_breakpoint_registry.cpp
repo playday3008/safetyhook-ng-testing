@@ -699,6 +699,7 @@ namespace {
                   CONTEXT ctx {};
                   set_ip(ctx, dest);
                   bp::depart(r, ctx);
+                  untracked.store(r.untracked.load());
                   landing.store(ip_of(ctx));
                   index.store(bp::own_thread()->index);
                   at.store(step::departed);
@@ -729,6 +730,7 @@ namespace {
         std::atomic<std::uint32_t>  tid {0};
         std::atomic<std::uintptr_t> landing {0};
         std::atomic<std::size_t>    index {0};
+        std::atomic<bool>           untracked {false};
         std::atomic<step>           want {step::departed};
         std::atomic<step>           at {step::start};
         std::thread                 thread;
@@ -761,6 +763,7 @@ TEST_CASE("settle waits for a thread between the handler and its landing", "[bre
 
     t.go(step::done);
     t.thread.join();
+    CHECK_FALSE(t.untracked.load());
     CHECK(settle(r, 1));
 }
 
@@ -776,6 +779,8 @@ TEST_CASE("settle counts a thread that exited as gone", "[breakpoint]") {
         // It never lands: it exits with its mark in place.
         t.want.store(step::done);
         t.thread.join();
+        // The tracking entry outlives the thread, and a later thread may be given its id.
+        bp::landing_of(t.index.load()).in_tail->store(0);
     }
     CHECK(settle(r, 5000));
     CHECK(bp::thread_gone(tid));
@@ -786,6 +791,7 @@ TEST_CASE("settle called between the handler and the landing fails at once", "[b
     auto ret = shng::test::make_code(k_ret);
     REQUIRE(ret.address() != 0);
     bp::record             r {};
+    std::atomic<bool>      untracked {false};
     std::atomic<bool>      early {true};
     std::atomic<bool>      late {false};
     std::atomic<long long> ms {0};
@@ -793,6 +799,7 @@ TEST_CASE("settle called between the handler and the landing fails at once", "[b
         CONTEXT ctx {};
         set_ip(ctx, ret.address());
         bp::depart(r, ctx);
+        untracked.store(r.untracked.load());
         // Code the system runs on the way back, such as a vectored continue handler, resets
         // the hook: the thread is the caller and is still to land in the slot.
         const auto start = std::chrono::steady_clock::now();
@@ -802,6 +809,7 @@ TEST_CASE("settle called between the handler and the landing fails at once", "[b
         late.store(settle(r, 5000));
     }};
     thread.join();
+    CHECK_FALSE(untracked.load());
     CHECK_FALSE(early.load());
     CHECK(ms.load() < 2500);
     CHECK(late.load());
@@ -833,6 +841,7 @@ TEST_CASE("settle moves a thread that stands on its landing's jump into the slot
                               .maps  = maps};
 
     std::atomic<std::size_t> index {0};
+    std::atomic<bool>        untracked {false};
     std::atomic<bool>        departed {false};
     std::atomic<int>         result {0};
     std::atomic<bool>        done {false};
@@ -840,6 +849,7 @@ TEST_CASE("settle moves a thread that stands on its landing's jump into the slot
         CONTEXT ctx {};
         set_ip(ctx, slot.address());
         bp::depart(r, ctx);
+        untracked.store(r.untracked.load());
         index.store(bp::own_thread()->index);
         departed.store(true);
         // Called, so that whatever the thread is moved to can return here.
@@ -876,6 +886,7 @@ TEST_CASE("settle moves a thread that stands on its landing's jump into the slot
     ResumeThread(handle);
     CHECK(wait_for(done));
     thread.join();
+    CHECK_FALSE(untracked.load());
     CHECK(result.load() == 7);
 }
 

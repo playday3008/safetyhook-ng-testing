@@ -66,6 +66,7 @@
 #include "support/code_buffer.hpp"
 #include "support/counting_heap.hpp"
 #include "support/describe.hpp"
+#include "support/time_scale.hpp"
 
 // GCC can otherwise see through a noinline function and drop the call.
 #if defined(_MSC_VER)
@@ -2741,6 +2742,31 @@ TEST_CASE("reset from inside the callback leaks instead of deadlocking", "[break
 }
 
 namespace {
+    /// Sets `stop` and joins every joinable thread of `threads` when it goes out of scope, so a
+    /// failed REQUIRE ends the test case instead of destroying a joinable std::thread.
+    class stop_and_join {
+      public:
+        stop_and_join(std::atomic<bool> &stop, std::span<std::thread> threads)
+            : stop_(&stop),
+              threads_(threads) {}
+        stop_and_join(const stop_and_join &)                     = delete;
+        auto operator=(const stop_and_join &) -> stop_and_join & = delete;
+        stop_and_join(stop_and_join &&)                          = delete;
+        auto operator=(stop_and_join &&) -> stop_and_join &      = delete;
+        ~stop_and_join() {
+            stop_->store(true);
+            for (std::thread &t : threads_) {
+                if (t.joinable()) {
+                    t.join();
+                }
+            }
+        }
+
+      private:
+        std::atomic<bool>     *stop_;
+        std::span<std::thread> threads_;
+    };
+
     /// reset() from inside the hook's own callback under default_policies, which freezes, with
     /// another thread calling the target meanwhile: the call that resets returns, the other
     /// thread keeps running the restored code, and only the slot the resetting thread resumed
@@ -2753,6 +2779,7 @@ namespace {
 
         std::optional<breakpoint_hook<P>> hook;
         std::atomic<bool>                 reset_now {false};
+        std::atomic<bool>                 reset_done {false};
         std::atomic<int>                  calls {0};
         auto                              h = breakpoint_hook<P>::create(
             at(code, k_add_at),
@@ -2760,28 +2787,47 @@ namespace {
                 calls.fetch_add(1);
                 if (reset_now.exchange(false)) {
                     hook->reset();
+                    reset_done.store(true);
                 }
             },
             {},
             kind);
+        INFO(test::describe(h));
         REQUIRE(h.has_value());
         hook.emplace(std::move(*h));
 
-        std::atomic<bool> stop {false};
-        std::atomic<bool> wrong {false};
-        std::thread       spinner {[&] {
+        std::atomic<bool>          spinner_started {false};
+        std::atomic<bool>          stop {false};
+        std::atomic<bool>          wrong {false};
+        std::atomic<std::uint64_t> spins {0};
+        std::thread                spinner {[&] -> void {
+            spinner_started.store(true);
             for (int i = 0; !stop.load(); ++i) {
                 if (entry<int_fn>(code)(i) != i + 1) {
                     wrong.store(true);
                 }
+                spins.fetch_add(1);
             }
         }};
+        const stop_and_join        join {stop, std::span {&spinner, 1}};
+        while (!spinner_started.load()) {
+            std::this_thread::yield();
+        }
+        // Windows: the spinner was created after the hook was enabled, so it has no debug
+        // register until now.
+        REQUIRE(hook->refresh().has_value());
         while (calls.load() == 0) {
             std::this_thread::yield();
         }
         reset_now.store(true);
         CHECK(entry<int_fn>(code)(1) == 2);
-        while (static_cast<bool>(*hook)) {
+        while (!reset_done.load()) {
+            std::this_thread::yield();
+        }
+        // The spinner's call in flight at the reset has returned once it completes one more,
+        // which started after the reset.
+        const std::uint64_t sampled = spins.load();
+        while (spins.load() < sampled + 2) {
             std::this_thread::yield();
         }
         const int after = calls.load();
@@ -2790,9 +2836,95 @@ namespace {
         spinner.join();
         CHECK_FALSE(wrong.load());
         CHECK(calls.load() == after);
+        CHECK_FALSE(static_cast<bool>(*hook));
         CHECK(std::memcmp(code_at(code), k_plus1.data(), k_plus1.size()) == 0);
         // The slot of the thread that reset from its callback is leaked, not freed under it.
         CHECK(counting_alloc::outstanding.load() == 1);
+    }
+
+    /// reset() from the hook's own callback while another thread is inside the callback: the
+    /// reset returns without waiting for it, and that thread then finishes its callback and its
+    /// call on the leaked callable and slot.
+    void reset_from_callback_with_another_inside(breakpoint_kind kind) {
+        using P                     = with_alloc<default_policies, counting_alloc>;
+        counting_alloc::outstanding = 0;
+        auto code                   = test::make_code(k_plus1);
+        REQUIRE(code.address() != 0);
+
+        std::optional<breakpoint_hook<P>> hook;
+        std::atomic<bool>                 reset_now {false};
+        std::atomic<bool>                 reset_done {false};
+        std::atomic<bool>                 gate_entered {false};
+        std::atomic<bool>                 gate_open {false};
+        std::atomic<int>                  calls {0};
+        auto                              h = breakpoint_hook<P>::create(
+            at(code, k_add_at),
+            [&](context &) -> void {
+                if (reset_now.exchange(false)) {
+                    calls.fetch_add(1);
+                    hook->reset();
+                    reset_done.store(true);
+                    return;
+                }
+                gate_entered.store(true);
+                while (!gate_open.load()) {
+                    std::this_thread::yield();
+                }
+                calls.fetch_add(1);
+            },
+            {},
+            kind);
+        INFO(test::describe(h));
+        REQUIRE(h.has_value());
+        hook.emplace(std::move(*h));
+
+        std::atomic<bool>   worker_started {false};
+        std::atomic<bool>   go {false};
+        std::atomic<int>    gated_result {0};
+        std::atomic<int>    further_result {0};
+        std::thread         worker {[&] -> void {
+            worker_started.store(true);
+            while (!go.load()) {
+                std::this_thread::yield();
+            }
+            gated_result.store(entry<int_fn>(code)(10));
+            further_result.store(entry<int_fn>(code)(20));
+        }};
+        const stop_and_join join {gate_open, std::span {&worker, 1}};
+        while (!worker_started.load()) {
+            std::this_thread::yield();
+        }
+        // Windows: the worker was created after the hook was enabled, so it has no debug
+        // register until now.
+        const auto refreshed = hook->refresh();
+        go.store(true);
+        INFO(test::describe(refreshed));
+        REQUIRE(refreshed.has_value());
+        while (!gate_entered.load()) {
+            std::this_thread::yield();
+        }
+
+        // This call resets from its own callback and returns while the worker is still held
+        // inside the callback.
+        reset_now.store(true);
+        CHECK(entry<int_fn>(code)(1) == 2);
+        CHECK(reset_done.load());
+        CHECK(gated_result.load() == 0);
+        CHECK_FALSE(static_cast<bool>(*hook));
+        const int after = calls.load();
+        CHECK(after == 1);
+
+        gate_open.store(true);
+        worker.join();
+        CHECK(gated_result.load() == 11);
+        CHECK(further_result.load() == 21);
+        CHECK(calls.load() == after + 1);
+        CHECK(std::memcmp(code_at(code), k_plus1.data(), k_plus1.size()) == 0);
+        // The slot of the thread that reset from its callback is leaked, not freed under it.
+        CHECK(counting_alloc::outstanding.load() == 1);
+
+        CHECK(entry<int_fn>(code)(30) == 31);
+        CHECK(calls.load() == after + 1);
     }
 } // namespace
 
@@ -2807,12 +2939,25 @@ TEST_CASE("reset from a hardware callback with default policies while another th
           "[breakpoint][hardware]") {
     require_hardware();
 #    ifdef SHNG_OS_WINDOWS
-    // The freeze in disable() hangs when the other thread is hitting the hook: under Wine it
-    // never answers Get/SetThreadContext, and native Windows hangs too.
-    SKIP("a hardware disable while another thread hits the hook hangs on Windows");
-#    else
-    reset_from_callback_while_another_runs(breakpoint_kind::hardware);
+    skip_hits_during_freeze_under_wine();
 #    endif
+    reset_from_callback_while_another_runs(breakpoint_kind::hardware);
+}
+#endif
+
+TEST_CASE("reset from the callback does not wait for another thread inside the callback",
+          "[breakpoint]") {
+    reset_from_callback_with_another_inside(breakpoint_kind::software);
+}
+
+#ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
+TEST_CASE("reset from a hardware callback does not wait for another thread inside the callback",
+          "[breakpoint][hardware]") {
+    require_hardware();
+#    ifdef SHNG_OS_WINDOWS
+    skip_hits_during_freeze_under_wine();
+#    endif
+    reset_from_callback_with_another_inside(breakpoint_kind::hardware);
 }
 #endif
 
@@ -3241,6 +3386,9 @@ namespace {
         }
         g_hits                    = 0;
         const int previous_before = previous::calls.load();
+        // The freezes compete with the trapping threads, so their timeout scales.
+        const auto    scale = static_cast<std::uint32_t>(test::time_scale());
+        const options o {.freeze_timeout_ms = 1000U * scale};
 
         std::atomic<bool>          stop {false};
         std::atomic<int>           running {0};
@@ -3261,6 +3409,7 @@ namespace {
                 }
             });
         }
+        const stop_and_join join {stop, workers};
         while (running.load() != k_threads) {
             std::this_thread::yield();
         }
@@ -3268,11 +3417,21 @@ namespace {
         // Every round frees both slots while the workers trap on them, sit in the callbacks and
         // run through the slots.
         for (int i = 0; i < k_rounds; ++i) {
-            auto a = breakpoint_hook<P>::create(at(code, k_add_at), &count_hit);
-            auto b = breakpoint_hook<P>::create(at(calls, k_relative_call_at), &count_hit);
+            auto a = breakpoint_hook<P>::create(at(code, k_add_at), &count_hit, o);
+            auto b = breakpoint_hook<P>::create(at(calls, k_relative_call_at), &count_hit, o);
+            INFO(test::describe(a));
             REQUIRE(a.has_value());
+            INFO(test::describe(b));
             REQUIRE(b.has_value());
             std::this_thread::yield();
+            // Disabled here, so a failed freeze is reported where it happens and not by the
+            // next round's create().
+            const auto a_off = a->disable();
+            INFO(test::describe(a_off));
+            REQUIRE(a_off.has_value());
+            const auto b_off = b->disable();
+            INFO(test::describe(b_off));
+            REQUIRE(b_off.has_value());
         }
         stop.store(true);
         for (auto &w : workers) {
@@ -3645,6 +3804,7 @@ namespace {
                 }
             });
         }
+        const stop_and_join join {stop, workers};
         while (running.load() != k_threads) {
             std::this_thread::yield();
         }
@@ -4442,9 +4602,11 @@ TEST_CASE("hardware breakpoint on a thread that existed before the hook",
     auto code = test::make_code(k_plus1);
     REQUIRE(code.address() != 0);
     g_hits = 0;
-    std::atomic<int> phase {0};
-    std::atomic<int> result {0};
-    std::thread      t {[&] {
+    std::atomic<bool> started {false};
+    std::atomic<int>  phase {0};
+    std::atomic<int>  result {0};
+    std::thread       t {[&] {
+        started.store(true);
         for (int want = 1; want <= 2; ++want) {
             while (phase.load() != want) {
                 std::this_thread::yield();
@@ -4453,7 +4615,11 @@ TEST_CASE("hardware breakpoint on a thread that existed before the hook",
             phase.store(want + 10);
         }
     }};
-    auto             h = hardware_hook(at(code, k_add_at), &count_hit);
+    // A register set on a thread that has not started to run yet can be lost.
+    while (!started.load()) {
+        std::this_thread::yield();
+    }
+    auto h = hardware_hook(at(code, k_add_at), &count_hit);
     REQUIRE(h.has_value());
     phase.store(1);
     while (phase.load() != 11) {
