@@ -9,15 +9,21 @@
 /// execute breakpoint of length 1.
 namespace shng::detail::bp {
     /// Whether the single-step exception at `address`, with the context `ctx` the system saved,
-    /// was raised by a debug register the library armed for `address`, now or before it was
-    /// freed (among the last few addresses freed from that register). Never when Dr6 says it
-    /// was a trap flag step (BS) or `ctx` carries no debug registers. It is when the register
-    /// holds `address` and its Dr6 bit is set. Otherwise, as a freeze can leave the context
-    /// between the hit and its dispatch, `address` being the library's decides, unless an
-    /// enabled register at a nonzero address has its Dr6 bit set or holds `address` as
-    /// somebody else's; a register enabled at 0 is nobody's. Reads only the constinit slot
-    /// table.
-    auto is_own_dr_hit(std::uintptr_t address, const CONTEXT &ctx) -> bool;
+    /// that thread `thread` dispatches, was raised by a debug register the library armed for
+    /// `address`, now or before it was freed (among the last few addresses freed from that
+    /// register). Never when Dr6 says it was a trap flag step (BS) or `ctx` carries no debug
+    /// registers. It is when the register holds `address` and its Dr6 bit is set. Otherwise,
+    /// as a freeze can leave the context between the hit and its dispatch, it is only if a
+    /// freeze wrote the debug registers of `thread` while it stood at `address` and `thread`
+    /// has dispatched no single step since, and no enabled register at a nonzero address has
+    /// its Dr6 bit set or holds `address` as somebody else's; a register enabled at 0 is
+    /// nobody's. Each call uses up what a freeze recorded for `thread`, whatever it returns.
+    /// Taken as the library's all the same, as nothing in its context tells them apart: a trap
+    /// flag step without BS at `address` on a thread a freeze wrote while it stood there,
+    /// either one in flight at that freeze or, for a thread the freeze found standing at
+    /// `address` with no exception on its way, a later one, up to the thread's next single
+    /// step or its exit. Lock-free and allocation-free.
+    auto is_own_dr_hit(std::uintptr_t address, const CONTEXT &ctx, std::uint32_t thread) -> bool;
 
     /// Brings the library's debug registers in `ctx`, if it carries debug registers, in line
     /// with the slots as they are now, in each slot that is not enabled in `ctx`, is enabled at

@@ -12,11 +12,13 @@
 
 #include <windows.h>
 
+#include <shng/config.hpp>
 #include <shng/detail/breakpoint.hpp>
 #include <shng/error.hpp>
 #include <shng/options.hpp>
 #include <shng/policy/threads.hpp>
 
+#include "engine/breakpoint_registry.hpp"
 #include "os/windows/thread.hpp"
 #include "policy/windows/suspend_all.hpp"
 
@@ -120,6 +122,143 @@ namespace shng::detail::bp {
                    !is_ours(n, dr_of(ctx, n));
         }
 
+        auto ip_of(const CONTEXT &ctx) -> std::uintptr_t {
+#ifdef SHNG_ARCH_X64
+            return ctx.Rip;
+#else
+            return ctx.Eip;
+#endif
+        }
+
+        /// Whether `address` is the library's in any slot.
+        auto is_ours_anywhere(std::uintptr_t address) -> bool {
+            for (unsigned n = 0; n < k_slots; ++n) {
+                if (is_ours(n, address)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// A thread whose debug registers a freeze wrote while it stood at `address`, so that a
+        /// single step it dispatches there may carry the registers the freeze wrote instead of
+        /// the ones that fired.
+        struct rewrite {
+            /// 0 while the entry is free.
+            std::atomic<std::uint32_t>  thread {0};
+            std::atomic<std::uintptr_t> address {0};
+        };
+
+        /// An entry (T, A) exists only if a freeze wrote T's debug registers while T's captured
+        /// IP was A, A has been the library's ever since, and T has dispatched no single step
+        /// since. A later freeze keeps it wherever it finds T: T may be past the building of
+        /// the exception context that freeze rewrote, on its way to the handler. A freeze frees
+        /// it once T is gone or A is no longer the library's, and the handler frees it on the
+        /// next single step T dispatches, whatever that step turns out to be. Written by a
+        /// freeze, except that the handler frees the entry of its own thread.
+        constinit std::array<rewrite, k_max_threads> g_rewrites {};
+        /// One past the highest entry in use, which bounds the handler's scan.
+        constinit std::atomic<std::size_t> g_rewrites_end {0};
+
+        /// Frees every entry whose thread is not among the live `threads`, or whose address is
+        /// no longer the library's.
+        void note_rewrites_begin(std::span<const frozen_thread> threads) {
+            const std::size_t end      = g_rewrites_end.load();
+            std::size_t       kept_end = 0;
+            for (std::size_t i = 0; i < end; ++i) {
+                rewrite            &r  = g_rewrites.at(i);
+                const std::uint32_t id = r.thread.load();
+                if (id == 0) {
+                    continue;
+                }
+                const std::uintptr_t address = r.address.load();
+                const auto t = std::ranges::find_if(threads, [id](const frozen_thread &f) -> bool {
+                    return f.id == id;
+                });
+                if (t != threads.end() && t->live && is_ours_anywhere(address)) {
+                    kept_end = i + 1;
+                } else {
+                    r.thread.store(0);
+                }
+            }
+            g_rewrites_end.store(kept_end);
+        }
+
+        /// Whether thread `id` has an entry.
+        auto has_rewrite(std::uint32_t id) -> bool {
+            const std::size_t end = g_rewrites_end.load();
+            for (std::size_t i = 0; i < end; ++i) {
+                if (g_rewrites.at(i).thread.load() == id) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// Whether the table holds the entries it has and one more for every live thread in
+        /// `threads` without one that may get one in a job for `address`: a thread standing at
+        /// an address of the library's, or at `address`.
+        auto rewrites_fit(std::span<const frozen_thread> threads, std::uintptr_t address) -> bool {
+            const std::size_t end    = g_rewrites_end.load();
+            std::size_t       needed = 0;
+            for (std::size_t i = 0; i < end; ++i) {
+                if (g_rewrites.at(i).thread.load() != 0) {
+                    ++needed;
+                }
+            }
+            for (const frozen_thread &t : threads) {
+                const std::uintptr_t ip = ip_of(t.ctx);
+                if (t.live && (ip == address || is_ours_anywhere(ip)) && !has_rewrite(t.id)) {
+                    ++needed;
+                }
+            }
+            return needed <= g_rewrites.size();
+        }
+
+        /// Records that a freeze wrote the debug registers of `t`, if it stands at an address
+        /// of the library's, replacing the entry it has.
+        void note_rewrite(const frozen_thread &t) {
+            const std::uintptr_t at = ip_of(t.ctx);
+            if (!is_ours_anywhere(at)) {
+                return;
+            }
+            const std::size_t end   = g_rewrites_end.load();
+            std::size_t       spare = end;
+            for (std::size_t i = 0; i < end; ++i) {
+                rewrite &r = g_rewrites.at(i);
+                if (r.thread.load() == t.id) {
+                    r.address.store(at);
+                    return;
+                }
+                if (spare == end && r.thread.load() == 0) {
+                    spare = i;
+                }
+            }
+            if (spare == end) {
+                // rewrites_fit() leaves room for every thread that gets here.
+                g_rewrites_end.store(end + 1);
+            }
+            rewrite &r = g_rewrites.at(spare);
+            r.address.store(at);
+            r.thread.store(t.id);
+        }
+
+        /// Frees the entry of `thread`, if it has one, and returns whether it was for
+        /// `address`.
+        auto take_rewrite(std::uint32_t thread, std::uintptr_t address) -> bool {
+            const std::size_t end = g_rewrites_end.load();
+            for (std::size_t i = 0; i < end; ++i) {
+                rewrite &r = g_rewrites.at(i);
+                if (r.thread.load() != thread) {
+                    continue;
+                }
+                const std::uintptr_t held     = r.address.load();
+                std::uint32_t        expected = thread;
+                return r.thread.compare_exchange_strong(expected, 0) && held == address;
+            }
+            return false;
+        }
+
         /// Frees slot `n` from `address`, which it remembers first, so that no hit of a thread
         /// that still has it goes unrecognised in between.
         void retire(unsigned n, std::uintptr_t address) {
@@ -170,6 +309,7 @@ namespace shng::detail::bp {
                 os_code = GetLastError();
                 return thread_ended(t.handle) ? written::gone : written::failed;
             }
+            note_rewrite(t);
             CONTEXT back {};
             back.ContextFlags = CONTEXT_DEBUG_REGISTERS;
             if (GetThreadContext(t.handle, &back) == 0) {
@@ -198,7 +338,9 @@ namespace shng::detail::bp {
                 if (needs_arming(t, n, address)) {
                     CONTEXT ctx      = t.ctx;
                     ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-                    SetThreadContext(t.handle, &ctx);
+                    if (SetThreadContext(t.handle, &ctx) != 0) {
+                        note_rewrite(t);
+                    }
                 }
             }
         }
@@ -300,8 +442,14 @@ namespace shng::detail::bp {
 
         auto run_job(job &j) -> std::expected<void, error> {
             return win_suspend_all_visit(
-                CONTEXT_DEBUG_REGISTERS,
+                // Both flags carry the architecture bit, which the check takes for a repeat.
+                // NOLINTNEXTLINE(misc-redundant-expression)
+                CONTEXT_DEBUG_REGISTERS | CONTEXT_CONTROL,
                 [&j](std::span<frozen_thread> threads) -> std::expected<void, error> {
+                    note_rewrites_begin(threads);
+                    if (!rewrites_fit(threads, j.address)) {
+                        return make_error(errc::not_enough_space, j.address);
+                    }
                     switch (j.kind) {
                         case job_kind::arm:
                             return arm(j.address, threads);
@@ -337,7 +485,10 @@ namespace shng::detail::bp {
         }
     } // namespace
 
-    auto is_own_dr_hit(std::uintptr_t address, const CONTEXT &ctx) -> bool {
+    auto is_own_dr_hit(std::uintptr_t address, const CONTEXT &ctx, std::uint32_t thread) -> bool {
+        // A rewritten context is the first single step its thread dispatches after the freeze,
+        // so this step uses the thread's entry up whatever it turns out to be.
+        const bool rewritten_here = take_rewrite(thread, address);
         if ((ctx.Dr6 & k_dr6_single_step) != 0 || !has_debug_registers(ctx)) {
             return false;
         }
@@ -353,9 +504,11 @@ namespace shng::detail::bp {
         // this thread while the exception was on its way: Dr0-Dr3, Dr6 and Dr7 are then as the
         // freeze left them, which can be a cleared register with its B bit, or its enable bit,
         // still set, or the library's register put back with Dr6 cleared. Then the address
-        // alone says whose it is, unless Dr6 speaks for somebody else: an enabled register at a
-        // nonzero address that fired, or that holds this address as somebody else's and did
-        // not fire. A register enabled at 0 cannot fire and speaks for nobody.
+        // says whose it is if a freeze wrote this thread while it stood there, unless Dr6
+        // speaks for somebody else: an enabled register at a nonzero address that fired, or
+        // that holds this address as somebody else's and did not fire. A register enabled at 0
+        // cannot fire and speaks for nobody. A trap flag step on a thread without an enabled
+        // debug register arrives with Dr6 clear as well; only the freeze tells the two apart.
         for (unsigned n = 0; n < k_slots; ++n) {
             if ((ctx.Dr7 & enable_bits(n)) != 0 && dr_of(ctx, n) != 0 &&
                 ((ctx.Dr6 & (reg {1} << n)) != 0 ||
@@ -363,12 +516,7 @@ namespace shng::detail::bp {
                 return false;
             }
         }
-        for (unsigned n = 0; n < k_slots; ++n) {
-            if (is_ours(n, address)) {
-                return true;
-            }
-        }
-        return false;
+        return rewritten_here && is_ours_anywhere(address);
     }
 
     void sync_debug_registers(CONTEXT &ctx) {

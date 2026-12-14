@@ -1062,6 +1062,61 @@ namespace {
     /// Never executed: only its address is armed.
     alignas(16) const std::array<std::uint8_t, 32> g_never_run {};
 
+    /// The start routine of a thread that is never resumed until it is put back where it
+    /// started.
+    auto WINAPI never_started(void * /*param*/) -> DWORD {
+        return 0;
+    }
+
+    /// A thread created suspended, which never runs until it is put back where it started and
+    /// lets exit: a freeze finds it standing wherever the test moves it, as a thread between a
+    /// hit and its dispatch stands.
+    struct parked_thread {
+        parked_thread() {
+            handle = CreateThread(nullptr, 0, &never_started, nullptr, CREATE_SUSPENDED, &id);
+            REQUIRE(handle != nullptr);
+            start.ContextFlags = CONTEXT_CONTROL;
+            REQUIRE(GetThreadContext(handle, &start) != 0);
+        }
+        parked_thread(const parked_thread &)                     = delete;
+        auto operator=(const parked_thread &) -> parked_thread & = delete;
+        parked_thread(parked_thread &&)                          = delete;
+        auto operator=(parked_thread &&) -> parked_thread &      = delete;
+        ~parked_thread() { finish(); }
+
+        void move_to(std::uintptr_t ip) {
+            CONTEXT ctx = start;
+            set_ip(ctx, ip);
+            REQUIRE(SetThreadContext(handle, &ctx) != 0);
+        }
+
+        void move_home() { REQUIRE(SetThreadContext(handle, &start) != 0); }
+
+        /// Puts it back where it started, resumes it and waits until it has exited.
+        void finish() {
+            if (handle == nullptr) {
+                return;
+            }
+            CHECK(SetThreadContext(handle, &start) != 0);
+            CHECK(ResumeThread(handle) != static_cast<DWORD>(-1));
+            CHECK(WaitForSingleObject(handle, INFINITE) == WAIT_OBJECT_0);
+            CloseHandle(handle);
+            handle = nullptr;
+        }
+
+        HANDLE  handle {};
+        DWORD   id {};
+        CONTEXT start {};
+    };
+
+    /// A context a freeze rewrote between a hit and its dispatch: no register enabled, Dr6
+    /// cleared.
+    auto rewritten_context() -> CONTEXT {
+        CONTEXT ctx {};
+        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        return ctx;
+    }
+
     /// A hardware record for `address`, published and armed; empty if this process cannot arm
     /// one.
     struct armed_record {
@@ -1095,7 +1150,7 @@ namespace {
             unsigned found = 4;
             for (unsigned n = 0; n < 4; ++n) {
                 const CONTEXT ctx = dr_context(n, rec.trap_address, dr_reg {1} << n);
-                if (bp::is_own_dr_hit(rec.trap_address, ctx)) {
+                if (bp::is_own_dr_hit(rec.trap_address, ctx, GetCurrentThreadId())) {
                     CHECK(found == 4);
                     found = n;
                 }
@@ -1111,6 +1166,7 @@ namespace {
 TEST_CASE("a debug register hit is the library's in its own register at its address without BS",
           "[breakpoint][hardware]") {
     const auto   address = reinterpret_cast<std::uintptr_t>(g_never_run.data());
+    const DWORD  tid     = GetCurrentThreadId();
     armed_record a {address};
     if (!a.armed) {
         SKIP("hardware breakpoints cannot be armed here");
@@ -1119,47 +1175,168 @@ TEST_CASE("a debug register hit is the library's in its own register at its addr
     REQUIRE(n < 4);
     const dr_reg hit = dr_reg {1} << n;
 
-    CHECK(bp::is_own_dr_hit(address, dr_context(n, address, hit)));
-    // Re-armed by a freeze between the hit and its dispatch: the register is back, Dr6 is not.
-    CHECK(bp::is_own_dr_hit(address, dr_context(n, address, 0)));
+    CHECK(bp::is_own_dr_hit(address, dr_context(n, address, hit), tid));
     // A trap flag step, whatever B bits Dr6 still has.
-    CHECK_FALSE(bp::is_own_dr_hit(address, dr_context(n, address, hit | 0x4000U)));
+    CHECK_FALSE(bp::is_own_dr_hit(address, dr_context(n, address, hit | 0x4000U), tid));
     // A B bit left in Dr6 while the register holds another address.
-    CHECK_FALSE(bp::is_own_dr_hit(address, dr_context(n, address + 1, hit)));
-    CHECK_FALSE(bp::is_own_dr_hit(address + 1, dr_context(n, address + 1, hit)));
-    // The bit of a register that is not enabled: the library's register at the address decides.
-    const unsigned m = (n + 1) % 4;
-    CHECK(bp::is_own_dr_hit(address, dr_context(n, address, dr_reg {1} << m)));
+    CHECK_FALSE(bp::is_own_dr_hit(address, dr_context(n, address + 1, hit), tid));
+    CHECK_FALSE(bp::is_own_dr_hit(address + 1, dr_context(n, address + 1, hit), tid));
     // Somebody else's register at another address that fired, next to the library's.
-    CONTEXT beside = dr_context(n, address, dr_reg {1} << m);
-    dr(beside, m)  = static_cast<dr_reg>(address + 1);
+    const unsigned m      = (n + 1) % 4;
+    CONTEXT        beside = dr_context(n, address, dr_reg {1} << m);
+    dr(beside, m)         = static_cast<dr_reg>(address + 1);
     beside.Dr7 |= dr_reg {1} << (2 * m);
-    CHECK_FALSE(bp::is_own_dr_hit(address, beside));
+    CHECK_FALSE(bp::is_own_dr_hit(address, beside, tid));
     // Another register with this address, fired or not.
-    CHECK_FALSE(bp::is_own_dr_hit(address, dr_context(m, address, dr_reg {1} << m)));
-    CHECK_FALSE(bp::is_own_dr_hit(address, dr_context(m, address, 0)));
+    CHECK_FALSE(bp::is_own_dr_hit(address, dr_context(m, address, dr_reg {1} << m), tid));
+    CHECK_FALSE(bp::is_own_dr_hit(address, dr_context(m, address, 0), tid));
     // No debug registers in the context.
     CONTEXT bare      = dr_context(n, address, hit);
     bare.ContextFlags = CONTEXT_CONTROL;
-    CHECK_FALSE(bp::is_own_dr_hit(address, bare));
-
-    // A context a freeze rewrote between the hit and its dispatch: no register enabled, and Dr6
-    // cleared or still with the bit of the register that fired. The address decides.
-    CONTEXT rewritten {};
-    rewritten.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-    CHECK(bp::is_own_dr_hit(address, rewritten));
-    rewritten.Dr6 = hit;
-    CHECK(bp::is_own_dr_hit(address, rewritten));
-    CHECK_FALSE(bp::is_own_dr_hit(address + 1, rewritten));
-    // Or a cleared register whose enable bit is still set.
-    rewritten.Dr7 = dr_reg {1} << (2 * n);
-    CHECK(bp::is_own_dr_hit(address, rewritten));
-    rewritten.Dr6 |= 0x4000U;
-    CHECK_FALSE(bp::is_own_dr_hit(address, rewritten));
+    CHECK_FALSE(bp::is_own_dr_hit(address, bare, tid));
 
     // Freed, the register's address is still the library's.
     a.disarm();
-    CHECK(bp::is_own_dr_hit(address, dr_context(n, address, hit)));
+    CHECK(bp::is_own_dr_hit(address, dr_context(n, address, hit), tid));
+}
+
+TEST_CASE("a context no freeze rewrote is the library's only through its register's bit",
+          "[breakpoint][hardware]") {
+    const auto   address = reinterpret_cast<std::uintptr_t>(g_never_run.data());
+    const DWORD  tid     = GetCurrentThreadId();
+    armed_record a {address};
+    if (!a.armed) {
+        SKIP("hardware breakpoints cannot be armed here");
+    }
+    const unsigned n = a.slot();
+    REQUIRE(n < 4);
+    const dr_reg hit = dr_reg {1} << n;
+
+    // What a freeze between a hit and its dispatch leaves, and also what a trap flag step on a
+    // thread without an enabled debug register carries: the library's register with Dr6
+    // cleared, or with the bit of a register that is not enabled; no register enabled, with
+    // Dr6 cleared or with the bit of the register that fired; a cleared register whose enable
+    // bit is still set.
+    const unsigned m = (n + 1) % 4;
+    CHECK_FALSE(bp::is_own_dr_hit(address, dr_context(n, address, 0), tid));
+    CHECK_FALSE(bp::is_own_dr_hit(address, dr_context(n, address, dr_reg {1} << m), tid));
+    CONTEXT rewritten {};
+    rewritten.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    CHECK_FALSE(bp::is_own_dr_hit(address, rewritten, tid));
+    rewritten.Dr6 = hit;
+    CHECK_FALSE(bp::is_own_dr_hit(address, rewritten, tid));
+    rewritten.Dr7 = dr_reg {1} << (2 * n);
+    CHECK_FALSE(bp::is_own_dr_hit(address, rewritten, tid));
+    rewritten.Dr6 |= 0x4000U;
+    CHECK_FALSE(bp::is_own_dr_hit(address, rewritten, tid));
+
+    a.disarm();
+    CONTEXT freed {};
+    freed.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    CHECK_FALSE(bp::is_own_dr_hit(address, freed, tid));
+    freed.Dr6 = hit;
+    CHECK_FALSE(bp::is_own_dr_hit(address, freed, tid));
+    freed.Dr7 = dr_reg {1} << (2 * n);
+    CHECK_FALSE(bp::is_own_dr_hit(address, freed, tid));
+}
+
+TEST_CASE("a context a freeze rewrote at a hook's address is the library's on that thread, once",
+          "[breakpoint][hardware]") {
+    const auto    address = reinterpret_cast<std::uintptr_t>(g_never_run.data());
+    parked_thread t;
+    t.move_to(address);
+    const armed_record a {address};
+    if (!a.armed) {
+        SKIP("hardware breakpoints cannot be armed here");
+    }
+    const CONTEXT rewritten = rewritten_context();
+    CHECK(bp::is_own_dr_hit(address, rewritten, t.id));
+    CHECK_FALSE(bp::is_own_dr_hit(address, rewritten, t.id));
+    CHECK_FALSE(bp::is_own_dr_hit(address, rewritten, GetCurrentThreadId()));
+}
+
+// A thread whose exception context a freeze rewrote is on its way to the handler, out of the
+// kernel by the time another freeze finds it.
+TEST_CASE("a context a freeze rewrote stays the library's past a freeze that finds the thread "
+          "elsewhere",
+          "[breakpoint][hardware]") {
+    const auto    address = reinterpret_cast<std::uintptr_t>(g_never_run.data());
+    parked_thread t;
+    t.move_to(address);
+    armed_record a {address};
+    if (!a.armed) {
+        SKIP("hardware breakpoints cannot be armed here");
+    }
+    t.move_home();
+    REQUIRE(bp::hw_refresh(a.rec, {}).has_value());
+    const CONTEXT rewritten = rewritten_context();
+    CHECK(bp::is_own_dr_hit(address, rewritten, t.id));
+    CHECK_FALSE(bp::is_own_dr_hit(address, rewritten, t.id));
+}
+
+TEST_CASE("a context a freeze rewrote is no longer the library's once a single step of the "
+          "thread was dispatched",
+          "[breakpoint][hardware]") {
+    const auto    address = reinterpret_cast<std::uintptr_t>(g_never_run.data());
+    parked_thread t;
+    t.move_to(address);
+    const armed_record a {address};
+    if (!a.armed) {
+        SKIP("hardware breakpoints cannot be armed here");
+    }
+    const unsigned n = a.slot();
+    REQUIRE(n < 4);
+    // Its own register's hit, taken by its bit, is the step the freeze's write was for.
+    CHECK(bp::is_own_dr_hit(address, dr_context(n, address, dr_reg {1} << n), t.id));
+    CHECK_FALSE(bp::is_own_dr_hit(address, rewritten_context(), t.id));
+}
+
+TEST_CASE("a context a freeze rewrote is no longer the library's once its thread has exited",
+          "[breakpoint][hardware]") {
+    const auto    address = reinterpret_cast<std::uintptr_t>(g_never_run.data());
+    parked_thread t;
+    t.move_to(address);
+    armed_record a {address};
+    if (!a.armed) {
+        SKIP("hardware breakpoints cannot be armed here");
+    }
+    const DWORD tid = t.id;
+    t.finish();
+    REQUIRE(bp::hw_refresh(a.rec, {}).has_value());
+    CHECK_FALSE(bp::is_own_dr_hit(address, rewritten_context(), tid));
+}
+
+TEST_CASE("a context a freeze rewrote is no longer the library's once its address is not",
+          "[breakpoint][hardware]") {
+    // Addresses of its own: pushing one out of what its register remembers must not take
+    // another case's with it.
+    alignas(16) static const std::array<std::uint8_t, 32> never_run {};
+    const auto    address = reinterpret_cast<std::uintptr_t>(never_run.data());
+    parked_thread t;
+    t.move_to(address);
+    unsigned n = 4;
+    {
+        const armed_record a {address};
+        if (!a.armed) {
+            SKIP("hardware breakpoints cannot be armed here");
+        }
+        n = a.slot();
+        REQUIRE(n < 4);
+    }
+    // Eight other addresses freed from the same register: it no longer remembers this one.
+    for (std::uintptr_t i = 1; i <= 8; ++i) {
+        const armed_record other {address + i};
+        REQUIRE(other.armed);
+        if (other.slot() != n) {
+            SKIP("another hook was given another debug register");
+        }
+    }
+    // Armed again, with the thread elsewhere: only a pair from before could make the context
+    // the library's.
+    t.move_home();
+    const armed_record again {address};
+    REQUIRE(again.armed);
+    CHECK_FALSE(bp::is_own_dr_hit(address, rewritten_context(), t.id));
 }
 
 TEST_CASE("a hook toggled many times through a register keeps an earlier owner's left-over",
@@ -1191,7 +1368,8 @@ TEST_CASE("a hook toggled many times through a register keeps an earlier owner's
         b.rec.armed.store(true);
         REQUIRE(b.slot() == n);
     }
-    CHECK(bp::is_own_dr_hit(address, dr_context(n, address, dr_reg {1} << n)));
+    CHECK(
+        bp::is_own_dr_hit(address, dr_context(n, address, dr_reg {1} << n), GetCurrentThreadId()));
 }
 
 TEST_CASE("the handler's debug register sync leaves somebody else's registers alone",
@@ -1244,7 +1422,9 @@ TEST_CASE("the handler's debug register sync leaves somebody else's registers al
     armed_record b {other};
     REQUIRE(b.armed);
     if (b.slot() == n) {
-        CHECK(bp::is_own_dr_hit(address, dr_context(n, address, dr_reg {1} << n)));
+        CHECK(bp::is_own_dr_hit(address,
+                                dr_context(n, address, dr_reg {1} << n),
+                                GetCurrentThreadId()));
         CONTEXT stale = dr_context(n, address, 0);
         bp::sync_debug_registers(stale);
         CHECK(dr(stale, n) == other);

@@ -5584,6 +5584,49 @@ TEST_CASE("a foreign single step reaches a later handler past a hardware hook",
     set_debug_register(t.native_handle(), 3, 0, 0);
 }
 
+TEST_CASE("a foreign single step onto a hooked instruction reaches a later handler",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    // pushf; or [esp/rsp], 0x100; popf; nop. The trap flag popf sets traps after the nop, so
+    // the step lands on the first instruction of the k_plus1 that follows, which the hook
+    // targets.
+#    ifdef SHNG_ARCH_X64
+    constexpr std::array<std::uint8_t, 11>
+        k_set_trap_flag {0x9C, 0x48, 0x81, 0x0C, 0x24, 0x00, 0x01, 0x00, 0x00, 0x9D, 0x90};
+#    else
+    constexpr std::array<std::uint8_t, 10>
+        k_set_trap_flag {0x9C, 0x81, 0x0C, 0x24, 0x00, 0x01, 0x00, 0x00, 0x9D, 0x90};
+#    endif
+    constexpr std::size_t                                k_onto_at = k_set_trap_flag.size();
+    std::array<std::uint8_t, k_onto_at + k_plus1.size()> bytes {};
+    std::ranges::copy(k_set_trap_flag, bytes.begin());
+    std::ranges::copy(k_plus1, bytes.begin() + k_onto_at);
+    const auto code = test::make_code(bytes);
+    REQUIRE(code.address() != 0);
+    const std::uintptr_t target = code.address() + k_onto_at;
+    g_hits                      = 0;
+    auto h                      = hardware_hook(at(code, k_onto_at), &count_hit);
+    REQUIRE(h.has_value());
+    const int before = previous::single_steps.load();
+
+    int hits = 0;
+    SECTION("on a thread the hook has not reached") {
+        caller_thread t {entry<int_fn>(code)};
+        CHECK(t.call() == 2);
+        // The handler gives the thread the hook's register on the step it passes on, and the
+        // hook then takes the instruction the step stopped at.
+        hits = 1;
+    }
+    SECTION("after the hook is disabled") {
+        REQUIRE(h->disable().has_value());
+        CHECK(entry<int_fn>(code)(1) == 2);
+    }
+    CAPTURE(previous::last_dr6.load());
+    CHECK(previous::single_steps.load() == before + 1);
+    CHECK(previous::last_step_address.load() == target);
+    CHECK(g_hits == hits);
+}
+
 // The system resumes a thread from an exception with the debug registers of the context the
 // handlers saw, saved before the hook was armed or disarmed: the handler brings that context in
 // line, and takes a hit that is left over all the same.

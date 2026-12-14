@@ -192,7 +192,7 @@ namespace shng::detail::bp {
         auto on_single_step(const EXCEPTION_POINTERS *ep) -> LONG {
             CONTEXT   &native = *ep->ContextRecord;
             const auto at = reinterpret_cast<std::uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
-            if (!is_own_dr_hit(at, native)) {
+            if (!is_own_dr_hit(at, native, teb::thread_id())) {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             clear_dr_hits(native);
