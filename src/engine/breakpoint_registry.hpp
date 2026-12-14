@@ -46,7 +46,7 @@ namespace shng::detail::bp {
         /// A hook that is not armed. A trap taken there is stale if the instruction is back,
         /// and otherwise the hook's own or somebody else's, by `found::trap_writes`.
         unarmed,
-        /// No hook now, but a software hook at this address was among the last
+        /// No hook of this kind now, but a software hook at this address was among the last
         /// k_max_tombstones removed.
         retired,
         /// Nothing is known about the address.
@@ -58,6 +58,9 @@ namespace shng::detail::bp {
         record *rec {};
         /// lookup::unarmed: the record's `trap_writes`, read after `armed`.
         std::uint32_t trap_writes {};
+        /// lookup::unarmed and lookup::retired: the hook at the address found it inside a
+        /// two-byte `INT 3` (record::in_two_byte_int3).
+        bool in_two_byte_int3 {};
     };
 
     /// Counts publish() calls, twice each: odd while one is in progress. Two equal even
@@ -118,7 +121,9 @@ namespace shng::detail::bp {
     /// its trap is written; a trap byte no armed hook owned at either look is passed on only
     /// if nothing changed in the registry or in the hook at that address meanwhile.
     /// `trapped_sp` is the stack pointer of the context that took the trap; it tells one
-    /// signal frame of a thread from a nested one.
+    /// signal frame of a thread from a nested one. x86: a two-byte `INT 3` reported at
+    /// `trap_address` is passed on unless the hook there found it when it was planned
+    /// (found::in_two_byte_int3); then it may be that hook's stale trap.
     auto resolve(std::uintptr_t trap_address, std::uintptr_t trapped_sp) -> resolution;
 
 #ifndef SHNG_OS_WINDOWS
@@ -149,7 +154,8 @@ namespace shng::detail::bp {
     /// Whether the trap the system reports at `address` is a two-byte `INT 3` (CD 03) that is in
     /// memory now, whose `03` is at `address`: the system reports it as it reports an `INT3` at
     /// `address`. Looked for only within the 4 KiB page of `address`, which is mapped; one that
-    /// starts on the page before is not seen.
+    /// starts on the page before is not seen. Asked of a trap address by resolve(), and of a
+    /// target by the planner before any trap is written there.
     auto is_two_byte_int3_at(std::uintptr_t address) -> bool;
 #endif
 

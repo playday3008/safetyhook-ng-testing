@@ -48,6 +48,9 @@ namespace shng::detail::bp {
         /// have overwritten it.
         struct tombstone {
             std::atomic<std::uintptr_t> address {0};
+            /// The hook's record::in_two_byte_int3. Written while `address` is 0, so a reader
+            /// that loads the same `address` before and after it has this hook's.
+            std::atomic<bool> in_two_byte_int3 {false};
         };
 
         // The accesses below use the default sequentially consistent order. Two pairs need it:
@@ -57,6 +60,7 @@ namespace shng::detail::bp {
         static_assert(std::atomic<std::uintptr_t>::is_always_lock_free);
         static_assert(std::atomic<record *>::is_always_lock_free);
         static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
+        static_assert(std::atomic<bool>::is_always_lock_free);
 
         constinit std::array<entry, k_max_breakpoints> g_entries {};
         /// A ring written at g_retractions.
@@ -309,7 +313,10 @@ namespace shng::detail::bp {
                 const std::size_t n = g_retractions.load();
                 // Index reduced modulo the capacity.
                 // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
-                g_tombstones[n % k_max_tombstones].address.store(r.trap_address);
+                tombstone &t = g_tombstones[n % k_max_tombstones];
+                t.address.store(0);
+                t.in_two_byte_int3.store(r.in_two_byte_int3.load());
+                t.address.store(r.trap_address);
                 g_retractions.store(n + 1);
             }
             found->address.store(0);
@@ -541,9 +548,15 @@ namespace shng::detail::bp {
                     e.users.fetch_sub(1);
                     return {.state = lookup::dispatch, .rec = r};
                 }
-                const std::uint32_t writes = r->trap_writes.load();
+                const std::uint32_t writes   = r->trap_writes.load();
+                const bool          two_byte = r->in_two_byte_int3.load();
                 e.users.fetch_sub(1);
-                return {.state = lookup::unarmed, .rec = nullptr, .trap_writes = writes};
+                return {
+                    .state            = lookup::unarmed,
+                    .rec              = nullptr,
+                    .trap_writes      = writes,
+                    .in_two_byte_int3 = two_byte,
+                };
             }
             // Retracted between the two loads; its tombstone is in place by now.
             e.users.fetch_sub(1);
@@ -556,8 +569,13 @@ namespace shng::detail::bp {
         for (std::size_t i = 1; i <= written; ++i) {
             // Index reduced modulo the capacity.
             // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
-            if (g_tombstones[(retractions - i) % k_max_tombstones].address.load() == trap_address) {
-                return {.state = lookup::retired, .rec = nullptr};
+            const tombstone &t = g_tombstones[(retractions - i) % k_max_tombstones];
+            if (t.address.load() != trap_address) {
+                continue;
+            }
+            const bool two_byte = t.in_two_byte_int3.load();
+            if (t.address.load() == trap_address) {
+                return {.state = lookup::retired, .rec = nullptr, .in_two_byte_int3 = two_byte};
             }
         }
         return {.state = lookup::unknown, .rec = nullptr};
@@ -711,9 +729,10 @@ namespace shng::detail::bp {
         }
 #    endif
 #    if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
-        if (is_two_byte_int3_at(trap_address)) {
-            // Reported as a trap at its second byte, which may be where a hook's trap was: not
-            // a stale one, which would be resumed in the middle of the instruction.
+        if (is_two_byte_int3_at(trap_address) && !first.in_two_byte_int3) {
+            // Reported as a trap at its second byte, which may be where a hook's trap was. No
+            // hook there saw this layout when it was planned, so it is not a stale trap, which
+            // would be resumed in the middle of the instruction.
             return {.what = verdict::pass};
         }
 #    endif

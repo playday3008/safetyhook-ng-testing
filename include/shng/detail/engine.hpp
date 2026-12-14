@@ -187,6 +187,10 @@ namespace shng::detail {
         /// The instruction leaves an address inside the slot behind (x86: a call that is not
         /// relative, whose return address is the slot's), so the slot must outlive the hook.
         bool slot_pinned {};
+        /// x86: the target is the second byte of a two-byte `INT 3` in the code as planned: the
+        /// byte the trap replaces is `03`, and the byte before it, on the same 4 KiB page, is
+        /// `CD`.
+        bool in_two_byte_int3 {};
     };
 
     /// Decodes the instruction at `target`. Fails with errc::invalid_argument for a null target,

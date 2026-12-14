@@ -72,7 +72,10 @@ namespace shng {
     ///   hook is being enabled or disabled takes it again. Every other SIGTRAP reaches the
     ///   previous action: a foreign `INT3`, the two-byte `INT 3` (`CD 03`), the program's own
     ///   `INT3` under a hook that is disabled, and a trap that something else writes over the
-    ///   address of a disabled or destroyed hook.
+    ///   address of a disabled or destroyed hook. The one exception is a hook placed inside an
+    ///   instruction, on the `03` of a `CD 03` that is there when the hook is created: once the
+    ///   hook is disabled or destroyed, that `INT 3` is taken for the hook's stale trap, and the
+    ///   thread resumes at the `03`, in the middle of the instruction.
     /// - On Linux ARM64 the trap is `BRK #0x5348`, an immediate the kernel delivers as SIGTRAP
     ///   with TRAP_BRKPT and the pc on the BRK, and the same rules apply to every BRK
     ///   (`BRK #0` of a debugger, `__builtin_trap`, ...) as to `INT3` above.
@@ -854,6 +857,7 @@ namespace shng {
                 out.s_.trap      = plan->trap;
                 out.s_.original  = plan->original;
                 out.s_.trap_size = plan->trap_size;
+                rec->in_two_byte_int3.store(plan->in_two_byte_int3);
             }
             out.s_.back_maps   = plan->back_maps;
             out.s_.back_count  = plan->back_count;

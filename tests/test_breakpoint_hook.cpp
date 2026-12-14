@@ -3095,18 +3095,22 @@ TEST_CASE("a two-byte int 3 reaches the previous handler", "[breakpoint]") {
     CHECK(g_hits == 0);
 }
 
-TEST_CASE("a two-byte int 3 where a hook's trap was reaches the previous handler", "[breakpoint]") {
+TEST_CASE("a two-byte int 3 written where a hook saw other bytes reaches the previous handler",
+          "[breakpoint]") {
     REQUIRE(previous::installed);
-    auto foreign = test::make_code(k_two_byte_trap);
-    REQUIRE(foreign.address() != 0);
-    // A hook on its second byte, gone again: the address the system reports for the two-byte
-    // int 3 is the one a stale trap of that hook would have.
-    {
-        auto h = breakpoint_hook<none_policies>::create(at(foreign, 1), &count_hit);
-        REQUIRE(h.has_value());
-    }
+    // nop; nop; mov eax, 7; ret
+    constexpr std::array<std::uint8_t, 8> k_nops_7 {0x90, 0x90, 0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3};
+    const auto                            code = test::make_code(k_nops_7);
+    REQUIRE(code.address() != 0);
+    // A hook on the second nop, gone again: the address the system reports for a two-byte int 3
+    // over the nops is the one a stale trap of that hook would have.
+    auto h = breakpoint_hook<none_policies>::create(at(code, 1), &count_hit);
+    REQUIRE(h.has_value());
+    h->reset();
+    put_code(code.address(), k_two_byte_trap.at(0));
+    put_code(code.address() + 1, k_two_byte_trap.at(1));
     const int before = previous::calls.load();
-    CHECK(entry<void_fn>(foreign)() == 7);
+    CHECK(entry<void_fn>(code)() == 7);
     CHECK(previous::calls.load() == before + 1);
 }
 #endif

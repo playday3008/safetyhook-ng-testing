@@ -72,7 +72,11 @@ namespace shng::detail::bp {
         /// removed, exactly when this is odd or changes while the handler looks; otherwise
         /// somebody else's.
         std::atomic<std::uint32_t> trap_writes {0};
-        breakpoint_kind            kind {};
+        /// Software, x86: the hook found its trap address inside a two-byte `INT 3` (`CD 03`)
+        /// when it was planned, so a `CD 03` reported there may be its own stale trap. Atomic
+        /// because the record is published before it is filled in.
+        std::atomic<bool> in_two_byte_int3 {false};
+        breakpoint_kind   kind {};
         /// Hardware, ARM32: the target is Thumb code.
         bool thumb {};
         /// Hardware, Linux: what arms the breakpoint while it is armed, else null. Owned by

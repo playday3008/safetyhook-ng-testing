@@ -14,6 +14,7 @@
 
 #    include <shng/detail/engine.hpp>
 #    include <shng/error.hpp>
+#    include <shng/os.hpp>
 #    include <shng/policy/alloc.hpp>
 
 #    include "decode/decoder.hpp"
@@ -81,6 +82,28 @@ TEST_CASE("breakpoint trap is int3 over the first byte", "[breakpoint]") {
     CHECK(p.trap_address == code.address());
     CHECK(p.trap[0] == 0xCC);
     CHECK(p.original[0] == k_plain[0]);
+}
+
+TEST_CASE("breakpoint plan marks a target inside a two-byte int 3", "[breakpoint]") {
+    // xor eax, eax; xor ecx, ecx; mov cl, 0xCD; add eax, ecx; ret
+    constexpr std::array<std::uint8_t, 9>
+               k_cd_03 {0x31, 0xC0, 0x31, 0xC9, 0xB1, 0xCD, 0x03, 0xC1, 0xC3};
+    const auto code = shng::test::make_code(k_cd_03);
+    REQUIRE(code.address() != 0);
+    CHECK(plan_at(code.address() + 6, code.address() + k_near).p.in_two_byte_int3);
+    CHECK_FALSE(plan_at(code.address() + 4, code.address() + k_near).p.in_two_byte_int3);
+
+    // The same mov and add with the add starting a page: the CD is on the page before.
+    const std::size_t         page = shng::os::info().page_size;
+    std::vector<std::uint8_t> split_bytes(page + 3, 0x90);
+    split_bytes.at(page - 2) = 0xB1;
+    split_bytes.at(page - 1) = 0xCD;
+    split_bytes.at(page)     = 0x03;
+    split_bytes.at(page + 1) = 0xC1;
+    split_bytes.at(page + 2) = 0xC3;
+    const auto split         = shng::test::make_code(split_bytes);
+    REQUIRE(split.address() != 0);
+    CHECK_FALSE(plan_at(split.address() + page, split.address() + k_near).p.in_two_byte_int3);
 }
 
 TEST_CASE("breakpoint slot copies a plain instruction and jumps back with rel32", "[breakpoint]") {

@@ -17,6 +17,7 @@
 #include "arch/x86/jumps.hpp"
 #include "arch/x86/relocate.hpp"
 #include "decode/decoder.hpp"
+#include "engine/breakpoint_registry.hpp"
 #include "engine/readable.hpp"
 
 namespace shng::detail::x86 {
@@ -226,6 +227,7 @@ namespace shng::detail::x86 {
         p.trap_size    = a.trap_size;
         p.trap.fill(k_trap_opcode);
         std::memcpy(p.original.data(), reinterpret_cast<const void *>(a.target), p.trap_size);
+        p.in_two_byte_int3 = bp::is_two_byte_int3_at(a.target);
 
         p.resume     = a.target + a.insn.length;
         p.slot_entry = slot.exec;

@@ -1775,6 +1775,30 @@ TEST_CASE("a hook's own trap in flight is retried and never passed on", "[breakp
     bp::retract(r);
 }
 
+#    if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+TEST_CASE("a stale trap on a CD | 03 layout is still resumed", "[breakpoint]") {
+    // xor eax, eax; xor ecx, ecx; mov cl, 0xCD; add eax, ecx; ret. A hook on the add saw the
+    // CD before it, so a trap reported there is its own stale one, not a two-byte int 3.
+    constexpr std::array<std::uint8_t, 9>
+                             k_cd_03 {0x31, 0xC0, 0x31, 0xC9, 0xB1, 0xCD, 0x03, 0xC1, 0xC3};
+    constexpr std::size_t    k_add = 6;
+    constexpr std::uintptr_t k_sp  = 0x8000;
+    const auto               code  = shng::test::make_code(k_cd_03);
+    REQUIRE(code.address() != 0);
+    const std::uintptr_t at = code.address() + k_add;
+    bp::record           r {};
+    r.fn           = &no_callback;
+    r.trap_address = at;
+    // As create_with() sets it, and as an enable() and a disable() leave the count.
+    r.in_two_byte_int3 = true;
+    r.trap_writes      = 2;
+    REQUIRE(bp::publish(r).has_value());
+    CHECK(bp::resolve(at, k_sp).what == bp::verdict::resume);
+    bp::retract(r);
+    CHECK(bp::resolve(at, k_sp).what == bp::verdict::resume);
+}
+#    endif
+
 #    ifdef SHNG_ARCH_ARM32
 TEST_CASE("an ARM32 trap is read in the state it was taken in", "[breakpoint]") {
     // sub sp, sp, #0x530: an A32 word whose low halfword is a T16 UDF. The hook's A32 trap,
