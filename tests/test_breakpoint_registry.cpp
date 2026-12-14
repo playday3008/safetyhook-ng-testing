@@ -38,13 +38,17 @@
 #        include <unistd.h>
 #    endif
 #    ifndef SHNG_OS_WINDOWS
+#        include <cerrno>
+
 #        include <sys/mman.h>
+#        include <sys/wait.h>
 #    endif
 
 #    include <catch2/catch_test_macros.hpp>
 
 #    include <shng/context.hpp>
 #    include <shng/detail/breakpoint.hpp>
+#    include <shng/detail/freeze_lock.hpp>
 #    include <shng/error.hpp>
 #    include <shng/mid_hook.hpp>
 #    include <shng/options.hpp>
@@ -1945,5 +1949,169 @@ TEST_CASE("a trap address that cannot be read is passed on", "[breakpoint]") {
     armed.armed.store(false);
     bp::retract(armed);
 }
+
+#    ifndef SHNG_OS_WINDOWS
+namespace {
+    /// How the child `pid` of fork() ended, once it has: its exit status, 128 plus the signal
+    /// that ended it, or -1 if that cannot be told.
+    auto child_status(pid_t pid) -> int {
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0) {
+            if (errno != EINTR) {
+                return -1;
+            }
+        }
+        if (WIFEXITED(status)) {
+            return WEXITSTATUS(status);
+        }
+        if (WIFSIGNALED(status)) {
+            return 128 + WTERMSIG(status);
+        }
+        return -1;
+    }
+
+    /// A record whose callback forks; the child exits 0 iff it is inside that callback.
+    struct forking_hook {
+        bp::record         rec {};
+        std::atomic<pid_t> child {0};
+        std::atomic<bool>  forked {false};
+    };
+
+    void SHNG_MID_CC fork_in_callback(shng::context & /*ctx*/, void *user) {
+        auto       &self = *static_cast<forking_hook *>(user);
+        const pid_t pid  = fork();
+        if (pid == 0) {
+            alarm(10);
+            const auto t = bp::own_thread();
+            _exit(bp::inside_own_callback(self.rec) && t.has_value() && !t->fresh ? 0 : 1);
+        }
+        self.child.store(pid);
+        self.forked.store(true);
+    }
+} // namespace
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("a fork child can retract a record another thread was counted in", "[breakpoint]") {
+    const auto code = shng::test::make_code(k_target);
+    REQUIRE(code.address() != 0);
+    bp::record r {};
+    r.fn           = &no_callback;
+    r.trap_address = code.address();
+    REQUIRE(bp::publish(r).has_value());
+    r.armed.store(true);
+
+    // A handler between acquire() and release() when the process forks.
+    std::atomic<bool>   counted {false};
+    std::atomic<bool>   finish {false};
+    std::thread         b {[&] -> void {
+        const bp::found f = bp::acquire(r.trap_address);
+        counted.store(true);
+        while (!finish.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds {1});
+        }
+        if (f.rec != nullptr) {
+            bp::release(*f.rec);
+        }
+    }};
+    const bool          held   = wait_for(counted);
+    const std::uint32_t active = r.active.load();
+    const pid_t         pid    = held ? fork() : -1;
+    if (pid == 0) {
+        alarm(10);
+        bp::retract(r);
+        bp::wait_idle(r);
+        _exit(0);
+    }
+    finish.store(true);
+    b.join();
+    r.armed.store(false);
+    bp::retract(r);
+    REQUIRE(held);
+    REQUIRE(active == 1);
+    REQUIRE(pid > 0);
+    CHECK(child_status(pid) == 0);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("a fork child inside a callback still sees itself in it", "[breakpoint]") {
+    REQUIRE(bp::ensure_handler().has_value());
+    const auto target = shng::test::make_code(k_target);
+    const auto slot   = shng::test::make_code(k_slot);
+    REQUIRE(target.address() != 0);
+    REQUIRE(slot.address() != 0);
+    forking_hook h;
+    h.rec.fn           = &fork_in_callback;
+    h.rec.user         = &h;
+    h.rec.trap_address = target.address();
+    // Past the slot's spin: the thread leaves by itself, and no code is written while the
+    // fork shares its page with the child.
+    h.rec.slot_entry = slot.address() + k_slot_size;
+    REQUIRE(bp::publish(h.rec).has_value());
+    // As enable() does.
+    h.rec.trap_writes.fetch_add(1);
+    h.rec.armed.store(true);
+    poke(target.address(), k_int3);
+    std::atomic<int> result {0};
+    std::thread      t {[&] -> void { result.store(target.as<int()>()()); }};
+    const bool       forked = wait_for(h.forked);
+    t.join();
+    poke(target.address(), code_at(k_target, 0));
+    h.rec.armed.store(false);
+    h.rec.trap_writes.fetch_add(1);
+    bp::retract(h.rec);
+    bp::wait_idle(h.rec);
+    REQUIRE(forked);
+    CHECK(result.load() == 9);
+    REQUIRE(h.child.load() > 0);
+    CHECK(child_status(h.child.load()) == 0);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("a fork child keeps the freeze lock only if the forking thread held it", "[breakpoint]") {
+    // The fork handlers are registered by the first publish.
+    const auto code = shng::test::make_code(k_target);
+    REQUIRE(code.address() != 0);
+    bp::record r {};
+    r.fn           = &no_callback;
+    r.trap_address = code.address();
+    REQUIRE(bp::publish(r).has_value());
+    bp::retract(r);
+
+    pid_t pid = -1;
+    SECTION("held by another thread") {
+        std::atomic<bool> held {false};
+        std::atomic<bool> finish {false};
+        std::thread       owner {[&] -> void {
+            freeze_lock_acquire();
+            held.store(true);
+            while (!finish.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds {1});
+            }
+            freeze_lock_release();
+        }};
+        const bool        taken = wait_for(held);
+        pid                     = taken ? fork() : -1;
+        if (pid == 0) {
+            alarm(10);
+            _exit(freeze_lock_try_acquire(0) ? 0 : 1);
+        }
+        finish.store(true);
+        owner.join();
+        REQUIRE(taken);
+    }
+    SECTION("held by the forking thread") {
+        freeze_lock_acquire();
+        pid = fork();
+        if (pid == 0) {
+            alarm(10);
+            // Recursive only for the owner.
+            _exit(freeze_lock_try_acquire(0) ? 0 : 1);
+        }
+        freeze_lock_release();
+    }
+    REQUIRE(pid > 0);
+    CHECK(child_status(pid) == 0);
+}
+#    endif
 
 #endif

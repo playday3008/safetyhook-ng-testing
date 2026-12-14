@@ -95,7 +95,9 @@ namespace shng::detail::bp {
     /// Enters `r` into the registry under `r.trap_address`, which must be set. From then on a
     /// trap at that address finds `r`, and dispatches to it once `r.armed` is set. Fails with
     /// errc::invalid_argument if the address already has a record (or is 0) and with
-    /// errc::not_enough_space once k_max_breakpoints records are published.
+    /// errc::not_enough_space once k_max_breakpoints records are published. POSIX: registers
+    /// the registry's fork handlers the first time, and fails with errc::bad_allocation
+    /// (ENOMEM) or errc::not_supported, with the error in `os_code`, if pthread_atfork does.
     SHNG_API auto publish(record &r) -> std::expected<void, error>;
 
     /// Removes `r` from the registry and waits for every handler that is looking it up, so

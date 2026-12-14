@@ -25,6 +25,7 @@
 #include <shng/heap.hpp>
 
 #include "os/posix/breakpoint_signal.hpp"
+#include "os/posix/pid.hpp"
 #include "policy/posix/signal_freeze.hpp"
 
 #ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
@@ -248,14 +249,15 @@ namespace shng::detail::bp {
         /// by the forking thread in the atfork prepare handler), so the child never sees a
         /// table half done. hw_arm() holds it for all its listings.
         constinit std::atomic_flag g_tables_lock {};
-        /// Whether the atfork handlers are registered: k_atfork_none, then k_atfork_registering
-        /// while one thread registers them, then k_atfork_done for good. Not under
-        /// g_tables_lock: pthread_atfork takes libc's own atfork lock, which musl holds while it
-        /// runs the prepare handlers, one of which takes g_tables_lock.
-        constexpr int              k_atfork_none        = 0;
-        constexpr int              k_atfork_registering = 1;
-        constexpr int              k_atfork_done        = 2;
-        constinit std::atomic<int> g_atfork {k_atfork_none};
+        /// Whether the atfork handlers are registered: k_atfork_none, then the pid of the
+        /// process one of whose threads is registering them, then k_atfork_done for good. A
+        /// child of fork() that inherits its parent's pid here takes it as none: the
+        /// registering thread is not in the child. Not under g_tables_lock: pthread_atfork takes
+        /// libc's own atfork lock, which musl holds while it runs the prepare handlers, one of
+        /// which takes g_tables_lock.
+        constexpr pid_t              k_atfork_none = 0;
+        constexpr pid_t              k_atfork_done = -1;
+        constinit std::atomic<pid_t> g_atfork {k_atfork_none};
 
         void lock_tables() {
             while (g_tables_lock.test_and_set(std::memory_order_acquire)) {
@@ -300,6 +302,8 @@ namespace shng::detail::bp {
         /// closes nothing. Only close(), which is async-signal-safe; the lock is the forking
         /// thread's own, taken in prepare.
         void after_fork_in_child() {
+            // Running at all, the handlers are registered, whatever the child inherited.
+            g_atfork.store(k_atfork_done, std::memory_order_release);
             for (hw_events *ev : g_tables) {
                 if (ev != nullptr) {
                     close_events(*ev);
@@ -312,16 +316,17 @@ namespace shng::detail::bp {
         /// of pthread_atfork, after which a later call tries again.
         auto ensure_atfork(std::uintptr_t address) -> std::expected<void, error> {
             for (;;) {
-                int state = g_atfork.load(std::memory_order_acquire);
+                pid_t state = g_atfork.load(std::memory_order_acquire);
                 if (state == k_atfork_done) {
                     return {};
                 }
-                if (state == k_atfork_registering) {
+                const pid_t self = posix::self_pid();
+                if (state == self) {
                     sched_yield();
                     continue;
                 }
                 if (g_atfork.compare_exchange_weak(state,
-                                                   k_atfork_registering,
+                                                   self,
                                                    std::memory_order_acquire,
                                                    std::memory_order_relaxed)) {
                     break;

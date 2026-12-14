@@ -27,9 +27,14 @@
 #        include "os/windows/teb.hpp"
 #    endif
 #else
+#    include <cerrno>
+
+#    include <pthread.h>
+
 #    ifdef SHNG_OS_LINUX
 #        include "os/linux/raw_syscall.hpp"
 #    endif
+#    include "os/posix/pid.hpp"
 #    include "policy/posix/signal_freeze.hpp"
 #endif
 
@@ -72,20 +77,27 @@ namespace shng::detail::bp {
         constinit std::atomic<std::size_t> g_retractions {0};
         /// See publications(). Written under the writer lock.
         constinit std::atomic<std::uint32_t> g_publications {0};
-        /// Serialises publish() and retract(). Never taken by a handler.
+        /// Serialises publish() and retract(), and is held across fork() (taken by the forking
+        /// thread in the atfork prepare handler). Never taken by a handler.
         constinit std::atomic_flag g_writer {};
 
-        struct writer_lock {
-            writer_lock() {
-                while (g_writer.test_and_set(std::memory_order_acquire)) {
-                    std::this_thread::yield();
-                }
+        void lock_writer() {
+            while (g_writer.test_and_set(std::memory_order_acquire)) {
+                std::this_thread::yield();
             }
+        }
+
+        void unlock_writer() {
+            g_writer.clear(std::memory_order_release);
+        }
+
+        struct writer_lock {
+            writer_lock() { lock_writer(); }
             writer_lock(const writer_lock &)                     = delete;
             auto operator=(const writer_lock &) -> writer_lock & = delete;
             writer_lock(writer_lock &&)                          = delete;
             auto operator=(writer_lock &&) -> writer_lock &      = delete;
-            ~writer_lock() { g_writer.clear(std::memory_order_release); }
+            ~writer_lock() { unlock_writer(); }
         };
 
         /// The calling thread's id; never 0.
@@ -143,6 +155,24 @@ namespace shng::detail::bp {
 
         constinit std::array<thread_state, k_max_threads> g_threads {};
 
+        /// Clears everything `t` holds for its thread but `tid`.
+        void forget(thread_state &t) {
+            t.top = nullptr;
+            t.leaving.store(nullptr);
+#ifdef SHNG_DETAIL_BP_HANDLER
+            t.stale_at.store(0);
+            t.stale_sp.store(0);
+            t.stale_publications.store(0);
+            t.stale_writes.store(0);
+#endif
+#ifdef SHNG_DETAIL_BP_RETURN_TRAPS
+            for (auto &x : t.exits) {
+                x.at.store(0);
+                x.to.store(0);
+            }
+#endif
+        }
+
         /// The calling thread's entry, or null if it has none.
         auto own_state(std::uint32_t tid) -> thread_state * {
             for (std::size_t i = 0; i < k_max_threads; ++i) {
@@ -189,16 +219,7 @@ namespace shng::detail::bp {
                 std::uint32_t old = t.tid.load();
                 if (old != 0 && thread_gone(old) && t.tid.compare_exchange_strong(old, tid)) {
                     // Whatever the dead thread left behind means nothing now.
-                    t.top = nullptr;
-                    t.leaving.store(nullptr);
-                    t.stale_at.store(0);
-                    t.stale_sp.store(0);
-#    ifdef SHNG_DETAIL_BP_RETURN_TRAPS
-                    for (auto &x : t.exits) {
-                        x.at.store(0);
-                        x.to.store(0);
-                    }
-#    endif
+                    forget(t);
                     return &t;
                 }
             }
@@ -245,6 +266,118 @@ namespace shng::detail::bp {
             thread_state *state_ {};
         };
 #endif
+
+#ifndef SHNG_OS_WINDOWS
+        /// Whether the atfork handlers are registered: k_fork_handlers_none, then the pid of
+        /// the process one of whose threads is registering them, then k_fork_handlers_done for
+        /// good. A child of fork() that inherits its parent's pid here takes it as none: the
+        /// registering thread is not in the child. Not under g_writer: pthread_atfork takes
+        /// libc's own atfork lock, which musl holds while it runs the prepare handlers, one of
+        /// which takes g_writer.
+        constexpr pid_t              k_fork_handlers_none = 0;
+        constexpr pid_t              k_fork_handlers_done = -1;
+        constinit std::atomic<pid_t> g_fork_handlers {k_fork_handlers_none};
+        /// The id in the parent of the thread that forks, which holds g_writer across fork().
+        // Written by the prepare handler under g_writer, read by the child handler.
+        // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+        constinit std::uint32_t g_forking_tid {};
+
+        void before_fork() {
+            lock_writer();
+            g_forking_tid = thread_id();
+        }
+
+        void after_fork_parent() {
+            unlock_writer();
+        }
+
+        /// How many callbacks of `r` the thread of `t` is inside.
+        auto frames_of(const thread_state &t, const record &r) -> std::uint32_t {
+            std::uint32_t n = 0;
+            for (const frame *f = t.top; f != nullptr; f = f->prev) {
+                if (f->rec == &r) {
+                    ++n;
+                }
+            }
+            return n;
+        }
+
+        /// In the child of fork(), whose one thread is the one that forked: leaves the registry
+        /// as that thread left it, with every other thread gone. No handler runs in the child,
+        /// and the thread's callbacks are all a record is counted for: inside the handler it
+        /// runs code that can fork only in a callback, except for a signal handler that
+        /// interrupts it between acquire() and the callback or between the callback and
+        /// release(), whose count is not kept. Async-signal-safe: the child of a multithreaded
+        /// process may call nothing else.
+        void after_fork_child() {
+            // Running at all, the handlers are registered, whatever the child inherited.
+            g_fork_handlers.store(k_fork_handlers_done, std::memory_order_release);
+            thread_state *self = own_state(g_forking_tid);
+            bool          full = true;
+            for (thread_state &t : g_threads) {
+                if (&t == self) {
+                    continue;
+                }
+                if (t.tid.load() == 0) {
+                    full = false;
+                }
+                t.tid.store(0);
+                forget(t);
+            }
+            if (self != nullptr) {
+                self->tid.store(thread_id());
+            }
+            // Without an entry the thread is in no callback if one was free at the fork: none is
+            // ever freed but here, so one was free whenever it entered a callback, and it would
+            // hold it. With every entry taken it may be in an untracked callback, which no
+            // count tells apart, so the counts are left alone.
+            const bool known = self != nullptr || !full;
+            for (entry &e : g_entries) {
+                e.users.store(0);
+                if (record *r = e.rec.load(); r != nullptr && known) {
+                    r->active.store(self != nullptr ? frames_of(*self, *r) : 0);
+                }
+            }
+#    ifdef SHNG_DETAIL_BP_HANDLER
+            g_probe_users.store(0);
+            g_settling.rec.store(nullptr);
+            handler_after_fork_child();
+#    endif
+            freeze_lock_after_fork_child(g_forking_tid);
+            unlock_writer();
+        }
+
+        /// Registers the atfork handlers once, without g_writer held. Fails with the error of
+        /// pthread_atfork, after which a later call tries again.
+        auto ensure_fork_handlers() -> std::expected<void, error> {
+            for (;;) {
+                pid_t state = g_fork_handlers.load(std::memory_order_acquire);
+                if (state == k_fork_handlers_done) {
+                    return {};
+                }
+                const pid_t self = posix::self_pid();
+                if (state == self) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                if (g_fork_handlers.compare_exchange_weak(state,
+                                                          self,
+                                                          std::memory_order_acquire,
+                                                          std::memory_order_relaxed)) {
+                    break;
+                }
+            }
+            if (const int e = pthread_atfork(&before_fork, &after_fork_parent, &after_fork_child);
+                e != 0) {
+                g_fork_handlers.store(k_fork_handlers_none, std::memory_order_release);
+                return make_error(e == ENOMEM ? errc::bad_allocation : errc::not_supported,
+                                  0,
+                                  static_cast<std::uint32_t>(e));
+            }
+            g_fork_handlers.store(k_fork_handlers_done, std::memory_order_release);
+            return {};
+        }
+#endif
     } // namespace
 
     auto publish(record &r) -> std::expected<void, error> {
@@ -252,6 +385,11 @@ namespace shng::detail::bp {
         if (address == 0) {
             return make_error(errc::invalid_argument);
         }
+#ifndef SHNG_OS_WINDOWS
+        if (auto registered = ensure_fork_handlers(); !registered) {
+            return registered;
+        }
+#endif
         const writer_lock lock;
         // Odd from here to the end of the function, whichever way it is left.
         const struct publishing {

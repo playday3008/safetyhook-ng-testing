@@ -100,6 +100,22 @@ namespace shng {
     ///   the process through freebsd32. A process cannot queue itself a signal with these codes
     ///   (sigqueue always reports SI_QUEUE).
     ///
+    /// fork() on POSIX. In the child, hooks behave as in the parent, and only the forking
+    /// thread's callbacks are in progress: the child can disable and reset a hook another
+    /// thread was inside at the fork, and a callback that forks is still inside itself in the
+    /// child. pthread_atfork handlers, registered the first time a breakpoint hook is created,
+    /// bring this about; fork() waits while another thread creates or resets one. vfork,
+    /// posix_spawn and _Fork run no fork handlers, so a child they create must not use
+    /// breakpoint hooks before it execs. A signal handler that forks while its thread is
+    /// creating or resetting a breakpoint hook waits for itself forever. One that forks while
+    /// its thread is in the trap handler but outside the callback (between the lookup and the
+    /// callback, or between the callback and the handler's end) leaves the child counting
+    /// that thread out of the hook; once the thread ends the handler in the child the count
+    /// wraps, and resetting the hook then waits forever. When the forking thread has no
+    /// tracking entry and all 1024 are taken (dead threads' entries included), it may be in a
+    /// callback nothing tracks, so the child keeps every callback count from the fork, and
+    /// resetting a hook another thread was inside waits forever.
+    ///
     /// ARM64 slots. The slot is allocated within `B` reach of the target (and of a hooked
     /// branch's target) if the allocation policy finds memory there, and anywhere otherwise
     /// (an S/D/Q literal load only within reach of its literal). Within reach it ends in

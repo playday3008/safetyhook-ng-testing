@@ -138,4 +138,19 @@ namespace shng::detail {
             g_owner.store(0, std::memory_order_release);
         }
     }
+
+#ifndef _WIN32
+    void freeze_lock_after_fork_child(std::uint32_t forking_thread) {
+        const std::uint32_t owner = g_owner.load(std::memory_order_relaxed);
+        if (owner == 0) {
+            return;
+        }
+        if (owner == forking_thread) {
+            g_owner.store(current_thread(), std::memory_order_relaxed);
+            return;
+        }
+        g_depth.store(0, std::memory_order_relaxed);
+        g_owner.store(0, std::memory_order_release);
+    }
+#endif
 } // namespace shng::detail

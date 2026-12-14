@@ -281,6 +281,11 @@ namespace shng::detail::bp {
     /// per OS.
     auto send_exit_probe(std::uint32_t tid) -> probe_result;
 
+    /// In the child of fork(): if the trap handler was being installed at the fork, puts back
+    /// the actions of the signals it had replaced so far and leaves it not installed, for the
+    /// child's next ensure_handler(). Async-signal-safe. Defined per OS.
+    void handler_after_fork_child();
+
 #    endif
 
     /// Whether thread `tid` no longer exists. Defined per OS.

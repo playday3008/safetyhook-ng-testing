@@ -304,6 +304,27 @@ namespace shng::detail::bp {
         }
     }
 
+    void handler_after_fork_child() {
+        if (g_state.load(std::memory_order_acquire) != install_state::installing) {
+            return;
+        }
+        // The installer is not in the child. Installing again over our own action would save
+        // it as the previous one, which chain() would then call. A fork that lands after the
+        // kernel switched a signal to ours but before g_previous got the old action leaves it
+        // unset, and the child restores SIG_DFL there.
+        for (std::size_t i = 0; i < k_signals.size(); ++i) {
+            // Index bounded by the loop or capacity guard.
+            // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+            struct sigaction cur {};
+            if (sigaction(k_signals[i], nullptr, &cur) == 0 && (cur.sa_flags & SA_SIGINFO) != 0 &&
+                cur.sa_sigaction == &on_trap) {
+                sigaction(k_signals[i], &g_previous[i], nullptr);
+            }
+            // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+        }
+        g_state.store(install_state::none, std::memory_order_release);
+    }
+
     auto thread_gone(std::uint32_t tid) -> bool {
         return freeze::liveness_of(posix::self_pid(), static_cast<pid_t>(tid)) ==
                freeze::liveness::gone;
