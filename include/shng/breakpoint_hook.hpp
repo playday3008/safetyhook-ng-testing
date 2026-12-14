@@ -85,10 +85,10 @@ namespace shng {
     ///   holds for SIGILL there, and the rules for `INT3` apply to every UDF, read in the state
     ///   the thread executes it in. A hooked instruction that the CPU does not implement, and
     ///   so raises SIGILL itself without being a UDF, is taken for a stale trap once its hook is
-    ///   disabled or destroyed and run again, once per thread for each change of the hook (or,
-    ///   for a destroyed one, of the set of hooks); when it faults again it reaches the previous
-    ///   action. A thread beyond the 1024 tracked ones retries it for as long as the hook's
-    ///   address is remembered.
+    ///   disabled or destroyed and run again, once per thread and signal frame for each change of
+    ///   the hook (or, for a destroyed one, of the set of hooks); when it faults again it reaches
+    ///   the previous action. A thread beyond the 1024 tracked ones retries it for as long as the
+    ///   hook's address is remembered.
     /// - On Linux RV64 the trap is `EBREAK`, or `C.EBREAK` over a compressed instruction, which
     ///   the kernel delivers as SIGTRAP with TRAP_BRKPT (SI_KERNEL while the process has
     ///   uprobes) and the pc on the trap; the same rules apply to every EBREAK and C.EBREAK
@@ -104,7 +104,9 @@ namespace shng {
     /// thread's callbacks are in progress: the child can disable and reset a hook another
     /// thread was inside at the fork, and a callback that forks is still inside itself in the
     /// child. pthread_atfork handlers, registered the first time a breakpoint hook is created,
-    /// bring this about; fork() waits while another thread creates or resets one. vfork,
+    /// bring this about; fork() waits while another thread creates or resets one, except a
+    /// fork that starts before the process's first hook has registered the handlers, whose
+    /// child can inherit the registry's writer lock held. vfork,
     /// posix_spawn and _Fork run no fork handlers, so a child they create must not use
     /// breakpoint hooks before it execs. A signal handler that forks while its thread is
     /// creating or resetting a breakpoint hook waits for itself forever. One that forks while
@@ -114,7 +116,9 @@ namespace shng {
     /// wraps, and resetting the hook then waits forever. When the forking thread has no
     /// tracking entry and all 1024 are taken (dead threads' entries included), it may be in a
     /// callback nothing tracks, so the child keeps every callback count from the fork, and
-    /// resetting a hook another thread was inside waits forever.
+    /// resetting a hook another thread was inside waits forever. That child has free entries,
+    /// so a second fork from the same callback leaves the grandchild counting the thread out of
+    /// the hook it is inside, with the wrap described above.
     ///
     /// ARM64 slots. The slot is allocated within `B` reach of the target (and of a hooked
     /// branch's target) if the allocation policy finds memory there, and anywhere otherwise

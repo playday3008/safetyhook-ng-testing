@@ -330,7 +330,9 @@ namespace shng::detail::bp {
             // Without an entry the thread is in no callback if one was free at the fork: none is
             // ever freed but here, so one was free whenever it entered a callback, and it would
             // hold it. With every entry taken it may be in an untracked callback, which no
-            // count tells apart, so the counts are left alone.
+            // count tells apart, so the counts are left alone. The exception is a child that
+            // kept the counts that way: it has free entries from here on, so a second fork from
+            // the same untracked callback zeroes the counts while the thread is still inside.
             const bool known = self != nullptr || !full;
             for (entry &e : g_entries) {
                 e.users.store(0);

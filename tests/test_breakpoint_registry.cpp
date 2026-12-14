@@ -1179,6 +1179,17 @@ namespace {
         bp::record rec {};
         bool       armed {};
     };
+
+    /// Skips the running test with `reason`, or fails it when the environment variable
+    /// SHNG_TEST_REQUIRE_HARDWARE is exactly "1".
+    void hardware_unavailable(const char *reason) {
+        char       required[2] = {};
+        const auto length      = GetEnvironmentVariableA("SHNG_TEST_REQUIRE_HARDWARE", required, 2);
+        if (length == 1 && required[0] == '1') {
+            FAIL(reason);
+        }
+        SKIP(reason);
+    }
 } // namespace
 
 TEST_CASE("a debug register hit is the library's in its own register at its address without BS",
@@ -1187,7 +1198,7 @@ TEST_CASE("a debug register hit is the library's in its own register at its addr
     const DWORD  tid     = GetCurrentThreadId();
     armed_record a {address};
     if (!a.armed) {
-        SKIP("hardware breakpoints cannot be armed here");
+        hardware_unavailable("hardware breakpoints cannot be armed here");
     }
     const unsigned n = a.slot();
     REQUIRE(n < 4);
@@ -1224,7 +1235,7 @@ TEST_CASE("a context no freeze rewrote is the library's only through its registe
     const DWORD  tid     = GetCurrentThreadId();
     armed_record a {address};
     if (!a.armed) {
-        SKIP("hardware breakpoints cannot be armed here");
+        hardware_unavailable("hardware breakpoints cannot be armed here");
     }
     const unsigned n = a.slot();
     REQUIRE(n < 4);
@@ -1265,7 +1276,7 @@ TEST_CASE("a context a freeze rewrote at a hook's address is the library's on th
     t.move_to(address);
     const armed_record a {address};
     if (!a.armed) {
-        SKIP("hardware breakpoints cannot be armed here");
+        hardware_unavailable("hardware breakpoints cannot be armed here");
     }
     const CONTEXT rewritten = rewritten_context();
     CHECK(bp::is_own_dr_hit(address, rewritten, t.id));
@@ -1283,7 +1294,7 @@ TEST_CASE("a context a freeze rewrote stays the library's past a freeze that fin
     t.move_to(address);
     armed_record a {address};
     if (!a.armed) {
-        SKIP("hardware breakpoints cannot be armed here");
+        hardware_unavailable("hardware breakpoints cannot be armed here");
     }
     t.move_home();
     REQUIRE(bp::hw_refresh(a.rec, {}).has_value());
@@ -1300,7 +1311,7 @@ TEST_CASE("a context a freeze rewrote is no longer the library's once a single s
     t.move_to(address);
     const armed_record a {address};
     if (!a.armed) {
-        SKIP("hardware breakpoints cannot be armed here");
+        hardware_unavailable("hardware breakpoints cannot be armed here");
     }
     const unsigned n = a.slot();
     REQUIRE(n < 4);
@@ -1316,7 +1327,7 @@ TEST_CASE("a context a freeze rewrote is no longer the library's once its thread
     t.move_to(address);
     armed_record a {address};
     if (!a.armed) {
-        SKIP("hardware breakpoints cannot be armed here");
+        hardware_unavailable("hardware breakpoints cannot be armed here");
     }
     const DWORD tid = t.id;
     t.finish();
@@ -1336,7 +1347,7 @@ TEST_CASE("a context a freeze rewrote is no longer the library's once its addres
     {
         const armed_record a {address};
         if (!a.armed) {
-            SKIP("hardware breakpoints cannot be armed here");
+            hardware_unavailable("hardware breakpoints cannot be armed here");
         }
         n = a.slot();
         REQUIRE(n < 4);
@@ -1346,7 +1357,7 @@ TEST_CASE("a context a freeze rewrote is no longer the library's once its addres
         const armed_record other {address + i};
         REQUIRE(other.armed);
         if (other.slot() != n) {
-            SKIP("another hook was given another debug register");
+            hardware_unavailable("another hook was given another debug register");
         }
     }
     // Armed again, with the thread elsewhere: only a pair from before could make the context
@@ -1368,7 +1379,7 @@ TEST_CASE("a hook toggled many times through a register keeps an earlier owner's
     {
         armed_record a {address};
         if (!a.armed) {
-            SKIP("hardware breakpoints cannot be armed here");
+            hardware_unavailable("hardware breakpoints cannot be armed here");
         }
         n = a.slot();
         REQUIRE(n < 4);
@@ -1377,7 +1388,7 @@ TEST_CASE("a hook toggled many times through a register keeps an earlier owner's
     armed_record b {other};
     REQUIRE(b.armed);
     if (b.slot() != n) {
-        SKIP("the second hook was given another debug register");
+        hardware_unavailable("the second hook was given another debug register");
     }
     for (int i = 0; i < 10; ++i) {
         b.disarm();
@@ -1395,7 +1406,7 @@ TEST_CASE("the handler's debug register sync leaves somebody else's registers al
     const auto   address = reinterpret_cast<std::uintptr_t>(g_never_run.data());
     armed_record a {address};
     if (!a.armed) {
-        SKIP("hardware breakpoints cannot be armed here");
+        hardware_unavailable("hardware breakpoints cannot be armed here");
     }
     const unsigned n = a.slot();
     REQUIRE(n < 4);
@@ -1455,7 +1466,7 @@ TEST_CASE("the handler's debug register sync takes over a register enabled at 0"
     const auto   address = reinterpret_cast<std::uintptr_t>(g_never_run.data());
     armed_record a {address};
     if (!a.armed) {
-        SKIP("hardware breakpoints cannot be armed here");
+        hardware_unavailable("hardware breakpoints cannot be armed here");
     }
     const unsigned n = a.slot();
     REQUIRE(n < 4);
