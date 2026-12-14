@@ -19,6 +19,8 @@
 #    include <chrono>
 #    include <expected>
 #    include <memory>
+#    include <optional>
+#    include <span>
 #    include <thread>
 #    include <type_traits>
 
@@ -34,6 +36,9 @@
 #        include <pthread.h>
 #        include <sys/syscall.h>
 #        include <unistd.h>
+#    endif
+#    ifndef SHNG_OS_WINDOWS
+#        include <sys/mman.h>
 #    endif
 
 #    include <catch2/catch_test_macros.hpp>
@@ -53,6 +58,7 @@
 #        include "os/windows/teb.hpp"
 #    else
 #        include "os/posix/breakpoint_signal.hpp"
+#        include "os/posix/peek.hpp"
 #        include "policy/posix/signal_freeze.hpp"
 #    endif
 #    include "support/code_buffer.hpp"
@@ -1514,10 +1520,12 @@ TEST_CASE("a return trap's destination is read only for a thread with no entry",
 #        endif
 
     // A thread that never left a handler has no traps of its own to go by.
-    std::uintptr_t seen = 0;
-    std::thread    t {[&] { seen = bp::return_destination(code.address()); }};
+    constexpr std::uintptr_t k_sp = 0x8000;
+    bp::resolution           seen {};
+    std::thread              t {[&] { seen = bp::resolve(code.address(), k_sp); }};
     t.join();
-    CHECK(seen == 0x1234'5678);
+    CHECK(seen.what == bp::verdict::leave);
+    CHECK(seen.to == 0x1234'5678);
 }
 
 TEST_CASE("a thread's exit traps are forgotten once one is taken", "[breakpoint]") {
@@ -1614,6 +1622,53 @@ TEST_CASE("a return trap resumes from the thread's own entry, not the slot", "[b
     }
     thread.join();
     CHECK(result.load() == 1);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("an armed hook runs before its trap is read as a slot's way out", "[breakpoint]") {
+    // A hook armed on bytes that also read as a return trap, which the library never arms one
+    // on: the registry decides first, so the hit runs the callback and then the slot (code
+    // that returns 9), and the literal, which leads to code that returns 1, is never read.
+    const auto elsewhere = shng::test::make_code(k_target);
+    REQUIRE(elsewhere.address() != 0);
+    const auto code = shng::test::make_code(return_trap_code(elsewhere.address()));
+    REQUIRE(code.address() != 0);
+    const auto slot = shng::test::make_code(k_return9);
+    REQUIRE(slot.address() != 0);
+    REQUIRE(bp::ensure_handler().has_value());
+
+    static std::atomic<int> entries {0};
+    entries = 0;
+    bp::record rec {};
+    rec.fn = [](shng::context & /*ctx*/, void * /*user*/) -> void {
+        entries.fetch_add(1);
+    };
+    rec.trap_address = code.address();
+    rec.slot_entry   = slot.address();
+    REQUIRE(bp::publish(rec).has_value());
+    rec.trap_writes.fetch_add(1);
+    rec.armed.store(true);
+
+    // A new thread, so no tracking entry of its own decides before the registry.
+    std::atomic<int>  result {0};
+    std::atomic<bool> done {false};
+    std::thread       thread {[&] {
+        result.store(code.as<int()>()());
+        done.store(true);
+    }};
+    if (!wait_for(done)) {
+        stuck("an armed hook on a return trap's bytes",
+              sampled_pc(thread.native_handle()),
+              code.address(),
+              slot.address());
+    }
+    thread.join();
+    CHECK(entries.load() == 1);
+    CHECK(result.load() == 9);
+    rec.armed.store(false);
+    rec.trap_writes.fetch_add(1);
+    bp::retract(rec);
+    bp::wait_idle(rec);
 }
 #    endif
 
@@ -1815,5 +1870,74 @@ TEST_CASE("an ARM32 trap is read in the state it was taken in", "[breakpoint]") 
     CHECK(bp::trap_code((a + 8) | 1U) == a + 8);
 }
 #    endif
+
+TEST_CASE("peek copies up to the first byte it cannot read", "[breakpoint]") {
+    const std::size_t page = shng::os::info().page_size;
+    const auto mem = shng::os::allocate(2 * page, shng::os::access::read | shng::os::access::write);
+    REQUIRE(mem.has_value());
+    const shng::test::code_buffer         pages {*mem, 2 * page};
+    constexpr std::array<std::uint8_t, 3> k_tail {0xA1, 0xB2, 0xC3};
+    const std::uintptr_t                  from = *mem + page - k_tail.size();
+    std::memcpy(reinterpret_cast<void *>(from), k_tail.data(), k_tail.size());
+#    ifdef SHNG_OS_WINDOWS
+    DWORD old = 0;
+    REQUIRE(VirtualProtect(reinterpret_cast<void *>(*mem + page), page, PAGE_NOACCESS, &old) != 0);
+#    else
+    REQUIRE(::mprotect(reinterpret_cast<void *>(*mem + page), page, PROT_NONE) == 0);
+#    endif
+    std::array<std::uint8_t, 8> out {};
+
+    SECTION("as the handler reads") {
+        CHECK(bp::peek(from, out) == k_tail.size());
+        CHECK(std::equal(k_tail.begin(), k_tail.end(), out.begin()));
+        CHECK(bp::peek(from + 1, std::span {out}.first(1)) == 1);
+        CHECK(bp::peek(*mem + page, out) == 0);
+    }
+#    ifndef SHNG_OS_WINDOWS
+    SECTION("through a pipe") {
+        // What Linux falls back to when process_vm_readv is not allowed, and FreeBSD uses.
+        // Empty would mean the probe could not tell, and the caller would read directly.
+        CHECK(posix::pipe_peek(from, out) == std::optional<std::size_t> {k_tail.size()});
+        CHECK(std::equal(k_tail.begin(), k_tail.end(), out.begin()));
+        CHECK(posix::pipe_peek(*mem + page, out) == std::optional<std::size_t> {0});
+    }
+#    endif
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_CASE("a trap address that cannot be read is passed on", "[breakpoint]") {
+    // What the handler sees when the page under a trap was unmapped or made inaccessible after
+    // the trap, or is execute-only.
+    constexpr std::uintptr_t k_sp = 0x8000;
+    const std::size_t        page = shng::os::info().page_size;
+    const auto               mem  = shng::os::allocate(page, shng::os::access::none);
+    REQUIRE(mem.has_value());
+    const shng::test::code_buffer pages {*mem, page};
+    const std::uintptr_t          at = *mem + 1;
+    CHECK(bp::resolve(at, k_sp).what == bp::verdict::pass);
+
+    bp::record r {};
+    r.fn           = &no_callback;
+    r.trap_address = bp::trap_code(at);
+    REQUIRE(bp::publish(r).has_value());
+    CHECK(bp::resolve(at, k_sp).what == bp::verdict::pass);
+    bp::retract(r);
+    CHECK(bp::resolve(at, k_sp).what == bp::verdict::pass);
+
+    // An armed hook there is run: the registry decides before anything is read.
+    bp::record armed {};
+    armed.fn           = &no_callback;
+    armed.trap_address = bp::trap_code(at);
+    REQUIRE(bp::publish(armed).has_value());
+    armed.armed.store(true);
+    const bp::resolution hit = bp::resolve(at, k_sp);
+    CHECK(hit.what == bp::verdict::run);
+    CHECK(hit.rec == &armed);
+    if (hit.rec != nullptr) {
+        bp::release(*hit.rec);
+    }
+    armed.armed.store(false);
+    bp::retract(armed);
+}
 
 #endif

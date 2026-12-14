@@ -1,6 +1,15 @@
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+#include <span>
+
 #include <windows.h>
 
 #include <shng/os.hpp>
+
+#include "engine/breakpoint_registry.hpp"
+#include "engine/readable.hpp"
 
 namespace shng::os {
     namespace {
@@ -104,3 +113,11 @@ namespace shng::os {
         FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(address), size);
     }
 } // namespace shng::os
+
+namespace shng::detail::bp {
+    auto peek(std::uintptr_t address, std::span<std::uint8_t> out) -> std::size_t {
+        const std::size_t n = readable(address, out.size());
+        std::memcpy(out.data(), reinterpret_cast<const void *>(address), n);
+        return n;
+    }
+} // namespace shng::detail::bp

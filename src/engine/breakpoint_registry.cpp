@@ -9,6 +9,7 @@
 #include <chrono>
 #include <expected>
 #include <optional>
+#include <span>
 #include <thread>
 
 #include <shng/config.hpp>
@@ -23,7 +24,6 @@
 #ifdef SHNG_OS_WINDOWS
 #    include <windows.h>
 #    ifdef SHNG_DETAIL_BP_HANDLER
-#        include "engine/readable.hpp"
 #        include "os/windows/teb.hpp"
 #    endif
 #else
@@ -715,28 +715,45 @@ namespace shng::detail::bp {
     } // namespace
 
     auto resolve(std::uintptr_t trap_address, std::uintptr_t trapped_sp) -> resolution {
-        const std::uintptr_t code   = trap_code(trap_address);
-        const std::uint32_t  before = publications();
-        const found          first  = acquire(code);
+        const std::uintptr_t code = trap_code(trap_address);
+#    ifdef SHNG_DETAIL_BP_RETURN_TRAPS
+        if (const std::uintptr_t to = return_destination(code); to != 0) {
+            return {.what = verdict::leave, .to = to};
+        }
+#    endif
+        const std::uint32_t before = publications();
+        const found         first  = acquire(code);
         if (first.state == lookup::dispatch) {
             return {.what = verdict::run, .rec = first.rec};
         }
-#    ifdef SHNG_OS_WINDOWS
-        if (readable(code, 1) == 0) {
-            // A breakpoint exception raised by software can carry any address, and reading an
-            // unmapped one would fault in here. No thread can resume at it either.
-            return {.what = verdict::pass};
+#    ifdef SHNG_DETAIL_BP_RETURN_TRAPS
+        // An untracked thread's way out of a slot, which only the trap itself tells. No hook
+        // is armed on a slot's trap, so the dispatch above never reads memory.
+        if (const std::uintptr_t to = return_literal(code); to != 0) {
+            return {.what = verdict::leave, .to = to};
         }
 #    endif
+        // The instruction at `code`, and on x86 the byte before it when that is on the same
+        // page, for the two-byte INT 3.
+        const std::size_t           lead = (code & (k_min_page - 1)) != 0 ? 1 : 0;
+        std::array<std::uint8_t, 5> window {};
+        const std::size_t           got = peek(code - lead, std::span {window}.first(lead + 4));
+        if (got <= lead) {
+            // Unmapped since the trap, inaccessible or execute-only; or, on Windows, an
+            // address a breakpoint exception raised by software carries. No thread can resume
+            // there and run the instruction either.
+            return {.what = verdict::pass};
+        }
+        const std::span<const std::uint8_t> at {std::span {window}.subspan(lead, got - lead)};
 #    if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
-        if (is_two_byte_int3_at(trap_address) && !first.in_two_byte_int3) {
+        if (is_two_byte_int3(std::span {window}.first(lead + 1)) && !first.in_two_byte_int3) {
             // Reported as a trap at its second byte, which may be where a hook's trap was. No
             // hook there saw this layout when it was planned, so it is not a stale trap, which
             // would be resumed in the middle of the instruction.
             return {.what = verdict::pass};
         }
 #    endif
-        if (!is_trap(trap_address)) {
+        if (!is_trap(trap_address, at)) {
             // Never a hook's address: some other trap that only looks like a breakpoint from
             // what the OS reports. Otherwise stale: the hook was disabled or removed after this
             // thread trapped, and the instruction is back; it runs again, unless it is what
@@ -800,7 +817,7 @@ namespace shng::detail::bp {
                 }
             }
         }
-        return return_literal(trap);
+        return 0;
     }
 #    endif
 

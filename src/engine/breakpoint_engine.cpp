@@ -1,7 +1,10 @@
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
+#include <array>
 #include <expected>
+#include <span>
 
 #include <shng/config.hpp>
 #include <shng/detail/engine.hpp>
@@ -12,26 +15,18 @@
 #if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
 #    include "arch/x86/breakpoint.hpp"
 #elifdef SHNG_ARCH_ARM64
-#    include <array>
-#    include <span>
-
 #    include "arch/arm64/breakpoint.hpp"
 #    include "arch/arm64/jumps.hpp"
 #    include "decode/decoder.hpp"
 #    include "engine/readable.hpp"
 #elifdef SHNG_ARCH_RV64
-#    include <array>
 #    include <optional>
-#    include <span>
 
 #    include "arch/rv64/breakpoint.hpp"
 #    include "arch/rv64/jumps.hpp"
 #    include "decode/decoder.hpp"
 #    include "engine/readable.hpp"
 #elifdef SHNG_ARCH_ARM32
-#    include <array>
-#    include <span>
-
 #    include "arch/arm32/breakpoint.hpp"
 #    include "arch/arm32/jumps.hpp"
 #    include "arch/arm32/relocate.hpp"
@@ -177,103 +172,111 @@ namespace shng::detail {
 } // namespace shng::detail
 
 namespace shng::detail::bp {
-    auto is_trap([[maybe_unused]] std::uintptr_t address) -> bool {
+#if !defined(SHNG_ARCH_X86) && !defined(SHNG_ARCH_X64)
+    namespace {
+        /// The `T` at `offset` in `bytes`, which holds it.
+        template<class T>
+        auto load(std::span<const std::uint8_t> bytes, std::size_t offset) -> T {
+            T v {};
+            std::memcpy(&v, bytes.subspan(offset, sizeof(T)).data(), sizeof(T));
+            return v;
+        }
+    } // namespace
+#endif
+
+    auto is_trap([[maybe_unused]] std::uintptr_t                address,
+                 [[maybe_unused]] std::span<const std::uint8_t> bytes) -> bool {
 #if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
-        return *reinterpret_cast<const std::uint8_t *>(address) == x86::k_trap_opcode;
+        return !bytes.empty() && bytes.front() == x86::k_trap_opcode;
 #elifdef SHNG_ARCH_ARM64
         // Any BRK, the hooks' and everybody else's: each one traps the same way.
-        std::uint32_t w = 0;
-        std::memcpy(&w, reinterpret_cast<const void *>(address), sizeof(w));
-        return arm64::is_brk(w);
+        return bytes.size() >= sizeof(std::uint32_t) &&
+               arm64::is_brk(load<std::uint32_t>(bytes, 0));
 #elifdef SHNG_ARCH_RV64
-        // EBREAK or C.EBREAK, the hooks' and everybody else's. The second halfword is read
-        // only after the first says the instruction is 32 bits long, so it was fetched too.
-        std::uint16_t h = 0;
-        std::memcpy(&h, reinterpret_cast<const void *>(address), sizeof(h));
+        // EBREAK or C.EBREAK, the hooks' and everybody else's. The second halfword counts only
+        // once the first says the instruction is 32 bits long.
+        if (bytes.size() < sizeof(std::uint16_t)) {
+            return false;
+        }
+        const auto h = load<std::uint16_t>(bytes, 0);
         if (h != (rv64::k_ebreak & 0xFFFFU)) {
             return h == rv64::k_c_ebreak;
         }
-        std::uint16_t next = 0;
-        std::memcpy(&next, reinterpret_cast<const void *>(address + sizeof(h)), sizeof(next));
-        return rv64::is_ebreak(h, next);
+        return bytes.size() >= 2 * sizeof(h) &&
+               rv64::is_ebreak(h, load<std::uint16_t>(bytes, sizeof(h)));
 #elifdef SHNG_ARCH_ARM32
         // Any UDF, the hooks' and everybody else's, read in the state bit 0 names: each one
-        // traps the same way. The second halfword of a T32 one is read only after the first
-        // says the instruction is 32 bits long, so it was fetched too.
-        const std::uintptr_t at = address & ~std::uintptr_t {1};
+        // traps the same way. The second halfword of a T32 one counts only once the first
+        // says the instruction is 32 bits long.
         if ((address & 1U) == 0) {
-            std::uint32_t w = 0;
-            std::memcpy(&w, reinterpret_cast<const void *>(at), sizeof(w));
-            return arm32::is_udf_a32(w);
+            return bytes.size() >= sizeof(std::uint32_t) &&
+                   arm32::is_udf_a32(load<std::uint32_t>(bytes, 0));
         }
-        std::uint16_t h = 0;
-        std::memcpy(&h, reinterpret_cast<const void *>(at), sizeof(h));
+        if (bytes.size() < sizeof(std::uint16_t)) {
+            return false;
+        }
+        const auto h = load<std::uint16_t>(bytes, 0);
         if (arm32::is_udf_t16(h)) {
             return true;
         }
         if (!arm32::is_udf_t32(h, 0xA000U)) {
             return false;
         }
-        std::uint16_t next = 0;
-        std::memcpy(&next, reinterpret_cast<const void *>(at + sizeof(h)), sizeof(next));
-        return arm32::is_udf_t32(h, next);
+        return bytes.size() >= 2 * sizeof(h) &&
+               arm32::is_udf_t32(h, load<std::uint16_t>(bytes, sizeof(h)));
 #else
         return false;
 #endif
     }
 
+    auto is_trap(std::uintptr_t address) -> bool {
+        std::array<std::uint8_t, 4> bytes {};
+        const std::size_t           n = peek(trap_code(address), bytes);
+        return is_trap(address, std::span<const std::uint8_t> {bytes}.first(n));
+    }
+
 #if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
+    auto is_two_byte_int3(std::span<const std::uint8_t> before_and_at) -> bool {
+        return before_and_at.size() == 2 && before_and_at.front() == x86::k_int_n_opcode &&
+               before_and_at.back() == x86::k_int_n_imm3;
+    }
+
     auto is_two_byte_int3_at(std::uintptr_t address) -> bool {
-        constexpr std::uintptr_t k_min_page = 0x1000;
-        if ((address & (k_min_page - 1)) == 0) {
-            return false;
-        }
-        const auto *at = reinterpret_cast<const std::uint8_t *>(address);
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
-        return at[0] == x86::k_int_n_imm3 && at[-1] == x86::k_int_n_opcode;
+        const std::size_t           lead = (address & (k_min_page - 1)) != 0 ? 1 : 0;
+        std::array<std::uint8_t, 2> bytes {};
+        const std::size_t           n = peek(address - lead, std::span {bytes}.first(lead + 1));
+        return is_two_byte_int3(std::span<const std::uint8_t> {bytes}.first(n));
     }
 #endif
 
 #if defined(SHNG_DETAIL_BP_RETURN_TRAPS) && defined(SHNG_ARCH_RV64)
     auto return_literal(std::uintptr_t address) -> std::uintptr_t {
-        // A return trap is 16-aligned, so its 16 bytes lie in the page of the EBREAK; any
-        // other EBREAK (every __builtin_trap is one) may end a mapping, and is not read past.
+        // A return trap is 16-aligned, so its 16 bytes lie in the page of the EBREAK.
         if (address % rv64::k_return_trap_align != 0) {
             return 0;
         }
-        std::uint32_t w = 0;
-        std::memcpy(&w, reinterpret_cast<const void *>(address), sizeof(w));
-        if (w != rv64::k_ebreak) {
+        std::array<std::uint8_t, rv64::k_return_trap_size> bytes {};
+        if (peek(address, bytes) != bytes.size()) {
             return 0;
         }
-        std::memcpy(&w, reinterpret_cast<const void *>(address + rv64::k_insn_size), sizeof(w));
-        if (w != rv64::k_return_marker) {
+        if (load<std::uint32_t>(bytes, 0) != rv64::k_ebreak ||
+            load<std::uint32_t>(bytes, rv64::k_insn_size) != rv64::k_return_marker) {
             return 0;
         }
-        std::uint64_t to = 0;
-        std::memcpy(&to, reinterpret_cast<const void *>(address + 8), sizeof(to));
-        return static_cast<std::uintptr_t>(to);
+        return static_cast<std::uintptr_t>(load<std::uint64_t>(bytes, 8));
     }
 #elifdef SHNG_DETAIL_BP_RETURN_TRAPS
     auto return_literal(std::uintptr_t address) -> std::uintptr_t {
-        std::uint32_t w = 0;
-        std::memcpy(&w, reinterpret_cast<const void *>(address), sizeof(w));
-        if (w != arm64::brk(arm64::k_return_imm)) {
+        // The return trap's BRK is also every other one's, which may end a mapping.
+        std::array<std::uint8_t, arm64::k_return_trap_size> bytes {};
+        if (peek(address, bytes) != bytes.size()) {
             return 0;
         }
-#    ifdef SHNG_OS_WINDOWS
-        // The return trap's BRK is __debugbreak's, which may end a mapping.
-        if (readable(address, arm64::k_return_trap_size) != arm64::k_return_trap_size) {
+        if (load<std::uint32_t>(bytes, 0) != arm64::brk(arm64::k_return_imm) ||
+            load<std::uint32_t>(bytes, arm64::k_insn_size) != arm64::k_return_marker) {
             return 0;
         }
-#    endif
-        std::memcpy(&w, reinterpret_cast<const void *>(address + arm64::k_insn_size), sizeof(w));
-        if (w != arm64::k_return_marker) {
-            return 0;
-        }
-        std::uint64_t to = 0;
-        std::memcpy(&to, reinterpret_cast<const void *>(address + 8), sizeof(to));
-        return static_cast<std::uintptr_t>(to);
+        return static_cast<std::uintptr_t>(load<std::uint64_t>(bytes, 8));
     }
 #endif
 } // namespace shng::detail::bp

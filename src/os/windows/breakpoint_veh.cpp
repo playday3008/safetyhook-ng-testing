@@ -223,13 +223,6 @@ namespace shng::detail::bp {
         auto on_breakpoint(const EXCEPTION_POINTERS *ep) -> LONG {
             const auto trap =
                 reinterpret_cast<std::uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
-#ifdef SHNG_DETAIL_BP_RETURN_TRAPS
-            // A slot's own way out, which no hook's record is needed for.
-            if (const std::uintptr_t to = trap != 0 ? return_destination(trap) : 0; to != 0) {
-                set_ip(*ep->ContextRecord, to);
-                return EXCEPTION_CONTINUE_EXECUTION;
-            }
-#endif
             const resolution what = trap != 0 ? resolve(trap, get_sp(*ep->ContextRecord))
                                               : resolution {};
             switch (what.what) {
@@ -238,6 +231,9 @@ namespace shng::detail::bp {
                     break;
                 case verdict::resume:
                     set_ip(*ep->ContextRecord, trap);
+                    break;
+                case verdict::leave:
+                    set_ip(*ep->ContextRecord, what.to);
                     break;
                 case verdict::pass:
                     // Untouched, for the vectored handlers after this one, the frame-based

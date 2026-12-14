@@ -4,6 +4,7 @@
 #include <cstdint>
 
 #include <optional>
+#include <span>
 
 #include <shng/config.hpp>
 #include <shng/context.hpp>
@@ -98,11 +99,16 @@ namespace shng::detail::bp {
         resume,
         /// Certainly not a breakpoint hook's: pass it to whoever handled traps before.
         pass,
+        /// ARM64 and RV64: a slot's return or branch trap, on the thread's way out of the
+        /// slot: continue at `to`.
+        leave,
     };
 
     struct resolution {
         verdict what {verdict::pass};
         record *rec {};
+        /// verdict::leave: where the thread continues.
+        std::uintptr_t to {};
     };
 
     /// The address of the trap instruction a trap address names: on ARM32, where bit 0 of a
@@ -116,10 +122,14 @@ namespace shng::detail::bp {
 #endif
     }
 
-    /// Decides what a trap taken at `trap_address`, which must be readable, is. Looks the
-    /// address up twice around reading the instruction there, since a hook is armed before
-    /// its trap is written; a trap byte no armed hook owned at either look is passed on only
-    /// if nothing changed in the registry or in the hook at that address meanwhile.
+    /// Decides what a trap taken at `trap_address` is. Looks the address up twice around
+    /// reading the instruction there, since a hook is armed before its trap is written; a
+    /// trap byte no armed hook owned at either look is passed on only if nothing changed in
+    /// the registry or in the hook at that address meanwhile. An armed hook is found before
+    /// anything is read. A trap whose instruction cannot be read (unmapped since,
+    /// inaccessible or execute-only) is passed on. ARM64 and RV64: a slot's return or branch
+    /// trap is verdict::leave, known by return_destination(), which reads no memory, before
+    /// the lookup, and by return_literal() only once the first lookup found no armed hook.
     /// `trapped_sp` is the stack pointer of the context that took the trap; it tells one
     /// signal frame of a thread from a nested one. x86: a two-byte `INT 3` reported at
     /// `trap_address` is passed on unless the hook there found it when it was planned
@@ -146,31 +156,49 @@ namespace shng::detail::bp {
 
 #endif
 
-    /// Whether the bytes at `address` are this architecture's breakpoint trap, anybody's (ARM32:
-    /// any UDF, decoded in the state bit 0 of `address` names).
+    /// The smallest page size of any system this runs on: whether memory can be read changes
+    /// only at a multiple of it.
+    inline constexpr std::uintptr_t k_min_page = 0x1000;
+
+    /// Copies up to `out.size()` bytes from `address` without faulting; returns how many were
+    /// readable before the first byte that is not (0 if that is the first). Async-signal-safe;
+    /// on FreeBSD it may change errno, which the trap handler saves and restores. Defined per
+    /// OS.
+    auto peek(std::uintptr_t address, std::span<std::uint8_t> out) -> std::size_t;
+
+    /// Whether `bytes`, read from trap_code(address), start with this architecture's breakpoint
+    /// trap, anybody's (ARM32: any UDF, decoded in the state bit 0 of `address` names). Too few
+    /// bytes for the instruction is not a trap.
+    auto is_trap(std::uintptr_t address, std::span<const std::uint8_t> bytes) -> bool;
+
+    /// is_trap() on the bytes peek() reads at trap_code(address); false if none can be read.
     auto is_trap(std::uintptr_t address) -> bool;
 
 #if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
-    /// Whether the trap the system reports at `address` is a two-byte `INT 3` (CD 03) that is in
-    /// memory now, whose `03` is at `address`: the system reports it as it reports an `INT3` at
-    /// `address`. Looked for only within the 4 KiB page of `address`, which is mapped; one that
-    /// starts on the page before is not seen. Asked of a trap address by resolve(), and of a
-    /// target by the planner before any trap is written there.
+    /// Whether the trap the system reports at an address is a two-byte `INT 3` (CD 03) whose
+    /// `03` is at that address, given the byte before it and the byte at it: the system
+    /// reports it as it reports an `INT3` there. The byte before is left out when it is on
+    /// another k_min_page page, so one that starts on the page before is not seen; with only
+    /// the byte at the address it is not one.
+    auto is_two_byte_int3(std::span<const std::uint8_t> before_and_at) -> bool;
+
+    /// is_two_byte_int3() on the bytes peek() reads around `address`. Asked of a target by
+    /// the planner before any trap is written there.
     auto is_two_byte_int3_at(std::uintptr_t address) -> bool;
 #endif
 
 #ifdef SHNG_DETAIL_BP_RETURN_TRAPS
-    /// Where a thread that took a trap at `trap` continues if that is a slot's return or
-    /// branch trap, else 0.
+    /// Where a thread that took a trap at `trap` continues if that is one of the return and
+    /// branch traps its own tracking entry holds, else 0.
     ///
-    /// Decided from the calling thread's own tracking entry first, which begin_exit() filled
-    /// from the record whose slot it left the handler for: a thread gets into a slot only that
-    /// way, and this reads neither the record nor the slot. Taking one clears both, which the
-    /// thread's next way into a slot fills again. Neither may still exist: once the
-    /// thread is in this handler, a probe it answers here finds it outside the slot, and the
-    /// slot may be freed under the handler. Only for a thread with no entry (more than
-    /// k_max_threads tracked; the record is then marked untracked and its slot never freed)
-    /// is the trap read: return_literal().
+    /// begin_exit() filled the entry from the record whose slot the thread left the handler
+    /// for: a thread gets into a slot only that way, and this reads neither the record nor
+    /// the slot. Taking one clears both, which the thread's next way into a slot fills again.
+    /// Neither may still exist: once the thread is in this handler, a probe it answers here
+    /// finds it outside the slot, and the slot may be freed under the handler. A thread that
+    /// had no entry when it left (more than k_max_threads tracked; the record is then marked
+    /// untracked and its slot never freed) is known by the trap itself: resolve() reads it
+    /// with return_literal().
     auto return_destination(std::uintptr_t trap) -> std::uintptr_t;
 
     /// Copies the return and branch traps of the slot of `r` into the calling thread's

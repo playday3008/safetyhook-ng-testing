@@ -203,13 +203,6 @@ namespace shng::detail::bp {
                 chain(sig, info, uc, trap);
                 return;
             }
-#ifdef SHNG_DETAIL_BP_RETURN_TRAPS
-            // A slot's own way out, which no hook's record is needed for.
-            if (const std::uintptr_t to = return_destination(trap); to != 0) {
-                freeze::set_ip(uc, to);
-                return;
-            }
-#endif
             const resolution what = resolve(trap, get_sp(uc));
             switch (what.what) {
                 case verdict::run:
@@ -220,6 +213,9 @@ namespace shng::detail::bp {
                     break;
                 case verdict::pass:
                     chain(sig, info, uc, trap);
+                    break;
+                case verdict::leave:
+                    freeze::set_ip(uc, what.to);
                     break;
             }
         }

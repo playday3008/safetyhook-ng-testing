@@ -2,6 +2,7 @@
 list(APPEND SHNG_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/os/posix/elf.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/os/posix/os.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/os/posix/peek.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/os/posix/regions.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/policy/posix/mem_fd.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/policy/posix/memory.cpp"
