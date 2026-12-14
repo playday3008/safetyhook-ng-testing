@@ -365,8 +365,8 @@ namespace shng {
     ///   denies it: EACCES), and no security module or seccomp filter that refuses the call
     ///   (EACCES, EPERM);
     /// - a kernel and CPU with perf execute breakpoints: x86, arm64, and ARM32 v6/v7 with monitor
-    ///   debug mode (ENOENT, EOPNOTSUPP or ENODEV otherwise, RISC-V among them); qemu-user has no
-    ///   perf_event_open at all (ENOSYS).
+    ///   debug mode (ENOENT, EOPNOTSUPP or ENODEV otherwise), and a kernel with perf_event_open
+    ///   at all (ENOSYS otherwise). RV64 has no breakpoint_kind::hardware (see config.hpp).
     ///
     /// Threads. Enabling arms every thread of the process, listed as threads::linux_signal_stop
     /// lists them and again until a listing finds nothing new (at most 64 times while threads
@@ -401,11 +401,10 @@ namespace shng {
     /// in the slot, where RF covers the copy, so the breakpoint fires again on the next pass, and
     /// a callback that sets pc to the target itself runs it once unhooked. The handler leaves a
     /// thread on the target itself only for a hit of a hook whose events are already closed
-    /// (disabled or destroyed meanwhile), where nothing can fire again. Not verified on ARM
-    /// (qemu-user has no perf_event_open, and no ARM hardware was at hand): that the ARM kernels'
-    /// own step past a hit breakpoint (arm64: a single step; ARM32: a mismatch breakpoint)
-    /// combines with a context the handler moved into the slot, and with a return to the
-    /// target after the event is gone.
+    /// (disabled or destroyed meanwhile), where nothing can fire again. The ARM kernels step
+    /// past a hit breakpoint themselves (arm64: a single step; ARM32: a mismatch breakpoint);
+    /// that this combines with a context the handler moved into the slot, and with a return to
+    /// the target after the event is gone, is verified on arm64 hardware, not on ARM32.
     ///
     /// exec and fork. The events are removed on exec (attr.remove_on_exec, which the kernel
     /// requires with sigtrap), and their descriptors are close-on-exec. A child of fork() gets
@@ -432,7 +431,9 @@ namespace shng {
     /// which the helper's start needs. Errors, with nothing armed on any thread:
     /// - errc::not_enough_space (no os_code) when no debug register is free both of the other
     ///   hardware hooks and on every thread (enabled in DR7 by a debugger or the application):
-    ///   at most four hardware hooks per process;
+    ///   at most four hardware hooks per process; also when the table of threads a freeze wrote
+    ///   at the library's addresses (1024 entries, see Hits) cannot hold the threads it may
+    ///   write there;
     /// - errc::not_supported with the thread's error in os_code if a register cannot be set on
     ///   a thread that still exists, or ERROR_NOT_SUPPORTED if the system took it but it reads
     ///   back unset (reported on some virtual machines);
@@ -441,50 +442,71 @@ namespace shng {
     ///   within options::freeze_timeout_ms.
     ///
     /// Threads. Debug registers belong to a thread, and a new thread starts with none, so only
-    /// the threads that exist when the hook is enabled have it. A thread created just before,
-    /// which has not started to run yet, may lose the register when it starts: on Windows 11 a
-    /// register set on a thread before it ran was gone once it had started in about one case
-    /// in thirteen. refresh() arms the threads created since, and those; it fails as enabling
-    /// does, leaving the threads that had it armed. A thread also gets it when an exception
-    /// whose context carries CONTEXT_DEBUG_REGISTERS, with the register's slot not enabled
-    /// there, reaches the library's handler (below).
+    /// the threads that exist when the hook is enabled have it. A thread that has not started
+    /// to run yet may lose the register when it starts: on Windows 11 a register set on a
+    /// thread before it ran was gone once it had started in about one case in thirteen.
+    /// refresh() arms the threads created since and those that lost it, with the same caveat: a
+    /// thread that has still not started when it runs can lose it again, so call it once the new
+    /// threads are running. It fails as enabling does, leaving the threads that had it armed. A
+    /// thread also gets it when an exception whose context carries CONTEXT_DEBUG_REGISTERS, with
+    /// the register's slot not enabled there, reaches the library's handler (below).
     ///
-    /// Hits. The handler takes an EXCEPTION_SINGLE_STEP whose Dr6 has the register's bit set
-    /// (and not BS, a trap flag step) at the address the register holds. An enable or disable
-    /// that sets a thread's debug registers between its hit and the dispatch leaves the context
-    /// as it wrote them, with no register that accounts for the hit, so a single step without BS
-    /// at an address of the library's (one a register is armed for or was freed from) is taken
-    /// as well when no register enabled in the context at a nonzero address fired or holds that
-    /// address. Every other single step goes on to the next handler as it came. An execute
-    /// breakpoint is a fault, taken before the instruction runs: the handler clears the bit in Dr6
-    /// and resumes through the slot, where nothing fires; so does a callback that sets the pc to
-    /// the target itself, which runs the instruction from its copy in the slot. A hit of a hook
-    /// that was disabled meanwhile, or of a register left over from one, resumes at the target with
-    /// RF set and runs the instruction unhooked. Not verified on native Windows (Wine sets RF
-    /// itself): that NtContinue keeps the RF the handler sets.
+    /// Hits. An address is the library's in a slot while a hook is armed there for it, or while
+    /// it is among the last eight addresses freed from that slot. The handler takes an
+    /// EXCEPTION_SINGLE_STEP whose context carries the debug registers and whose Dr6 does not
+    /// say it was a trap flag step (BS) in two cases. Usually a register that holds the
+    /// exception address, as the library's in that slot, has its bit set in Dr6. But an
+    /// enable, disable or refresh that sets a thread's debug registers between its hit and the
+    /// dispatch leaves the context as it wrote them, with no register that accounts for the
+    /// hit; so a single step with no such bit, at an address of the library's in any slot, is
+    /// taken as well if a freeze wrote the debug registers of the dispatching thread while it
+    /// stood at that address and the thread has dispatched no single step since, unless a
+    /// register enabled in the context at a nonzero address has its Dr6 bit set or holds the
+    /// address as somebody else's (one enabled at 0 is nobody's). Every other single step goes
+    /// on to the next handler as it came. Two other single steps look the same in the context
+    /// and are taken as the library's too. One is a trap flag step without BS (on a thread with
+    /// no debug register enabled, Windows reports one with Dr6 and Dr7 clear) at an address of
+    /// the library's, on a thread a freeze wrote while it stood there: either one in flight at
+    /// that freeze or, for a thread the freeze found standing there with no exception on its
+    /// way, a later one, if it is the next single step the thread dispatches and no freeze has
+    /// found the thread gone since.
+    /// The other is somebody else's data breakpoint that reports at an address of the
+    /// library's, whose Dr6 a freeze that wrote the thread there overwrote while the exception
+    /// was in flight.
+    ///
+    /// An execute breakpoint is a fault, taken before the instruction runs: the handler clears
+    /// the bit in Dr6 and resumes through the slot, where nothing fires; so does a callback that
+    /// sets the pc to the target itself, which runs the instruction from its copy in the slot.
+    /// A hit of a hook that was disabled meanwhile, or of a register left over from one,
+    /// resumes at the target with RF set and runs the instruction unhooked. Not verified on
+    /// native Windows (Wine sets RF itself): that NtContinue keeps the RF the handler sets. A
+    /// thread that still has a left-over register (from a context restored after the hook was
+    /// disabled, or a disable that could not suspend the threads) takes its next hit there as a
+    /// left-over one, also after the slot was given to another hook, while the address is among
+    /// the last eight freed from that slot. So does a breakpoint that somebody else sets later
+    /// at such an address in that slot: its hits never reach the next handler, and the handler
+    /// clears or takes over its register as a left-over one. An address pushed out of the
+    /// eight while a thread that a disable could not write still holds it is somebody else's
+    /// to the handler again: that thread's hit there goes on to the next handler.
     ///
     /// Contexts in flight. The system resumes a thread from an exception with the debug
     /// registers of the context the handlers were given, saved when the exception was raised,
     /// which undoes for that thread an enable or disable that ran meanwhile. So the handler
     /// brings the hooks' debug registers in every exception context it is handed, taken or
     /// passed on, in line with what the hooks are now, but only in a slot that is not enabled
-    /// there or holds an address of the library's: the one armed in it, or one of the last
-    /// eight it was freed from. A register left from a hook that is gone is cleared; one that
-    /// somebody else enabled is left as it is. The only change a later handler can see is a
-    /// hook's register added to a slot that was not enabled. A thread that still has a
-    /// left-over register (from a context restored after the hook was disabled, or a disable
-    /// that could not suspend the threads) takes its next hit there as a left-over one, also
-    /// after the slot was given to another hook, as long as it is among the last eight
-    /// addresses freed from that slot; one older than that is somebody else's to the handler,
-    /// and its hit goes on to the next handler. Not covered: an exception that a vectored
-    /// handler added in front of the library's handler takes before it, and a thread between
-    /// the library's handler and its resumption while a hook is enabled: it misses the new
-    /// hook until refresh() or its next exception.
+    /// there, is enabled at 0, or holds an address of the library's in that slot. A register
+    /// left from a hook that is gone is cleared, or set to the hook now armed in its slot; one
+    /// that somebody else enabled at a nonzero address is left as it is, unless that address is
+    /// the library's in that slot (above). A later handler sees no other change than a hook's
+    /// register added to a slot that was not enabled or was enabled at 0, and a left-over
+    /// register cleared or taken over by the slot's current hook. Not covered: an exception
+    /// that a vectored handler added in front of the library's handler takes before it, and a
+    /// thread between the library's handler and its resumption while a hook is enabled: it
+    /// misses the new hook until refresh() or its next exception.
     ///
-    /// Under Wine (11.22, the only Windows the hardware hooks ran on) the debug registers work,
-    /// but a thread suspended in the middle of Wine's handling of a hit never answers
-    /// Get/SetThreadContext: enabling or disabling a hardware hook, or any freeze, while
-    /// another thread hits one hangs.
+    /// Under Wine (11.22) the debug registers work, but a thread suspended in the middle of
+    /// Wine's handling of a hit never answers Get/SetThreadContext: enabling or disabling a
+    /// hardware hook, or any freeze, while another thread hits one hangs.
     template<policy_pack Policies = default_policies>
     class breakpoint_hook {
       public:
@@ -615,9 +637,11 @@ namespace shng {
         /// the target (hardware: disarms the breakpoint on every thread; a thread in the slot
         /// runs on through it). errc::not_enabled if the trap is not in place. A thread that
         /// trapped just before may still run the callback once. Hardware on Windows: if the
-        /// threads cannot be suspended, the hook is disabled all the same but the error is
-        /// returned; threads that still have the register run the instruction unhooked at their
-        /// next hit, which clears it.
+        /// threads cannot be suspended, or the table of threads a freeze wrote cannot take them
+        /// (errc::not_enough_space; see the class description's errors), the hook is disabled
+        /// all the same but the error is returned; threads that still have the register run the
+        /// instruction unhooked at their next hit, which clears it or sets it to the hook armed
+        /// in its slot by then.
         [[nodiscard]] auto disable() -> std::expected<void, error> {
             if (s_.rec == nullptr) {
                 return make_error(errc::invalid_argument);
@@ -651,8 +675,9 @@ namespace shng {
 
         [[nodiscard]] auto enabled() const -> bool { return s_.enabled; }
         /// Arms an enabled hardware breakpoint on threads that have not got it: on Windows the
-        /// threads created since it was enabled. On Linux, where every thread has it, and for a
-        /// software or disabled hook, a no-op.
+        /// threads created since it was enabled, and those that lost it as they started. A thread
+        /// that has not started yet can lose it again, so call this once the new threads run. On
+        /// Linux, where every thread has it, and for a software or disabled hook, a no-op.
         [[nodiscard]] auto refresh() -> std::expected<void, error> {
 #ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
             if (s_.rec == nullptr || s_.kind != breakpoint_kind::hardware || !s_.enabled) {

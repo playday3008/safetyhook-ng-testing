@@ -505,10 +505,11 @@ namespace shng::detail::bp {
         // freeze left them, which can be a cleared register with its B bit, or its enable bit,
         // still set, or the library's register put back with Dr6 cleared. Then the address
         // says whose it is if a freeze wrote this thread while it stood there, unless Dr6
-        // speaks for somebody else: an enabled register at a nonzero address that fired, or
-        // that holds this address as somebody else's and did not fire. A register enabled at 0
-        // cannot fire and speaks for nobody. A trap flag step on a thread without an enabled
-        // debug register arrives with Dr6 clear as well; only the freeze tells the two apart.
+        // speaks against it: an enabled register at a nonzero address that fired (somebody
+        // else's hit, or a stale bit: the library's own hit at this address is taken above), or
+        // that holds this address as somebody else's. A register enabled at 0 cannot fire and
+        // speaks for nobody. A trap flag step on a thread without an enabled debug register
+        // arrives with Dr6 clear as well; only the freeze tells the two apart.
         for (unsigned n = 0; n < k_slots; ++n) {
             if ((ctx.Dr7 & enable_bits(n)) != 0 && dr_of(ctx, n) != 0 &&
                 ((ctx.Dr6 & (reg {1} << n)) != 0 ||

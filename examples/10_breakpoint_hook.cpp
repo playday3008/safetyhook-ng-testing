@@ -243,8 +243,8 @@ namespace {
     //
     // Threads differ by OS. On Linux an armed thread passes the breakpoint to the threads it
     // creates. On Windows debug registers belong to each thread and a new thread starts without
-    // them, so only the threads that exist when the hook is enabled trap; call refresh() after
-    // creating threads to arm them too.
+    // them, so only the threads that exist when the hook is enabled trap; once threads created
+    // since are running, call refresh() to arm them too.
     auto hardware() -> bool {
         std::atomic<int> hits {0};
         const auto       hook = shng::hook_breakpoint(

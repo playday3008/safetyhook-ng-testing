@@ -22,7 +22,9 @@ namespace shng::detail::bp {
     /// flag step without BS at `address` on a thread a freeze wrote while it stood there,
     /// either one in flight at that freeze or, for a thread the freeze found standing at
     /// `address` with no exception on its way, a later one, up to the thread's next single
-    /// step or its exit. Lock-free and allocation-free.
+    /// step or a freeze that finds it gone. So is somebody else's data breakpoint that reports
+    /// at `address`, whose Dr6 a freeze that wrote `thread` there overwrote while the exception
+    /// was in flight. Lock-free and allocation-free.
     auto is_own_dr_hit(std::uintptr_t address, const CONTEXT &ctx, std::uint32_t thread) -> bool;
 
     /// Brings the library's debug registers in `ctx`, if it carries debug registers, in line
