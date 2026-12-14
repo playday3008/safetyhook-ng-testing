@@ -1120,16 +1120,24 @@ TEST_CASE("a debug register hit is the library's in its own register at its addr
     const dr_reg hit = dr_reg {1} << n;
 
     CHECK(bp::is_own_dr_hit(address, dr_context(n, address, hit)));
+    // Re-armed by a freeze between the hit and its dispatch: the register is back, Dr6 is not.
+    CHECK(bp::is_own_dr_hit(address, dr_context(n, address, 0)));
     // A trap flag step, whatever B bits Dr6 still has.
     CHECK_FALSE(bp::is_own_dr_hit(address, dr_context(n, address, hit | 0x4000U)));
     // A B bit left in Dr6 while the register holds another address.
     CHECK_FALSE(bp::is_own_dr_hit(address, dr_context(n, address + 1, hit)));
     CHECK_FALSE(bp::is_own_dr_hit(address + 1, dr_context(n, address + 1, hit)));
-    // Not this register's bit.
-    CHECK_FALSE(bp::is_own_dr_hit(address, dr_context(n, address, dr_reg {1} << ((n + 1) % 4))));
-    // Another register with this address.
+    // The bit of a register that is not enabled: the library's register at the address decides.
     const unsigned m = (n + 1) % 4;
+    CHECK(bp::is_own_dr_hit(address, dr_context(n, address, dr_reg {1} << m)));
+    // Somebody else's register at another address that fired, next to the library's.
+    CONTEXT beside = dr_context(n, address, dr_reg {1} << m);
+    dr(beside, m)  = static_cast<dr_reg>(address + 1);
+    beside.Dr7 |= dr_reg {1} << (2 * m);
+    CHECK_FALSE(bp::is_own_dr_hit(address, beside));
+    // Another register with this address, fired or not.
     CHECK_FALSE(bp::is_own_dr_hit(address, dr_context(m, address, dr_reg {1} << m)));
+    CHECK_FALSE(bp::is_own_dr_hit(address, dr_context(m, address, 0)));
     // No debug registers in the context.
     CONTEXT bare      = dr_context(n, address, hit);
     bare.ContextFlags = CONTEXT_CONTROL;
@@ -1242,6 +1250,30 @@ TEST_CASE("the handler's debug register sync leaves somebody else's registers al
         CHECK(dr(stale, n) == other);
         CHECK((stale.Dr7 & enable) == (dr_reg {1} << (2 * n)));
     }
+}
+
+TEST_CASE("the handler's debug register sync takes over a register enabled at 0",
+          "[breakpoint][hardware]") {
+    const auto   address = reinterpret_cast<std::uintptr_t>(g_never_run.data());
+    armed_record a {address};
+    if (!a.armed) {
+        SKIP("hardware breakpoints cannot be armed here");
+    }
+    const unsigned n = a.slot();
+    REQUIRE(n < 4);
+    const dr_reg enable = dr_reg {3} << (2 * n);
+    const dr_reg cond   = dr_reg {0xF} << (16 + (4 * n));
+
+    CONTEXT zero = dr_context(n, 0, 0);
+    bp::sync_debug_registers(zero);
+    CHECK(dr(zero, n) == address);
+    CHECK((zero.Dr7 & enable) == (dr_reg {1} << (2 * n)));
+    CHECK((zero.Dr7 & cond) == 0);
+
+    a.disarm();
+    CONTEXT freed = dr_context(n, 0, 0);
+    bp::sync_debug_registers(freed);
+    CHECK((freed.Dr7 & (enable | cond)) == 0);
 }
 #    endif
 

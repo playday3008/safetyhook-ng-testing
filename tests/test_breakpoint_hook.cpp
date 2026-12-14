@@ -5383,6 +5383,23 @@ namespace {
         REQUIRE(ResumeThread(thread) != static_cast<DWORD>(-1));
     }
 
+    /// Sets debug register `slot` of the suspended or other thread `thread` to `address`,
+    /// locally enabled as an execute breakpoint, also for an `address` of 0.
+    void enable_debug_register_at(HANDLE thread, unsigned slot, std::uintptr_t address) {
+        REQUIRE(SuspendThread(thread) != static_cast<DWORD>(-1));
+        CONTEXT ctx {};
+        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        REQUIRE(GetThreadContext(thread, &ctx) != 0);
+        using reg                      = decltype(ctx.Dr7);
+        std::array<reg *, 4> addresses = {&ctx.Dr0, &ctx.Dr1, &ctx.Dr2, &ctx.Dr3};
+        *addresses.at(slot)            = static_cast<reg>(address);
+        ctx.Dr7 &= ~((reg {0xF} << (16 + (4 * slot))) | (reg {3} << (2 * slot)));
+        ctx.Dr7 |= reg {1} << (2 * slot);
+        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        REQUIRE(SetThreadContext(thread, &ctx) != 0);
+        REQUIRE(ResumeThread(thread) != static_cast<DWORD>(-1));
+    }
+
     /// Dr0-Dr3 and Dr7 of `thread`, which is suspended for the look.
     auto debug_registers_of(HANDLE thread) -> std::array<std::uintptr_t, 5> {
         REQUIRE(SuspendThread(thread) != static_cast<DWORD>(-1));
@@ -5497,6 +5514,38 @@ TEST_CASE("a refresh that finds the debug register taken on a new thread arms no
     CHECK(a.call() == 3);
     CHECK(b.call() == 3);
     CHECK(g_hits == 3);
+}
+
+TEST_CASE("a refresh re-arms a thread whose hook register was left enabled at 0",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    const auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    g_hits = 0;
+    caller_thread before {entry<int_fn>(code)};
+    auto          h = hardware_hook(at(code, k_add_at), &count_hit);
+    REQUIRE(h.has_value());
+    const auto     target = reinterpret_cast<std::uintptr_t>(at(code, k_add_at));
+    const unsigned slot   = [&] -> unsigned {
+        const auto regs = debug_registers_of(before.native_handle());
+        for (unsigned n = 0; n < 4; ++n) {
+            if (regs.at(n) == target && ((regs.at(4) >> (2 * n)) & 1U) != 0) {
+                return n;
+            }
+        }
+        return 4U;
+    }();
+    REQUIRE(slot < 4);
+    // The hook's register enabled at 0 on that thread: nobody's breakpoint, as a torn write of
+    // the debug registers can leave it.
+    enable_debug_register_at(before.native_handle(), slot, 0);
+    const auto torn = debug_registers_of(before.native_handle());
+    REQUIRE(torn.at(slot) == 0);
+    REQUIRE(((torn.at(4) >> (2 * slot)) & 1U) != 0);
+    REQUIRE(h->refresh().has_value());
+    CHECK(before.call() == 2);
+    CHECK(g_hits == 1);
+    CHECK(debug_registers_of(before.native_handle()).at(slot) == target);
 }
 #    endif
 

@@ -112,10 +112,12 @@ namespace shng::detail::bp {
                    });
         }
 
-        /// Whether slot `n` of `ctx` is in use by somebody other than the library: enabled, and
-        /// holding an address that is not the library's in that slot.
+        /// Whether slot `n` of `ctx` is in use by somebody other than the library: enabled at a
+        /// nonzero address that is not the library's in that slot. A register enabled at 0
+        /// cannot fire in a user process, so it is nobody's.
         auto foreign_use(const CONTEXT &ctx, unsigned n) -> bool {
-            return (ctx.Dr7 & enable_bits(n)) != 0 && !is_ours(n, dr_of(ctx, n));
+            return (ctx.Dr7 & enable_bits(n)) != 0 && dr_of(ctx, n) != 0 &&
+                   !is_ours(n, dr_of(ctx, n));
         }
 
         /// Frees slot `n` from `address`, which it remembers first, so that no hit of a thread
@@ -347,15 +349,17 @@ namespace shng::detail::bp {
                 return true;
             }
         }
-        // No register in the context accounts for the hit when a freeze armed or disarmed a
-        // slot on this thread while the exception was on its way: Dr0-Dr3, Dr6 and Dr7 are then
-        // as the freeze left them, which can be a cleared register with its B bit, or its
-        // enable bit, still set. Then the address alone says whose it is. While an enabled
-        // register holding an address fired, or holds this address and did not, Dr6 is right
-        // about it: somebody else's hit, or none of the library's.
+        // No register's B bit accounts for the hit when a freeze armed or disarmed a slot on
+        // this thread while the exception was on its way: Dr0-Dr3, Dr6 and Dr7 are then as the
+        // freeze left them, which can be a cleared register with its B bit, or its enable bit,
+        // still set, or the library's register put back with Dr6 cleared. Then the address
+        // alone says whose it is, unless Dr6 speaks for somebody else: an enabled register at a
+        // nonzero address that fired, or that holds this address as somebody else's and did
+        // not fire. A register enabled at 0 cannot fire and speaks for nobody.
         for (unsigned n = 0; n < k_slots; ++n) {
             if ((ctx.Dr7 & enable_bits(n)) != 0 && dr_of(ctx, n) != 0 &&
-                ((ctx.Dr6 & (reg {1} << n)) != 0 || dr_of(ctx, n) == address)) {
+                ((ctx.Dr6 & (reg {1} << n)) != 0 ||
+                 (dr_of(ctx, n) == address && !is_ours(n, address)))) {
                 return false;
             }
         }
@@ -380,7 +384,7 @@ namespace shng::detail::bp {
             if (address != 0) {
                 put(ctx, n, address);
             } else if ((ctx.Dr7 & enable_bits(n)) != 0) {
-                // Enabled and not foreign: an address the slot was freed from.
+                // Enabled and not foreign: at 0, or at an address the slot was freed from.
                 put(ctx, n, 0);
             }
         }
