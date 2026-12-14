@@ -575,12 +575,13 @@ TEST_CASE("settle never waits for the calling thread", "[breakpoint]") {
 }
 
 #    ifndef SHNG_OS_WINDOWS
-TEST_CASE("a probe the thread has yet to take when its mark goes is not discarded",
+TEST_CASE("a probe the thread has yet to take when its mark goes is discarded without a wait",
           "[breakpoint]") {
     REQUIRE(bp::ensure_handler().has_value());
     bp::record        r {};
     std::atomic<bool> marked {false};
-    std::atomic<bool> still_pending {false};
+    std::atomic<bool> settled {false};
+    std::atomic<bool> still_pending {true};
     const auto        rt_pending = [] {
         sigset_t pending;
         sigpending(&pending);
@@ -604,16 +605,21 @@ TEST_CASE("a probe the thread has yet to take when its mark goes is not discarde
             const auto self = bp::own_thread();
             REQUIRE(self.has_value());
             bp::clear_mark(self->index, r);
-            // settle() has no thread to wait for any more, but must not take the probe away
-            // from under this one, which takes it once it unblocks its signals.
-            std::this_thread::sleep_for(std::chrono::milliseconds {50});
+            // settle() has no thread to wait for any more and discards the probe at once.
+            const auto wait_end = std::chrono::steady_clock::now() + std::chrono::seconds {20};
+            while (!settled.load() && std::chrono::steady_clock::now() < wait_end) {
+                std::this_thread::yield();
+            }
             still_pending.store(rt_pending());
         }
     }};
     REQUIRE(wait_for(marked));
-    CHECK(settle(r, 60000));
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(settle(r, 20000));
+    CHECK(elapsed_ms(start) < 1000 * shng::test::time_scale());
+    settled.store(true);
     t.join();
-    CHECK(still_pending.load());
+    CHECK_FALSE(still_pending.load());
 }
 
 TEST_CASE("a probe still pending when settle gives up is discarded", "[breakpoint]") {

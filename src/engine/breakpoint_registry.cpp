@@ -121,10 +121,6 @@ namespace shng::detail::bp {
             /// The record whose slot the thread last left the handler toward; see begin_exit().
             /// Only compared, never dereferenced, by anyone but the hook that owns the record.
             std::atomic<const record *> leaving {nullptr};
-#if defined(SHNG_DETAIL_BP_HANDLER) && !defined(SHNG_OS_WINDOWS)
-            /// Probes the thread has taken; see ask_marked().
-            std::atomic<std::uint32_t> probes_taken {0};
-#endif
 #ifdef SHNG_DETAIL_BP_HANDLER
             /// The last stale trap the thread was sent back to retry, the stack pointer of the
             /// frame that took it, and the state of the hook (or the registry) it was judged
@@ -372,27 +368,6 @@ namespace shng::detail::bp {
             }
         }
 
-        /// Waits, up to `deadline`, for thread `tid` (entry `t`) to take the probe it was sent
-        /// once its count of probes taken was `taken`. Its mark can go before it has: when it
-        /// enters a callback first. The probe is then still on its way, and is let land
-        /// rather than discarded by close_probe(). Linux discards a pending signal exactly,
-        /// but qemu-user delivers one its own host handler already took with whatever action
-        /// is installed by the time it gets to it, SIG_DFL included. Best effort: the thread
-        /// has left the slot either way.
-        void let_probe_land(const thread_state                   &t,
-                            std::uint32_t                         tid,
-                            std::uint32_t                         taken,
-                            std::chrono::steady_clock::time_point deadline) {
-            for (std::uint32_t spins = 0;
-                 t.probes_taken.load() == taken && std::chrono::steady_clock::now() < deadline;
-                 ++spins) {
-                if (spins % 64 == 0 && thread_gone(tid)) {
-                    return;
-                }
-                pause(spins);
-            }
-        }
-
         /// Probes every thread marked for `r` and waits for the marks to go. False at the
         /// deadline.
         auto ask_marked(const record &r, std::chrono::steady_clock::time_point deadline) -> bool {
@@ -407,31 +382,24 @@ namespace shng::detail::bp {
                     clear_mark(t, r);
                     continue;
                 }
-                bool                sent  = false;
-                bool                gone  = false;
-                const std::uint32_t taken = t.probes_taken.load();
+                bool sent = false;
                 for (std::uint32_t spins = 0; t.leaving.load() == &r; ++spins) {
                     if (!sent) {
                         const probe_result p = send_exit_probe(tid);
                         if (p == probe_result::gone) {
                             clear_mark(t, r);
-                            gone = true;
                             break;
                         }
                         sent = p == probe_result::sent;
                     } else if (spins % 64 == 0 && thread_gone(tid)) {
                         // It died with the probe pending.
                         clear_mark(t, r);
-                        gone = true;
                         break;
                     }
                     if (std::chrono::steady_clock::now() >= deadline) {
                         return false;
                     }
                     pause(spins);
-                }
-                if (sent && !gone) {
-                    let_probe_land(t, tid, taken, deadline);
                 }
             }
             return true;
@@ -590,10 +558,7 @@ namespace shng::detail::bp {
         g_probe_users.fetch_add(1);
         const record *r    = g_settling.rec.load();
         thread_state *self = own_state(thread_id());
-        if (self != nullptr) {
-            self->probes_taken.fetch_add(1);
-        }
-        thread_state *t = r != nullptr ? self : nullptr;
+        thread_state *t    = r != nullptr ? self : nullptr;
         // Running at all shows the thread has signals unblocked, so it has returned from the
         // handler it marked itself in, and `ip` is where it is.
         if (t != nullptr && t->leaving.load() == r) {
