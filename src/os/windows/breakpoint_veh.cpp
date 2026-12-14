@@ -230,7 +230,8 @@ namespace shng::detail::bp {
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
 #endif
-            const resolution what = trap != 0 ? resolve(trap) : resolution {};
+            const resolution what = trap != 0 ? resolve(trap, get_sp(*ep->ContextRecord))
+                                              : resolution {};
             switch (what.what) {
                 case verdict::run:
                     run(*what.rec, *ep->ContextRecord);

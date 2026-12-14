@@ -1619,15 +1619,16 @@ TEST_CASE("a stale trap is retried once per hook state, then passed on", "[break
     // What a thread that faults at a hook's address over the restored instruction sees: the
     // first time it runs the instruction again; the same thread faulting there again in the same
     // state means the instruction itself faulted (ARM32: one the CPU does not implement).
-    auto code = shng::test::make_code(k_target);
+    constexpr std::uintptr_t k_sp = 0x8000;
+    auto                     code = shng::test::make_code(k_target);
     REQUIRE(code.address() != 0);
     const std::uintptr_t at = code.address();
     bp::record           first {};
     first.fn           = &no_callback;
     first.trap_address = at;
     REQUIRE(bp::publish(first).has_value());
-    CHECK(bp::resolve(at).what == bp::verdict::resume);
-    CHECK(bp::resolve(at).what == bp::verdict::pass);
+    CHECK(bp::resolve(at, k_sp).what == bp::verdict::resume);
+    CHECK(bp::resolve(at, k_sp).what == bp::verdict::pass);
 
     // Another hook at the address, whose own count starts from zero as the first one's did:
     // still a new state, so a trap of the first one that this thread took late is retried.
@@ -1636,25 +1637,45 @@ TEST_CASE("a stale trap is retried once per hook state, then passed on", "[break
     second.fn           = &no_callback;
     second.trap_address = at;
     REQUIRE(bp::publish(second).has_value());
-    CHECK(bp::resolve(at).what == bp::verdict::resume);
-    CHECK(bp::resolve(at).what == bp::verdict::pass);
-    CHECK(bp::resolve(at).what == bp::verdict::pass);
+    CHECK(bp::resolve(at, k_sp).what == bp::verdict::resume);
+    CHECK(bp::resolve(at, k_sp).what == bp::verdict::pass);
+    CHECK(bp::resolve(at, k_sp).what == bp::verdict::pass);
 
     // The hook enabled and disabled meanwhile: a new state.
     second.trap_writes.fetch_add(2);
-    CHECK(bp::resolve(at).what == bp::verdict::resume);
-    CHECK(bp::resolve(at).what == bp::verdict::pass);
+    CHECK(bp::resolve(at, k_sp).what == bp::verdict::resume);
+    CHECK(bp::resolve(at, k_sp).what == bp::verdict::pass);
 
     // Destroyed: a new state again.
     bp::retract(second);
-    CHECK(bp::resolve(at).what == bp::verdict::resume);
-    CHECK(bp::resolve(at).what == bp::verdict::pass);
+    CHECK(bp::resolve(at, k_sp).what == bp::verdict::resume);
+    CHECK(bp::resolve(at, k_sp).what == bp::verdict::pass);
 
     // For another thread it is a first time.
     std::atomic<int> other {-1};
-    std::thread      t {[&] { other.store(static_cast<int>(bp::resolve(at).what)); }};
+    std::thread      t {[&] { other.store(static_cast<int>(bp::resolve(at, k_sp).what)); }};
     t.join();
     CHECK(other.load() == static_cast<int>(bp::verdict::resume));
+}
+
+TEST_CASE("a stale trap taken again from a nested frame is retried", "[breakpoint]") {
+    // A signal handler that interrupts the trap handler before it resolves can call the hooked
+    // function and trap at the same address in a nested frame. Each frame is sent back once:
+    // the outer one resolving after the inner one has not run the instruction yet.
+    constexpr std::uintptr_t k_outer = 0x8000;
+    constexpr std::uintptr_t k_inner = 0x7000;
+    const auto               code    = shng::test::make_code(k_target);
+    REQUIRE(code.address() != 0);
+    const std::uintptr_t at = code.address();
+    bp::record           r {};
+    r.fn           = &no_callback;
+    r.trap_address = at;
+    REQUIRE(bp::publish(r).has_value());
+    CHECK(bp::resolve(at, k_inner).what == bp::verdict::resume);
+    CHECK(bp::resolve(at, k_outer).what == bp::verdict::resume);
+    // The outer frame faulting again: the instruction itself faulted.
+    CHECK(bp::resolve(at, k_outer).what == bp::verdict::pass);
+    bp::retract(r);
 }
 
 TEST_CASE("a hook's own trap in flight is retried and never passed on", "[breakpoint]") {

@@ -86,4 +86,8 @@ namespace shng::detail::bp {
     void set_sp(native_context &native, std::uintptr_t sp) {
         native.uc_mcontext.__gregs[k_sp] = sp;
     }
+
+    auto get_sp(const native_context &native) -> std::uintptr_t {
+        return native.uc_mcontext.__gregs[k_sp];
+    }
 } // namespace shng::detail::bp

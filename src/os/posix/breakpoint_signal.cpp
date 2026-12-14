@@ -210,7 +210,7 @@ namespace shng::detail::bp {
                 return;
             }
 #endif
-            const resolution what = resolve(trap);
+            const resolution what = resolve(trap, get_sp(uc));
             switch (what.what) {
                 case verdict::run:
                     run(*what.rec, uc);

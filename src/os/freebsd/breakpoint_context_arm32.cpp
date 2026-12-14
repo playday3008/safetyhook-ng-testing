@@ -186,6 +186,10 @@ namespace shng::detail::bp {
         native.uc_mcontext.__gregs[_REG_SP] = static_cast<__greg_t>(sp);
     }
 
+    auto get_sp(const native_context &native) -> std::uintptr_t {
+        return static_cast<std::uintptr_t>(native.uc_mcontext.__gregs[_REG_SP]);
+    }
+
     void sync_live_registers(const ucontext_t &uc) {
         if (!under_freebsd32()) {
             return;

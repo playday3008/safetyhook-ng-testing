@@ -119,10 +119,11 @@ namespace shng::detail::bp {
             std::atomic<std::uint32_t> probes_taken {0};
 #endif
 #ifdef SHNG_DETAIL_BP_HANDLER
-            /// The last stale trap the thread was sent back to retry, and the state of the
-            /// hook (or the registry) it was judged in; see retry_stale(). Used only by the
-            /// thread itself.
+            /// The last stale trap the thread was sent back to retry, the stack pointer of the
+            /// frame that took it, and the state of the hook (or the registry) it was judged
+            /// in; see retry_stale(). Used only by the thread itself.
             std::atomic<std::uintptr_t> stale_at {0};
+            std::atomic<std::uintptr_t> stale_sp {0};
             std::atomic<std::uint32_t>  stale_publications {0};
             std::atomic<std::uint32_t>  stale_writes {0};
 #endif
@@ -188,6 +189,7 @@ namespace shng::detail::bp {
                     t.top = nullptr;
                     t.leaving.store(nullptr);
                     t.stale_at.store(0);
+                    t.stale_sp.store(0);
 #    ifdef SHNG_DETAIL_BP_RETURN_TRAPS
                     for (auto &x : t.exits) {
                         x.at.store(0);
@@ -636,19 +638,24 @@ namespace shng::detail::bp {
 
         /// Whether a thread that took a trap at `code`, where a hook's trap was (`first`
         /// unarmed or retired) and is no longer, should run the restored instruction again.
-        /// Once per state: an instruction that faults by itself (ARM32: one the CPU does not
-        /// implement) would otherwise be retried for ever. The state is publications() and,
-        /// for an unarmed hook, its trap_writes; each is even while nothing is being published
+        /// Once per state and frame: an instruction that faults by itself (ARM32: one the CPU
+        /// does not implement) would otherwise be retried for ever. The state is publications()
+        /// and, for an unarmed hook, its trap_writes; each is even while nothing is being published
         /// and the trap is neither in memory nor about to be, and they tell apart every record
         /// that has been at the address (the hook's counters alone do not: a new hook's start
         /// from zero). `before` is publications() from before the lookup that found `first`:
         /// the lookup describes a state only if no publication began or ended around it, as a
         /// hook published meanwhile at the address may have been missed by it. The thread
-        /// records the address and the state when it is sent back; the same thread faulting
-        /// there again in the same state means the instruction itself faulted, and it is passed
-        /// on. While the state is changing, and for a thread with no tracking entry, the trap is
-        /// retried as before.
-        auto retry_stale(std::uintptr_t code, const found &first, std::uint32_t before) -> bool {
+        /// records the address, `sp` and the state when it is sent back; the same thread
+        /// faulting there again with the same `sp` in the same state means the instruction
+        /// itself faulted, and it is passed on. A refault resumes the frame that took the trap
+        /// with its stack pointer unchanged, while a trap taken in a nested signal frame has
+        /// another, so the frames are retried apart. While the state is changing, and for a
+        /// thread with no tracking entry, the trap is retried as before.
+        auto retry_stale(std::uintptr_t code,
+                         std::uintptr_t sp,
+                         const found   &first,
+                         std::uint32_t  before) -> bool {
             const std::uint32_t published = publications();
             // A retired hook has no count of its own; an odd value stands for it, which no
             // even trap_writes equals.
@@ -662,18 +669,19 @@ namespace shng::detail::bp {
             if (t == nullptr) {
                 return true;
             }
-            if (t->stale_at.load() == code && t->stale_publications.load() == published &&
-                t->stale_writes.load() == writes) {
+            if (t->stale_at.load() == code && t->stale_sp.load() == sp &&
+                t->stale_publications.load() == published && t->stale_writes.load() == writes) {
                 return false;
             }
             t->stale_at.store(code);
+            t->stale_sp.store(sp);
             t->stale_publications.store(published);
             t->stale_writes.store(writes);
             return true;
         }
     } // namespace
 
-    auto resolve(std::uintptr_t trap_address) -> resolution {
+    auto resolve(std::uintptr_t trap_address, std::uintptr_t trapped_sp) -> resolution {
         const std::uintptr_t code   = trap_code(trap_address);
         const std::uint32_t  before = publications();
         const found          first  = acquire(code);
@@ -702,7 +710,8 @@ namespace shng::detail::bp {
             if (first.state == lookup::unknown) {
                 return {.what = verdict::pass};
             }
-            return {.what = retry_stale(code, first, before) ? verdict::resume : verdict::pass};
+            const bool retry = retry_stale(code, trapped_sp, first, before);
+            return {.what = retry ? verdict::resume : verdict::pass};
         }
         // A trap byte no armed hook owned at the first lookup. It may belong to a hook armed
         // since, which the second lookup finds, because a hook is armed before its trap is

@@ -144,6 +144,10 @@ namespace shng::detail::bp {
     void set_sp(native_context &native, std::uintptr_t sp) {
         set_reg(native, REG_RSP, sp);
     }
+
+    auto get_sp(const native_context &native) -> std::uintptr_t {
+        return reg(native, REG_RSP);
+    }
 #else
     void load(const native_context &native, context &ctx, std::uintptr_t slot_entry) {
         if (const void *xmm = xmm_area(native); xmm != nullptr) {
@@ -183,6 +187,10 @@ namespace shng::detail::bp {
 
     void set_sp(native_context &native, std::uintptr_t sp) {
         set_reg(native, REG_ESP, sp);
+    }
+
+    auto get_sp(const native_context &native) -> std::uintptr_t {
+        return reg(native, REG_ESP);
     }
 #endif
 } // namespace shng::detail::bp

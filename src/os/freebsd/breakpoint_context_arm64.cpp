@@ -93,4 +93,8 @@ namespace shng::detail::bp {
     void set_sp(native_context &native, std::uintptr_t sp) {
         native.uc_mcontext.mc_gpregs.gp_sp = static_cast<__register_t>(sp);
     }
+
+    auto get_sp(const native_context &native) -> std::uintptr_t {
+        return static_cast<std::uintptr_t>(native.uc_mcontext.mc_gpregs.gp_sp);
+    }
 } // namespace shng::detail::bp

@@ -112,7 +112,9 @@ namespace shng::detail::bp {
     /// address up twice around reading the instruction there, since a hook is armed before
     /// its trap is written; a trap byte no armed hook owned at either look is passed on only
     /// if nothing changed in the registry or in the hook at that address meanwhile.
-    auto resolve(std::uintptr_t trap_address) -> resolution;
+    /// `trapped_sp` is the stack pointer of the context that took the trap; it tells one
+    /// signal frame of a thread from a nested one.
+    auto resolve(std::uintptr_t trap_address, std::uintptr_t trapped_sp) -> resolution;
 
 #ifndef SHNG_OS_WINDOWS
     /// The probe handler's work, on the thread that took the probe; `ip` is where the context
@@ -222,6 +224,9 @@ namespace shng::detail::bp {
 
     /// Sets the stack pointer `native` resumes with. Defined per OS and architecture.
     void set_sp(native_context &native, std::uintptr_t sp);
+
+    /// The stack pointer `native` was saved with. Defined per OS and architecture.
+    auto get_sp(const native_context &native) -> std::uintptr_t;
 
 #    ifndef SHNG_OS_WINDOWS
     /// Claims the probe signal for one settle() and installs the handler that calls

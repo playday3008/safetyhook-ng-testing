@@ -170,4 +170,12 @@ namespace shng::detail::bp {
         native.uc_mcontext.mc_esp = static_cast<__register_t>(sp);
 #endif
     }
+
+    auto get_sp(const native_context &native) -> std::uintptr_t {
+#ifdef SHNG_ARCH_X64
+        return static_cast<std::uintptr_t>(native.uc_mcontext.mc_rsp);
+#else
+        return static_cast<std::uintptr_t>(native.uc_mcontext.mc_esp);
+#endif
+    }
 } // namespace shng::detail::bp

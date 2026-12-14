@@ -219,6 +219,10 @@ namespace shng::detail::bp {
         native.uc_mcontext.mc_gpregs.gp_sp = static_cast<__register_t>(sp);
     }
 
+    auto get_sp(const native_context &native) -> std::uintptr_t {
+        return static_cast<std::uintptr_t>(native.uc_mcontext.mc_gpregs.gp_sp);
+    }
+
     void sync_live_registers(const ucontext_t &uc) {
         if (fp_valid(uc)) {
             shng_freebsd_rv64_load_fp(&uc.uc_mcontext.mc_fpregs.fp_x[0][0],

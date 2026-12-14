@@ -180,4 +180,8 @@ namespace shng::detail::bp {
     void set_sp(native_context &native, std::uintptr_t sp) {
         native.uc_mcontext.arm_sp = sp;
     }
+
+    auto get_sp(const native_context &native) -> std::uintptr_t {
+        return native.uc_mcontext.arm_sp;
+    }
 } // namespace shng::detail::bp
