@@ -11,7 +11,9 @@
 # into the guest at the absolute paths the build tree was configured with (CMAKE_HOME_DIRECTORY, so
 # /src for a container build), checks that the test executable loads there, and runs ctest --preset
 # <preset>-<config> in the guest's checkout. A diskless guest keeps both on a tmpfs mounted at the
-# checkout path, which holds one build tree at a time.
+# checkout path, which holds one build tree at a time. In the arm32 guests ctest leaves out the
+# hardware breakpoint cases that QEMU cannot run (rearm_cases below) and the [breakpoint]
+# aggregates; without ctest-args the script then runs the aggregates itself without those cases.
 # SHNG_TEST_REQUIRE_HARDWARE and SHNG_TEST_TIME_SCALE reach the tests when they are set.
 #
 # --ssh boots the guest if needed and opens a shell in it, or runs <command> there. --stop powers
@@ -886,6 +888,22 @@ out=$(guest "$(printf '%q --list-tests >/dev/null' "$build_dir/$test_exe")" 2>&1
 ((rc == 0)) ||
     die "$build_dir/$test_exe does not run in the $guest_name guest (status $rc):"$'\n'"$out"
 
+# QEMU does not implement AArch32 address-mismatch breakpoints, which the Linux ARM32 kernel uses
+# to re-arm a hardware breakpoint after a hit, so in the arm32 guests these cases miss every hit
+# after the first. ctest leaves them out, and the [breakpoint] aggregates that hold them, which then
+# run below without them.
+rearm_cases=()
+case $guest_name in
+    arm32-glibc | arm32-musl)
+        rearm_cases=(
+            "hardware breakpoint runs the callback without writing code"
+            "a hardware breakpoint hook on syscall or pthread_sigmask does not recurse"
+            "hardware trampoline_rsp = rsp at the entry returns to the caller"
+            "a hardware breakpoint callback that resumes at the target runs it once"
+        )
+        ;;
+esac
+
 ctest_cmd=$(printf 'cd %q && ' "$src_dir")
 envs=()
 for var in SHNG_TEST_REQUIRE_HARDWARE SHNG_TEST_TIME_SCALE; do
@@ -897,9 +915,53 @@ if [[ ${#envs[@]} -gt 0 ]]; then
     ctest_cmd+="env$(printf ' %q' "${envs[@]}") "
 fi
 ctest_cmd+=$(printf 'ctest --preset %q --output-on-failure' "$preset-$config")
+if [[ ${#rearm_cases[@]} -gt 0 ]]; then
+    names=
+    for name in "${rearm_cases[@]}"; do
+        # A pattern substitution has no backreference before bash 5.2.
+        # shellcheck disable=SC2001
+        names+=${names:+|}$(sed 's/[][\\^$.*+?()|]/\\&/g' <<<"$name")
+    done
+    # The shared test executable's cases carry its prefix.
+    ctest_cmd+=$(printf ' -E %q' "^((shared\\.)?($names)|breakpoint\\.hooks(\\.thumb)?)\$")
+fi
 if [[ $# -gt 0 ]]; then
     ctest_cmd+=$(printf ' %q' "$@")
 fi
 guest "$ctest_cmd" || rc=$?
 ((rc != 255)) || lost_guest
+
+if [[ ${#rearm_cases[@]} -gt 0 ]]; then
+    log "left out in the $guest_name guest, where QEMU does not re-arm a hardware breakpoint:"
+    for name in "${rearm_cases[@]}"; do
+        log "  $name"
+    done
+    if [[ $# -gt 0 ]]; then
+        log "the [breakpoint] aggregates run only without ctest arguments"
+        exit "$rc"
+    fi
+    # ctest's limit for the aggregates.
+    pattern='^ *set_tests_properties(\[=\[breakpoint\.hooks\]=\] .* TIMEOUT "\([0-9]*\)".*'
+    limit=$(sed -n "s/$pattern/\\1/p" "$host_build/tests/CTestTestfile.cmake" | head -n 1)
+    [[ -n $limit ]] ||
+        die "$host_build/tests/CTestTestfile.cmake has no TIMEOUT for breakpoint.hooks"
+    spec=("[breakpoint]")
+    for name in "${rearm_cases[@]}"; do
+        spec+=("~\"$name\"")
+    done
+    # The Thumb run sets what ctest sets for breakpoint.hooks.thumb. --durations names each case
+    # that ran.
+    for thumb in "" SHNG_TEST_BREAKPOINT_THUMB=1; do
+        log "running the [breakpoint] aggregate${thumb:+ with $thumb} without them"
+        argv=(env "${envs[@]}")
+        if [[ -n $thumb ]]; then
+            argv+=("$thumb")
+        fi
+        argv+=(timeout "$limit" "$build_dir/$test_exe" "${spec[@]}" --durations yes)
+        run_rc=0
+        guest "$(printf 'cd %q &&' "$build_dir/tests")$(printf ' %q' "${argv[@]}")" || run_rc=$?
+        ((run_rc != 255)) || lost_guest
+        ((rc != 0)) || rc=$run_rc
+    done
+fi
 exit "$rc"
