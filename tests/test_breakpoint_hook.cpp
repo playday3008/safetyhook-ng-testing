@@ -5341,12 +5341,14 @@ TEST_CASE("a foreign perf SIGTRAP reaches the previous handler past a hardware h
 
     // The application's own sigtrap watchpoint, on this thread only.
     alignas(8) static volatile int watched = 0;
-    const int fd = open_raw_breakpoint(0,
-                                       reinterpret_cast<std::uintptr_t>(&watched),
-                                       HW_BREAKPOINT_W,
-                                       HW_BREAKPOINT_LEN_4,
-                                       true,
-                                       0x1234);
+    const int fd         = open_raw_breakpoint(0,
+                                               reinterpret_cast<std::uintptr_t>(&watched),
+                                               HW_BREAKPOINT_RW,
+                                               HW_BREAKPOINT_LEN_4,
+                                               true,
+                                               0x1234);
+    const int open_errno = errno;
+    INFO("perf_event_open: " << std::strerror(open_errno));
     REQUIRE(fd >= 0);
     previous::watchpoint_fd.store(fd);
     const int before = previous::calls.load();
