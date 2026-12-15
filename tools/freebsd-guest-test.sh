@@ -9,10 +9,31 @@
 #
 # POSIX sh: the guests have no bash. Emulated guest CPU starvation makes the timing test case in
 # $slow fail rather than the code under test, so the emulated guests leave it out of every run,
-# and threads.freebsd runs without it; the amd64 guest runs it.
+# and threads.freebsd runs without it; the amd64 guest runs it. The same goes for the cases in
+# $own_entry and $own_trap, and breakpoint.hooks: they modify code another thread runs, which
+# multi-threaded TCG can keep running as a stale translation (QEMU issue #4669) and no TCG models
+# faithfully, so they run natively only.
 set -eu
 
 slow='signal_stop freezes more threads than the kernel queues signals for'
+own_entry="a return trap resumes from the thread's own entry, not the slot"
+own_trap="a hook's own trap in flight is retried and never passed on"
+# What ctest leaves out in the emulated guests (the shared test executable's cases carry its
+# prefix), and the [breakpoint] cases they run instead of breakpoint.hooks and
+# breakpoint.hooks.thumb.
+left_out="^threads\.freebsd\$|$slow|^breakpoint\.hooks(\.thumb)?\$"
+left_out="$left_out|^(shared\.)?($own_entry|$own_trap)\$"
+# <name> quoted for a Catch test spec, where a comma or a backslash is syntax even between quotes
+# and a quote ends the name.
+catch_name() {
+    printf '"%s"' "$(printf '%s' "$1" | sed 's/[\\,"]/\\&/g')"
+}
+breakpoint_cases="[breakpoint]~$(catch_name "$own_entry")~$(catch_name "$own_trap")"
+
+# Names the cases the emulated guests leave out.
+note_left_out() {
+    echo "left out under TCG: \"$slow\", \"$own_entry\", \"$own_trap\"" >&2
+}
 
 amd64() {
     status=0
@@ -38,11 +59,12 @@ aarch64() {
     tests=build/freebsd-arm64-clang/tests
     cmake --preset freebsd-arm64-clang || status=1
     cmake --build --preset freebsd-arm64-clang-debug || status=1
-    ctest --preset freebsd-arm64-clang-debug -E "^threads\.freebsd\$|$slow" || status=1
+    note_left_out
+    ctest --preset freebsd-arm64-clang-debug -E "$left_out" || status=1
     "$tests/Debug/safetyhook-ng.tests" "[threads]~\"$slow\"" || status=1
+    "$tests/Debug/safetyhook-ng.tests" "$breakpoint_cases" --durations yes || status=1
     cmake --build --preset freebsd-arm64-clang-release || status=1
-    ctest --preset freebsd-arm64-clang-release -R 'memory|threads' -E "^threads\.freebsd\$|$slow" ||
-        status=1
+    ctest --preset freebsd-arm64-clang-release -R 'memory|threads' -E "$left_out" || status=1
     "$tests/Release/safetyhook-ng.tests" "[threads]~\"$slow\"" || status=1
     return "$status"
 }
@@ -54,10 +76,11 @@ riscv64() {
     export SHNG_TEST_TIME_SCALE="${SHNG_TEST_TIME_SCALE:-4}"
     status=0
     tests=build/freebsd-rv64-clang/tests
-    ctest --preset freebsd-rv64-clang-debug -E "^threads\.freebsd\$|$slow" || status=1
+    note_left_out
+    ctest --preset freebsd-rv64-clang-debug -E "$left_out" || status=1
     (cd "$tests" && Debug/safetyhook-ng.tests "[threads]~\"$slow\"") || status=1
-    ctest --preset freebsd-rv64-clang-release -R 'memory|threads' -E "^threads\.freebsd\$|$slow" ||
-        status=1
+    (cd "$tests" && Debug/safetyhook-ng.tests "$breakpoint_cases" --durations yes) || status=1
+    ctest --preset freebsd-rv64-clang-release -R 'memory|threads' -E "$left_out" || status=1
     (cd "$tests" && Release/safetyhook-ng.tests "[threads]~\"$slow\"") || status=1
     return "$status"
 }
@@ -71,10 +94,16 @@ armv7() {
     check=$PWD/tools/check-completion.sh
     tests=build/freebsd-arm32-clang/tests
     status=0
-    ctest --preset freebsd-arm32-clang-debug -E "^threads\.freebsd\$|$slow" || status=1
+    note_left_out
+    ctest --preset freebsd-arm32-clang-debug -E "$left_out" || status=1
     (cd "$tests" && "$check" Debug/safetyhook-ng.tests "[threads]~\"$slow\"") || status=1
-    ctest --preset freebsd-arm32-clang-release -R 'memory|threads|^example\.' \
-        -E "^threads\.freebsd\$|$slow" || status=1
+    (cd "$tests" && "$check" Debug/safetyhook-ng.tests "$breakpoint_cases" --durations yes) ||
+        status=1
+    # The Thumb run sets what ctest sets for breakpoint.hooks.thumb.
+    (cd "$tests" && SHNG_TEST_BREAKPOINT_THUMB=1 "$check" Debug/safetyhook-ng.tests \
+        "$breakpoint_cases" --durations yes) || status=1
+    ctest --preset freebsd-arm32-clang-release -R 'memory|threads|^example\.' -E "$left_out" ||
+        status=1
     (cd "$tests" && "$check" Release/safetyhook-ng.tests "[threads]~\"$slow\"") || status=1
     return "$status"
 }

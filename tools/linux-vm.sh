@@ -11,9 +11,10 @@
 # into the guest at the absolute paths the build tree was configured with (CMAKE_HOME_DIRECTORY, so
 # /src for a container build), checks that the test executable loads there, and runs ctest --preset
 # <preset>-<config> in the guest's checkout. A diskless guest keeps both on a tmpfs mounted at the
-# checkout path, which holds one build tree at a time. In the arm32 guests ctest leaves out the
-# hardware breakpoint cases that QEMU cannot run (rearm_cases below) and the [breakpoint]
-# aggregates; without ctest-args the script then runs the aggregates itself without those cases.
+# checkout path, which holds one build tree at a time. ctest leaves out the cross-thread code
+# modification cases that TCG does not model (tcg_cases below), in the arm32 guests also the
+# hardware breakpoint cases that QEMU cannot run (rearm_cases), and the [breakpoint] aggregates;
+# without ctest-args the script then runs the aggregates itself without those cases.
 # SHNG_TEST_REQUIRE_HARDWARE and SHNG_TEST_TIME_SCALE reach the tests when they are set.
 #
 # --ssh boots the guest if needed and opens a shell in it, or runs <command> there. --stop powers
@@ -888,10 +889,16 @@ out=$(guest "$(printf '%q --list-tests >/dev/null' "$build_dir/$test_exe")" 2>&1
 ((rc == 0)) ||
     die "$build_dir/$test_exe does not run in the $guest_name guest (status $rc):"$'\n'"$out"
 
+# Every guest runs under TCG. Multi-threaded TCG can keep running a stale translation of code
+# another vCPU rewrote (QEMU issue #4669), and no TCG models cross-thread code modification
+# faithfully, so these cases run natively only.
+tcg_cases=(
+    "a return trap resumes from the thread's own entry, not the slot"
+    "a hook's own trap in flight is retried and never passed on"
+)
 # QEMU does not implement AArch32 address-mismatch breakpoints, which the Linux ARM32 kernel uses
 # to re-arm a hardware breakpoint after a hit, so in the arm32 guests these cases miss every hit
-# after the first. ctest leaves them out, and the [breakpoint] aggregates that hold them, which then
-# run below without them.
+# after the first.
 rearm_cases=()
 case $guest_name in
     arm32-glibc | arm32-musl)
@@ -903,6 +910,9 @@ case $guest_name in
         )
         ;;
 esac
+# ctest leaves out both kinds, and the [breakpoint] aggregates that hold them, which then run below
+# without them.
+left_out=("${tcg_cases[@]}" "${rearm_cases[@]}")
 
 ctest_cmd=$(printf 'cd %q && ' "$src_dir")
 envs=()
@@ -915,53 +925,62 @@ if [[ ${#envs[@]} -gt 0 ]]; then
     ctest_cmd+="env$(printf ' %q' "${envs[@]}") "
 fi
 ctest_cmd+=$(printf 'ctest --preset %q --output-on-failure' "$preset-$config")
-if [[ ${#rearm_cases[@]} -gt 0 ]]; then
-    names=
-    for name in "${rearm_cases[@]}"; do
-        # A pattern substitution has no backreference before bash 5.2.
-        # shellcheck disable=SC2001
-        names+=${names:+|}$(sed 's/[][\\^$.*+?()|]/\\&/g' <<<"$name")
-    done
-    # The shared test executable's cases carry its prefix.
-    ctest_cmd+=$(printf ' -E %q' "^((shared\\.)?($names)|breakpoint\\.hooks(\\.thumb)?)\$")
-fi
+names=
+for name in "${left_out[@]}"; do
+    # A pattern substitution has no backreference before bash 5.2.
+    # shellcheck disable=SC2001
+    names+=${names:+|}$(sed 's/[][\\^$.*+?()|]/\\&/g' <<<"$name")
+done
+# The shared test executable's cases carry its prefix.
+ctest_cmd+=$(printf ' -E %q' "^((shared\\.)?($names)|breakpoint\\.hooks(\\.thumb)?)\$")
 if [[ $# -gt 0 ]]; then
     ctest_cmd+=$(printf ' %q' "$@")
 fi
 guest "$ctest_cmd" || rc=$?
 ((rc != 255)) || lost_guest
 
+log "left out in the $guest_name guest, where TCG does not model cross-thread code modification:"
+for name in "${tcg_cases[@]}"; do
+    log "  $name"
+done
 if [[ ${#rearm_cases[@]} -gt 0 ]]; then
     log "left out in the $guest_name guest, where QEMU does not re-arm a hardware breakpoint:"
     for name in "${rearm_cases[@]}"; do
         log "  $name"
     done
-    if [[ $# -gt 0 ]]; then
-        log "the [breakpoint] aggregates run only without ctest arguments"
-        exit "$rc"
-    fi
-    # ctest's limit for the aggregates.
-    pattern='^ *set_tests_properties(\[=\[breakpoint\.hooks\]=\] .* TIMEOUT "\([0-9]*\)".*'
-    limit=$(sed -n "s/$pattern/\\1/p" "$host_build/tests/CTestTestfile.cmake" | head -n 1)
-    [[ -n $limit ]] ||
-        die "$host_build/tests/CTestTestfile.cmake has no TIMEOUT for breakpoint.hooks"
-    spec=("[breakpoint]")
-    for name in "${rearm_cases[@]}"; do
-        spec+=("~\"$name\"")
-    done
-    # The Thumb run sets what ctest sets for breakpoint.hooks.thumb. --durations names each case
-    # that ran.
-    for thumb in "" SHNG_TEST_BREAKPOINT_THUMB=1; do
-        log "running the [breakpoint] aggregate${thumb:+ with $thumb} without them"
-        argv=(env "${envs[@]}")
-        if [[ -n $thumb ]]; then
-            argv+=("$thumb")
-        fi
-        argv+=(timeout "$limit" "$build_dir/$test_exe" "${spec[@]}" --durations yes)
-        run_rc=0
-        guest "$(printf 'cd %q &&' "$build_dir/tests")$(printf ' %q' "${argv[@]}")" || run_rc=$?
-        ((run_rc != 255)) || lost_guest
-        ((rc != 0)) || rc=$run_rc
-    done
 fi
+if [[ $# -gt 0 ]]; then
+    log "the [breakpoint] aggregates run only without ctest arguments"
+    exit "$rc"
+fi
+# ctest's limit for the aggregates.
+pattern='^ *set_tests_properties(\[=\[breakpoint\.hooks\]=\] .* TIMEOUT "\([0-9]*\)".*'
+limit=$(sed -n "s/$pattern/\\1/p" "$host_build/tests/CTestTestfile.cmake" | head -n 1)
+[[ -n $limit ]] ||
+    die "$host_build/tests/CTestTestfile.cmake has no TIMEOUT for breakpoint.hooks"
+spec=("[breakpoint]")
+for name in "${left_out[@]}"; do
+    # In a Catch test spec a comma or a backslash is syntax even between quotes, and a quote ends
+    # the name.
+    # shellcheck disable=SC2001
+    spec+=("~\"$(sed 's/[\\,"]/\\&/g' <<<"$name")\"")
+done
+# The Thumb run, where the build has breakpoint.hooks.thumb, sets what ctest sets for it.
+thumbs=("")
+if grep -q '\[=\[breakpoint\.hooks\.thumb\]=\]' "$host_build/tests/CTestTestfile.cmake"; then
+    thumbs+=(SHNG_TEST_BREAKPOINT_THUMB=1)
+fi
+# --durations names each case that ran.
+for thumb in "${thumbs[@]}"; do
+    log "running the [breakpoint] aggregate${thumb:+ with $thumb} without them"
+    argv=(env "${envs[@]}")
+    if [[ -n $thumb ]]; then
+        argv+=("$thumb")
+    fi
+    argv+=(timeout "$limit" "$build_dir/$test_exe" "${spec[@]}" --durations yes)
+    run_rc=0
+    guest "$(printf 'cd %q &&' "$build_dir/tests")$(printf ' %q' "${argv[@]}")" || run_rc=$?
+    ((run_rc != 255)) || lost_guest
+    ((rc != 0)) || rc=$run_rc
+done
 exit "$rc"
