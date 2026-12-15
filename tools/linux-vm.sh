@@ -890,8 +890,8 @@ out=$(guest "$(printf '%q --list-tests >/dev/null' "$build_dir/$test_exe")" 2>&1
     die "$build_dir/$test_exe does not run in the $guest_name guest (status $rc):"$'\n'"$out"
 
 # Every guest runs under TCG. Multi-threaded TCG can keep running a stale translation of code
-# another vCPU rewrote (QEMU issue #4669), and no TCG models cross-thread code modification
-# faithfully, so these cases run natively only.
+# another vCPU rewrote (likely QEMU issue #4669), and no TCG models cross-thread code modification
+# faithfully, so the guests leave these cases out.
 tcg_cases=(
     "a return trap resumes from the thread's own entry, not the slot"
     "a hook's own trap in flight is retried and never passed on"

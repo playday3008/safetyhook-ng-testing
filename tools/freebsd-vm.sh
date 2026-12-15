@@ -9,6 +9,9 @@
 # image, which provisions itself on first boot. The aarch64 VM runs under TCG, so its tests get
 # SHNG_TEST_TIME_SCALE, 4 unless set non-empty.
 #
+# The TCG runs here (aarch64, riscv64, armv7) are plain ctest, without the exclusions of
+# tools/freebsd-guest-test.sh, the CI script.
+#
 # riscv64 has no cloud-init image, and building in a TCG guest would take hours. The script
 # provisions the guest once over its serial console, cross-builds on the host with the
 # freebsd-rv64 toolchain file against a sysroot taken from the release's base.txz, syncs the

@@ -9,10 +9,10 @@
 #
 # POSIX sh: the guests have no bash. Emulated guest CPU starvation makes the timing test case in
 # $slow fail rather than the code under test, so the emulated guests leave it out of every run,
-# and threads.freebsd runs without it; the amd64 guest runs it. The same goes for the cases in
-# $own_entry and $own_trap, and breakpoint.hooks: they modify code another thread runs, which
-# multi-threaded TCG can keep running as a stale translation (QEMU issue #4669) and no TCG models
-# faithfully, so they run natively only.
+# and threads.freebsd runs without it; the amd64 guest runs it. The emulated guests also leave out
+# the cases in $own_entry and $own_trap, and run the [breakpoint] cases without them in place of
+# breakpoint.hooks: they modify code another thread runs, which multi-threaded TCG can keep running
+# as a stale translation (likely QEMU issue #4669) and no TCG models faithfully.
 set -eu
 
 slow='signal_stop freezes more threads than the kernel queues signals for'
