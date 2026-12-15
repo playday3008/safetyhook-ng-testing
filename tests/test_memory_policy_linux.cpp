@@ -496,6 +496,12 @@ TEST_CASE("maps falls back to thread-self only when self cannot be opened or rea
 namespace {
     constexpr int k_prot_bti = 0x10;
 
+    // `bti c` accepts the indirect call the test makes; a guarded page raises SIGILL without it.
+    constexpr std::array<std::uint8_t, 8> k_bti_ret {
+        0x5F, 0x24, 0x03, 0xD5, 0xC0, 0x03, 0x5F, 0xD6};
+    constexpr std::array<std::uint8_t, 12> k_bti_nop_ret {
+        0x5F, 0x24, 0x03, 0xD5, 0x1F, 0x20, 0x03, 0xD5, 0xC0, 0x03, 0x5F, 0xD6};
+
     /// Whether the VmFlags of the mapping holding `a` list `bt`, read independently of the
     /// library's parser.
     auto smaps_bt(std::uintptr_t a) -> bool {
@@ -522,7 +528,7 @@ namespace {
 TEMPLATE_TEST_CASE("protect, restore and write keep the BTI guard of a code page",
                    "[memory]",
                    SHNG_TEST_MEMORY_POLICIES) {
-    auto code = shng::test::make_code(k_ret);
+    auto code = shng::test::make_code(k_bti_ret);
     REQUIRE(code.address() != 0);
     if (::mprotect(reinterpret_cast<void *>(code.address()),
                    page(),
@@ -533,7 +539,10 @@ TEMPLATE_TEST_CASE("protect, restore and write keep the BTI guard of a code page
         FAIL("PROT_BTI is set, but /proc/self/smaps lists no bt flag for the page");
     }
 
-    REQUIRE(TestType::write(code.address(), k_nop_ret).has_value());
+    REQUIRE(TestType::write(code.address(), k_bti_nop_ret).has_value());
+    REQUIRE(std::memcmp(reinterpret_cast<const void *>(code.address()),
+                        k_bti_nop_ret.data(),
+                        k_bti_nop_ret.size()) == 0);
     CHECK(smaps_bt(code.address()));
     CHECK(prot_at(code.address()) == rx);
 
