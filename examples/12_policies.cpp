@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include <optional>
 #include <print>
 #include <span>
 #include <type_traits>
@@ -95,13 +96,20 @@ namespace {
         return true;
     }
 
-    /// Hooks add with pack `Pack` and checks the hook.
+    /// Hooks add with pack `Pack` and checks the hook. If creation fails with `skip_on`, the pack
+    /// cannot work in this environment: that prints `why` and counts as a pass.
     template<shng::policy_pack Pack>
-    auto check_pack(const char *name) -> bool {
+    auto check_pack(const char               *name,
+                    std::optional<shng::errc> skip_on = std::nullopt,
+                    const char               *why     = "") -> bool {
         using hook_t = shng::inline_hook<int(int, int), Pack>;
         auto &hook   = route<hook_t>::hook;
 
         auto created = hook_t::create(&add, &route<hook_t>::times_ten);
+        if (!created && created.error().code == skip_on) {
+            std::println("{}: skipped, {}", name, why);
+            return true;
+        }
         if (!created) {
             print_error(name, created.error());
             return false;
@@ -200,9 +208,15 @@ namespace {
 #ifdef SHNG_OS_LINUX
         // The same mprotect as an inline system call, invisible to an interposed libc mprotect.
         ok = check_pack<memory_pack<mem::linux_raw_syscall>>("linux_raw_syscall") && ok;
-        // Writes through /proc/self/mem, which ignores page protection, so the code page is
-        // never made writable.
-        ok = check_pack<memory_pack<mem::linux_proc_self_mem>>("linux_proc_self_mem") && ok;
+        // Writes through /proc/self/mem, which most kernels let ignore page protection, so the
+        // code page is never made writable. A kernel built with CONFIG_PROC_MEM_FORCE_PTRACE or
+        // CONFIG_PROC_MEM_NO_FORCE refuses that write to a page without write permission, and
+        // the policy reports errc::not_supported rather than make the page writable.
+        ok = check_pack<memory_pack<mem::linux_proc_self_mem>>(
+                 "linux_proc_self_mem",
+                 shng::errc::not_supported,
+                 "this kernel refuses forced writes through /proc/self/mem") &&
+             ok;
 #elifdef SHNG_OS_FREEBSD
         ok = check_pack<memory_pack<mem::freebsd_raw_syscall>>("freebsd_raw_syscall") && ok;
         // /proc/curproc/mem exists only when procfs is mounted, which FreeBSD does not do by

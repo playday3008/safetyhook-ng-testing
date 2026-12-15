@@ -93,4 +93,13 @@ namespace shng::detail::maps {
     /// mapping reads unguarded.
     auto bti_guard(std::uintptr_t address, const sources &from = k_smaps)
         -> std::expected<guard_run, error>;
+
+    /// Whether the mapping that contains `address` is private memory the kernel copies on
+    /// write: `p` in its permissions and none of the `io`, `pf` or `ht` VmFlags (VM_IO,
+    /// VM_PFNMAP, VM_HUGETLB) in the smaps file `from`. A forced write (FOLL_FORCE) to a page
+    /// without write permission can reach only such a mapping. False for an address in no
+    /// mapping, or where smaps lists no VmFlags; fails with errc::failed_to_query if the smaps
+    /// file cannot be opened or read. Streams the file as find() does.
+    auto private_memory(std::uintptr_t address, const sources &from = k_smaps)
+        -> std::expected<bool, error>;
 } // namespace shng::detail::maps

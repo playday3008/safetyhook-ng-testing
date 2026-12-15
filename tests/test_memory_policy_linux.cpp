@@ -11,9 +11,11 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <span>
 #include <string>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
@@ -26,6 +28,7 @@
 
 #include "os/linux/maps.hpp"
 #include "support/code_buffer.hpp"
+#include "support/proc_mem.hpp"
 
 #if defined(SHNG_OS_LINUX)
 
@@ -69,6 +72,33 @@ namespace {
         REQUIRE(r.has_value());
         REQUIRE_FALSE(r->free);
         return r->prot;
+    }
+
+    /// Whether a write of `Policy` over read-execute code fails by contract here: the
+    /// linux_proc_self_mem write on a kernel that refuses forced writes through /proc/self/mem.
+    template<class Policy>
+    auto refuses_rx_write() -> bool {
+        return std::is_same_v<Policy, shng::memory::linux_proc_self_mem> &&
+               !shng::test::kernel_forces_proc_mem_writes();
+    }
+
+    /// Asserts the refusal on the read-execute code at `at`, which holds `old`: after prepare(),
+    /// a linux_proc_self_mem write over it fails with errc::not_supported and EIO, and the bytes,
+    /// the protection and what the code runs stay as they were.
+    void check_refused_write(std::uintptr_t at, std::span<const std::uint8_t> old) {
+        shng::memory::linux_proc_self_mem::prepare();
+        std::vector<std::uint8_t> other(old.begin(), old.end());
+        for (auto &b : other) {
+            b = static_cast<std::uint8_t>(~b);
+        }
+        const auto r = shng::memory::linux_proc_self_mem::write(at, other);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().code == shng::errc::not_supported);
+        CHECK(r.error().os_code == EIO);
+        CHECK(r.error().address == at);
+        REQUIRE(std::memcmp(reinterpret_cast<const void *>(at), old.data(), old.size()) == 0);
+        CHECK(prot_at(at) == rx);
+        reinterpret_cast<void (*)()>(at)();
     }
 
     auto read_proc_maps() -> std::string {
@@ -150,15 +180,18 @@ namespace {
         std::filesystem::path path_;
     };
 
-    /// One /proc/<pid>/smaps entry for [start, end) with the given VmFlags.
-    auto smaps_entry(std::uintptr_t start, std::uintptr_t end, const std::string &flags)
-        -> std::string {
+    /// One /proc/<pid>/smaps entry for [start, end) with the given VmFlags and permissions.
+    auto smaps_entry(std::uintptr_t     start,
+                     std::uintptr_t     end,
+                     const std::string &flags,
+                     const char        *perms = "r-xp") -> std::string {
         char head[64];
         std::snprintf(head,
                       sizeof head,
-                      "%llx-%llx r-xp 00000000 08:01 42",
+                      "%llx-%llx %s 00000000 08:01 42",
                       static_cast<unsigned long long>(start),
-                      static_cast<unsigned long long>(end));
+                      static_cast<unsigned long long>(end),
+                      perms);
         return std::string {head} + " /lib/libfake.so\n" +
                "Size:                  4 kB\n"
                "KernelPageSize:        4 kB\n"
@@ -177,6 +210,10 @@ TEMPLATE_TEST_CASE("memory policy writes RX code and restores protection",
     REQUIRE(code.address() != 0);
     REQUIRE(TestType::protect(code.address(), page(), rx).has_value());
     REQUIRE(prot_at(code.address()) == rx);
+    if (refuses_rx_write<TestType>()) {
+        check_refused_write(code.address(), k_ret);
+        return;
+    }
 
     REQUIRE(TestType::write(code.address(), k_nop_ret).has_value());
 
@@ -258,6 +295,14 @@ TEST_CASE("proc_self_mem writes without changing protection", "[memory]") {
     auto before = shng::detail::maps::find(code.address());
     REQUIRE(before.has_value());
     REQUIRE(before->prot == rx);
+    if (!shng::test::kernel_forces_proc_mem_writes()) {
+        check_refused_write(code.address(), k_ret);
+        const auto after = shng::detail::maps::find(code.address());
+        REQUIRE(after.has_value());
+        CHECK(after->base == before->base);
+        CHECK(after->size == before->size);
+        return;
+    }
 
     REQUIRE(shng::memory::linux_proc_self_mem::write(code.address(), k_nop_ret).has_value());
 
@@ -270,6 +315,69 @@ TEST_CASE("proc_self_mem writes without changing protection", "[memory]") {
                         k_nop_ret.data(),
                         k_nop_ret.size()) == 0);
     code.as<void()>()();
+}
+
+TEST_CASE("proc_self_mem refuses a read-only page only where the kernel forbids forced writes",
+          "[memory]") {
+    using shng::memory::linux_proc_self_mem;
+    linux_proc_self_mem::prepare();
+    const bool forces = shng::test::kernel_forces_proc_mem_writes();
+    CAPTURE(forces);
+    constexpr std::array<std::uint8_t, 4> k_bytes {0x11, 0x22, 0x33, 0x44};
+    constexpr std::array<std::uint8_t, 4> k_zero {};
+
+    SECTION("read-only page") {
+        auto mem = shng::os::allocate(page(), access::read);
+        REQUIRE(mem.has_value());
+        const auto r = linux_proc_self_mem::write(*mem, k_bytes);
+        if (forces) {
+            REQUIRE(r.has_value());
+            CHECK(std::memcmp(reinterpret_cast<const void *>(*mem),
+                              k_bytes.data(),
+                              k_bytes.size()) == 0);
+        } else {
+            REQUIRE_FALSE(r.has_value());
+            CHECK(r.error().code == shng::errc::not_supported);
+            CHECK(r.error().os_code == EIO);
+            CHECK(r.error().address == *mem);
+            CHECK(std::memcmp(reinterpret_cast<const void *>(*mem), k_zero.data(), k_zero.size()) ==
+                  0);
+        }
+        CHECK(prot_at(*mem) == access::read);
+        shng::os::free(*mem, page());
+    }
+    SECTION("writable page") {
+        auto mem = shng::os::allocate(page(), rw);
+        REQUIRE(mem.has_value());
+        REQUIRE(linux_proc_self_mem::write(*mem, k_bytes).has_value());
+        CHECK(std::memcmp(reinterpret_cast<const void *>(*mem), k_bytes.data(), k_bytes.size()) ==
+              0);
+        CHECK(prot_at(*mem) == rw);
+        shng::os::free(*mem, page());
+    }
+    SECTION("read-only shared page") {
+        // A shared mapping is never copied on write, so no kernel forces a write to it.
+        void *m = ::mmap(nullptr, page(), PROT_READ, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        REQUIRE(m != MAP_FAILED);
+        const auto at = reinterpret_cast<std::uintptr_t>(m);
+        const auto r  = linux_proc_self_mem::write(at, k_bytes);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().code == shng::errc::failed_to_write);
+        CHECK(r.error().os_code == EIO);
+        CHECK(r.error().address == at);
+        CHECK(std::memcmp(m, k_zero.data(), k_zero.size()) == 0);
+        ::munmap(m, page());
+    }
+    SECTION("unmapped page") {
+        auto mem = shng::os::allocate(page(), rw);
+        REQUIRE(mem.has_value());
+        shng::os::free(*mem, page());
+        const auto r = linux_proc_self_mem::write(*mem, k_bytes);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().code == shng::errc::failed_to_write);
+        CHECK(r.error().os_code == EIO);
+        CHECK(r.error().address == *mem);
+    }
 }
 
 TEST_CASE("maps parser handles more than 4 KiB of maps", "[memory][os]") {
@@ -399,6 +507,10 @@ TEMPLATE_TEST_CASE("prepare then protect and write succeed",
     REQUIRE(code.address() != 0);
     auto token = TestType::protect(code.address(), page(), rx);
     REQUIRE(token.has_value());
+    if (refuses_rx_write<TestType>()) {
+        check_refused_write(code.address(), k_ret);
+        return;
+    }
 
     REQUIRE(TestType::write(code.address(), k_nop_ret).has_value());
     REQUIRE(std::memcmp(reinterpret_cast<const void *>(code.address()),
@@ -472,6 +584,45 @@ TEST_CASE("smaps parser finds the BTI guard and where it changes", "[memory][os]
     CHECK(missing->end == max);
 }
 
+TEST_CASE("smaps parser tells private memory from shared, I/O, PFN-map and hugetlb mappings",
+          "[memory][os]") {
+    using shng::detail::maps::private_memory;
+    std::string text = smaps_entry(0x1000, 0x2000, " rd ex mr mw me", "r-xp");
+    // A header line longer than the parser's 4 KiB buffer, so an entry spans two reads.
+    text.insert(text.find('\n'), std::string(5000, 'x'));
+    text += smaps_entry(0x2000, 0x3000, " rd mr mw me sh", "r--s");
+    text += smaps_entry(0x3000, 0x4000, " rd mr io pf", "r--p");
+    text += smaps_entry(0x4000, 0x5000, " rd mr pf", "r--p");
+    text += smaps_entry(0x5000, 0x6000, " rd mr ht", "r--p");
+    text += smaps_entry(0x6000, 0x7000, " rd mr hti iox", "r--p");
+    const temp_file                   file {text};
+    const shng::detail::maps::sources from {.self = file.c_str(), .thread = nullptr};
+
+    const auto at = [&](std::uintptr_t a) -> bool {
+        const auto r = private_memory(a, from);
+        REQUIRE(r.has_value());
+        return *r;
+    };
+    CHECK(at(0x1800));
+    CHECK_FALSE(at(0x2000));
+    CHECK_FALSE(at(0x3000));
+    CHECK_FALSE(at(0x4fff));
+    CHECK_FALSE(at(0x5000));
+    // Only whole tokens count.
+    CHECK(at(0x6000));
+    // Outside every mapping.
+    CHECK_FALSE(at(0x800));
+    CHECK_FALSE(at(0x7000));
+
+    // A kernel without smaps (CONFIG_PROC_PAGE_MONITOR=n) cannot tell, which is an error.
+    const auto missing = private_memory(0x1800,
+                                        shng::detail::maps::sources {.self   = "/nonexistent/smaps",
+                                                                     .thread = nullptr});
+    REQUIRE_FALSE(missing.has_value());
+    CHECK(missing.error().code == shng::errc::failed_to_query);
+    CHECK(missing.error().os_code == ENOENT);
+}
+
 TEST_CASE("maps falls back to thread-self only when self cannot be opened or reads empty",
           "[memory][os]") {
     using shng::detail::maps::find;
@@ -539,10 +690,14 @@ TEMPLATE_TEST_CASE("protect, restore and write keep the BTI guard of a code page
         FAIL("PROT_BTI is set, but /proc/self/smaps lists no bt flag for the page");
     }
 
-    REQUIRE(TestType::write(code.address(), k_bti_nop_ret).has_value());
-    REQUIRE(std::memcmp(reinterpret_cast<const void *>(code.address()),
-                        k_bti_nop_ret.data(),
-                        k_bti_nop_ret.size()) == 0);
+    if (refuses_rx_write<TestType>()) {
+        check_refused_write(code.address(), k_bti_ret);
+    } else {
+        REQUIRE(TestType::write(code.address(), k_bti_nop_ret).has_value());
+        REQUIRE(std::memcmp(reinterpret_cast<const void *>(code.address()),
+                            k_bti_nop_ret.data(),
+                            k_bti_nop_ret.size()) == 0);
+    }
     CHECK(smaps_bt(code.address()));
     CHECK(prot_at(code.address()) == rx);
 

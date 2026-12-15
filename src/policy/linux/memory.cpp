@@ -1,7 +1,9 @@
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 
 #include <array>
+#include <atomic>
 #include <expected>
 #include <span>
 #include <sys/mman.h>
@@ -180,6 +182,39 @@ namespace shng::memory {
             "/proc/self/mem",
         };
         constinit shng::detail::mem_fd::cache g_mem;
+
+        /// Whether a write through the memory file may ignore page protection (FOLL_FORCE).
+        /// CONFIG_PROC_MEM_FORCE_PTRACE and CONFIG_PROC_MEM_NO_FORCE refuse it with EIO.
+        enum class mem_force : std::uint8_t { unknown, allowed, refused };
+        constinit std::atomic<mem_force> g_force {mem_force::unknown};
+
+        /// Writes one byte through `fd` to a private read-only page of its own, once per
+        /// process. A probe that fails for another reason leaves the answer unknown, and the
+        /// next call probes again.
+        auto forced_writes(int fd) -> mem_force {
+            const auto known = g_force.load(std::memory_order_relaxed);
+            if (known != mem_force::unknown) {
+                return known;
+            }
+            const std::size_t page  = os::info().page_size;
+            const auto        probe = os::allocate(page, os::access::read);
+            if (!probe) {
+                return mem_force::unknown;
+            }
+            constexpr std::array<std::uint8_t, 1> k_zero {};
+            const auto written = shng::detail::mem_fd::write(fd, *probe, k_zero);
+            os::free(*probe, page);
+            auto found = mem_force::unknown;
+            if (written) {
+                found = mem_force::allowed;
+            } else if (written.error().os_code == EIO) {
+                found = mem_force::refused;
+            }
+            if (found != mem_force::unknown) {
+                g_force.store(found, std::memory_order_relaxed);
+            }
+            return found;
+        }
     } // namespace
 
     void linux_raw_syscall::prepare() {
@@ -188,7 +223,9 @@ namespace shng::memory {
 
     void linux_proc_self_mem::prepare() {
         static_cast<void>(os::info());
-        [[maybe_unused]] const auto warmed = g_mem.get(k_mem_paths);
+        if (const auto fd = g_mem.get(k_mem_paths)) {
+            static_cast<void>(forced_writes(*fd));
+        }
     }
 
     auto linux_raw_syscall::protect(std::uintptr_t address, std::size_t size, os::access prot)
@@ -223,6 +260,20 @@ namespace shng::memory {
         if (!fd) {
             return std::unexpected(fd.error());
         }
-        return shng::detail::mem_fd::write(*fd, address, bytes);
+        auto written = shng::detail::mem_fd::write(*fd, address, bytes);
+        // Only prepare() probes, as write() may run while threads are frozen.
+        if (!written && written.error().os_code == EIO &&
+            g_force.load(std::memory_order_relaxed) == mem_force::refused) {
+            // Every kernel refuses an unmapped page, and a page no forced write reaches, with
+            // EIO too.
+            const auto at        = written.error().address;
+            const auto region    = os::query(at);
+            const auto cow_space = shng::detail::maps::private_memory(at);
+            if (region && !region->free && !os::has(region->prot, os::access::write) && cow_space &&
+                *cow_space) {
+                return make_error(errc::not_supported, at, EIO);
+            }
+        }
+        return written;
     }
 } // namespace shng::memory

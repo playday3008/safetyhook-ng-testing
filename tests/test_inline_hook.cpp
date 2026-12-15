@@ -1,3 +1,4 @@
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -30,6 +31,9 @@
 #include "support/code_buffer.hpp"
 #include "support/counting_threads.hpp"
 #include "support/describe.hpp"
+#ifdef SHNG_OS_LINUX
+#    include "support/proc_mem.hpp"
+#endif
 #include "support/sample_code.hpp"
 
 #if defined(_MSC_VER)
@@ -578,7 +582,23 @@ namespace {
         using hook_t = inline_hook<int(), Policies>;
         auto code    = test::make_code(bytes);
         REQUIRE(code.address() != 0);
-        CAPTURE(guard_bti(code));
+        const bool guarded = guard_bti(code);
+        CAPTURE(guarded);
+#    ifdef SHNG_OS_LINUX
+        // Writes through /proc/self/mem to the read-execute page fail where the kernel refuses
+        // forced writes, and the hook is not created.
+        if (std::is_same_v<typename Policies::memory, memory::linux_proc_self_mem> && guarded &&
+            !test::kernel_forces_proc_mem_writes()) {
+            auto h = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100);
+            REQUIRE_FALSE(h.has_value());
+            CHECK(h.error().code == errc::not_supported);
+            CHECK(h.error().os_code == EIO);
+            CHECK(bytes_at(code.address(), bytes.size()) == to_vector(bytes));
+            int (*volatile fn)() = code.as<int()>();
+            CHECK(fn() == 43);
+            return;
+        }
+#    endif
         auto h = hook_t::create(code.as<int()>(), &slot<hook_t>::plus_100);
         REQUIRE(h.has_value());
         slot<hook_t>::hook = std::move(*h);

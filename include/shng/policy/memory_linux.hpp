@@ -34,12 +34,22 @@ namespace shng::memory {
     };
 
     /// Protects through posix_mprotect, but writes with `pwrite` on `/proc/thread-self/mem`
-    /// (`/proc/self/mem` on kernels without it), which ignores page protection, so a write never
-    /// changes it. The descriptor is opened on first use, kept for the life of the process, and
-    /// reopened after fork().
+    /// (`/proc/self/mem` on kernels without it), so a write never changes page protection. The
+    /// descriptor is opened on first use, kept for the life of the process, and reopened after
+    /// fork().
+    ///
+    /// Such a write ignores page protection only where the kernel forces it, and only on private
+    /// memory it can copy on write, which is where code lives. A kernel built with
+    /// CONFIG_PROC_MEM_FORCE_PTRACE or CONFIG_PROC_MEM_NO_FORCE, or booted with
+    /// `proc_mem.force_override=ptrace` or `proc_mem.force_override=never`, refuses a process's
+    /// write through this file to its own pages without write permission, code among them. On
+    /// such a kernel, write() to those pages fails with errc::not_supported, and writes to
+    /// writable pages still work. The policy never changes protection to get around the
+    /// refusal; pick another memory policy to patch code there.
     struct linux_proc_self_mem {
         /// Like posix_mprotect::prepare, and also opens the `/proc/self/mem` descriptor, or
-        /// reopens it in a forked child. A failure to open is reported by the next write().
+        /// reopens it in a forked child, and, once per process, checks whether the kernel forces
+        /// writes through it. A failure to open is reported by the next write().
         SHNG_API static void prepare();
         /// Forwards to posix_mprotect::protect.
         SHNG_API static auto protect(std::uintptr_t address, std::size_t size, os::access prot)
@@ -47,6 +57,14 @@ namespace shng::memory {
         /// Forwards to posix_mprotect::restore.
         SHNG_API static void restore(const restore_token &token);
         /// Writes `bytes` through `/proc/self/mem`, then flushes the instruction cache.
+        ///
+        /// Once prepare() has found that the kernel refuses forced writes, reaching a page that
+        /// lacks write permission in a private mapping, other than an I/O, PFN-map or hugetlb
+        /// one, fails with errc::not_supported, os_code EIO and the address of the first byte
+        /// not written. Every other failure is errc::failed_to_write with the errno at that
+        /// address: an unmapped page, a shared or I/O, PFN-map or hugetlb mapping without write
+        /// permission, which no kernel writes through this file, and any failure before prepare()
+        /// has run in the process, or where /proc/self/smaps cannot be read.
         SHNG_API static auto write(std::uintptr_t address, std::span<const std::uint8_t> bytes)
             -> std::expected<void, error>;
     };

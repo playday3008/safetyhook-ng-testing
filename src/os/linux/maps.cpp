@@ -122,8 +122,18 @@ namespace shng::detail::maps {
         struct smaps_entry {
             std::uintptr_t start {};
             std::uintptr_t end {};
-            bool           guarded {};
+            /// `s` in the permissions.
+            bool shared {};
+            /// `bt` in the VmFlags.
+            bool guarded {};
+            /// `io`, `pf` or `ht` in the VmFlags.
+            bool special {};
         };
+
+        constexpr auto token(char a, char b) -> std::uint32_t {
+            return (std::uint32_t {static_cast<unsigned char>(a)} << 8) |
+                   static_cast<unsigned char>(b);
+        }
 
         /// Calls `fn(const smaps_entry &)` for each entry of the smaps file `fd` until it
         /// returns false, and returns how many entries it was called for. An entry is reported
@@ -132,11 +142,12 @@ namespace shng::detail::maps {
         // One byte-wise state machine; the states share the token and key cursors.
         // NOLINTNEXTLINE(readability-function-cognitive-complexity)
         auto scan_smaps(int fd, const Fn &fn) -> std::expected<std::size_t, error> {
-            enum class field : std::uint8_t { line, start, end, key, flags, skip };
+            enum class field : std::uint8_t { line, start, end, perms, key, flags, skip };
             constexpr std::array<char, 8> k_key {'V', 'm', 'F', 'l', 'a', 'g', 's', ':'};
 
             std::size_t entries = 0;
-            // tok holds the last two characters of the current VmFlags token, tok_len its length.
+            // tok holds the last two characters of the current VmFlags token, tok_len its length;
+            // key counts the characters matched of k_key, or of the permissions.
             // NOLINTNEXTLINE(readability-function-cognitive-complexity)
             auto step = [&,
                          at      = field::line,
@@ -168,10 +179,19 @@ namespace shng::detail::maps {
                         break;
                     case field::end:
                         if (c == ' ') {
-                            at = field::skip;
+                            at  = field::perms;
+                            key = 0;
                         } else {
                             cur.end = (cur.end << 4) | hex_digit(c);
                         }
+                        break;
+                    case field::perms:
+                        // rwxp or rwxs.
+                        if (key == 3) {
+                            cur.shared = c == 's';
+                            at         = field::skip;
+                        }
+                        ++key;
                         break;
                     case field::key:
                         // Index bounded by the size check below.
@@ -181,6 +201,7 @@ namespace shng::detail::maps {
                                 at          = field::flags;
                                 tok_len     = 0;
                                 cur.guarded = false;
+                                cur.special = false;
                             }
                         } else {
                             at = c == '\n' ? field::line : field::skip;
@@ -188,8 +209,10 @@ namespace shng::detail::maps {
                         break;
                     case field::flags:
                         if (c == ' ' || c == '\n') {
-                            if (tok_len == 2 && tok == ((std::uint32_t {'b'} << 8) | 't')) {
-                                cur.guarded = true;
+                            if (tok_len == 2) {
+                                cur.guarded = cur.guarded || tok == token('b', 't');
+                                cur.special = cur.special || tok == token('i', 'o') ||
+                                              tok == token('p', 'f') || tok == token('h', 't');
                             }
                             tok_len = 0;
                             if (c == '\n') {
@@ -293,6 +316,26 @@ namespace shng::detail::maps {
         });
         if (!r) {
             return std::unexpected {r.error()};
+        }
+        return out;
+    }
+
+    auto private_memory(std::uintptr_t address, const sources &from) -> std::expected<bool, error> {
+        bool       out = false;
+        const auto r   = scan_sources(from, [&](int fd) -> std::expected<std::size_t, error> {
+            return scan_smaps(fd, [&](const smaps_entry &m) -> bool {
+                if (m.end <= address) {
+                    return true;
+                }
+                out = m.start <= address && !m.shared && !m.special;
+                return false;
+            });
+        });
+        if (!r) {
+            return std::unexpected {r.error()};
+        }
+        if (*r != 0) {
+            return make_error(errc::failed_to_query, 0, static_cast<std::uint32_t>(*r));
         }
         return out;
     }
