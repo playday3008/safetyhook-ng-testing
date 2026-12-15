@@ -27,8 +27,8 @@ namespace shng::detail {
         return std::min(cap, std::bit_ceil(highest_end)) - page;
     }
 
-    /// Where an ARM kernel, the compat layer of an arm64 kernel and qemu-user map the vectors
-    /// page (the kuser helpers): at 0xFFFF0000, above the stack.
+    /// Where an ARM kernel and the compat layer of an arm64 kernel map the vectors page (the kuser
+    /// helpers): at 0xFFFF0000, above the stack.
     inline constexpr std::uintptr_t k_arm_vectors = 0xFFFF'0000U;
 
     /// The highest address the library uses on ARM32 Linux, given the end of the highest
@@ -58,9 +58,9 @@ namespace shng::detail::maps {
         const char *thread;
     };
 
-    /// /proc/self first: qemu-user emulates only that one, and its /proc/thread-self/maps lists
-    /// the emulator's host mappings, where guest code is not executable. /proc/thread-self
-    /// needs Linux 3.17.
+    /// /proc/self comes first because every kernel has it. /proc/thread-self (Linux 3.17) is
+    /// read when self cannot be opened or lists nothing, as once the thread-group leader is a
+    /// zombie.
     inline constexpr sources k_maps {.self = "/proc/self/maps", .thread = "/proc/thread-self/maps"};
     inline constexpr sources k_smaps {
         .self   = "/proc/self/smaps",
@@ -89,8 +89,8 @@ namespace shng::detail::maps {
 
     /// The guard_run at `address`, streamed from the smaps file as find() streams the maps file.
     /// An address in no mapping, or a kernel without smaps (CONFIG_PROC_PAGE_MONITOR=n), gives
-    /// an unguarded run that never ends. qemu-user lists no `bt` flag, so under it every
-    /// mapping reads unguarded.
+    /// an unguarded run that never ends. A kernel that lists no `bt` flag reads every mapping as
+    /// unguarded, so there the run ends at the first gap.
     auto bti_guard(std::uintptr_t address, const sources &from = k_smaps)
         -> std::expected<guard_run, error>;
 
