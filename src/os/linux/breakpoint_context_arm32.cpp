@@ -138,6 +138,13 @@ namespace shng::detail::bp {
         return pc | ((uc.uc_mcontext.arm_cpsr & k_t_bit) != 0 ? 1U : 0U);
     }
 
+    void resume_at_slot(ucontext_t &uc, std::uintptr_t slot_entry) {
+        auto &m    = uc.uc_mcontext;
+        m.arm_pc   = slot_entry & ~std::uintptr_t {1};
+        m.arm_cpsr = (static_cast<std::uint32_t>(m.arm_cpsr) & ~k_t_bit) |
+                     ((slot_entry & 1U) != 0 ? k_t_bit : 0U);
+    }
+
     void load(const native_context &native, context &ctx, std::uintptr_t slot_entry) {
         const auto &m = native.uc_mcontext;
         for (std::size_t n = 0; n < k_ctx_gprs.size(); ++n) {

@@ -4895,6 +4895,43 @@ TEST_CASE("hardware breakpoint enable returns while threads keep replacing each 
     }
 }
 
+TEST_CASE("a hardware breakpoint callback that resumes at the target runs it once",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+    const std::uintptr_t target = code.address() + k_add_at;
+    int                  calls  = 0;
+    auto                 h      = hardware_hook(at(code, k_add_at), [&](context &ctx) {
+        // The instruction runs once, from its copy in the slot, and the breakpoint stays armed
+        // for the next call.
+        ++calls;
+        set_pc(ctx, target);
+    });
+    REQUIRE(h.has_value());
+    CHECK(entry<int_fn>(code)(1) == 2);
+    CHECK(calls == 1);
+    CHECK(entry<int_fn>(code)(2) == 3);
+    CHECK(calls == 2);
+}
+
+TEST_CASE("a hardware breakpoint callback that sets pc elsewhere resumes there",
+          "[breakpoint][hardware]") {
+    require_hardware();
+    auto code  = test::make_code(k_plus1);
+    auto other = test::make_code(k_ret5);
+    REQUIRE(code.address() != 0);
+    REQUIRE(other.address() != 0);
+    int  calls = 0;
+    auto h     = hardware_hook(at(code, k_add_at), [&](context &ctx) {
+        ++calls;
+        set_pc(ctx, other.address() | state_bit());
+    });
+    REQUIRE(h.has_value());
+    CHECK(entry<int_fn>(code)(1) == 5);
+    CHECK(calls == 1);
+}
+
 #    if defined(SHNG_ARCH_X86) || defined(SHNG_ARCH_X64)
 TEST_CASE("fifth hardware breakpoint is not_enough_space", "[breakpoint][hardware]") {
     require_hardware();
@@ -4929,26 +4966,6 @@ TEST_CASE("fifth hardware breakpoint is not_enough_space", "[breakpoint][hardwar
     REQUIRE(fifth.has_value());
     CHECK(entry<int_fn>(codes[4])(1) == 2);
     CHECK(g_hits == 5);
-}
-
-TEST_CASE("a hardware breakpoint callback that resumes at the target runs it once",
-          "[breakpoint][hardware]") {
-    require_hardware();
-    auto code = test::make_code(k_plus1);
-    REQUIRE(code.address() != 0);
-    const std::uintptr_t target = code.address() + k_add_at;
-    int                  calls  = 0;
-    auto                 h      = hardware_hook(at(code, k_add_at), [&](context &ctx) {
-        // The instruction runs once, unhooked: Linux resumes at the target with RF, which the
-        // kernel sets for the fault, and Windows runs it from its copy in the slot.
-        ++calls;
-        set_pc(ctx, target);
-    });
-    REQUIRE(h.has_value());
-    CHECK(entry<int_fn>(code)(1) == 2);
-    CHECK(calls == 1);
-    CHECK(entry<int_fn>(code)(2) == 3);
-    CHECK(calls == 2);
 }
 
 TEST_CASE("a fourth hardware breakpoint enables while threads come and go",

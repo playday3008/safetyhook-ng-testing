@@ -116,6 +116,10 @@ namespace shng::detail::bp {
         return static_cast<std::uintptr_t>(uc.uc_mcontext.pc);
     }
 
+    void resume_at_slot(ucontext_t &uc, std::uintptr_t slot_entry) {
+        uc.uc_mcontext.pc = slot_entry;
+    }
+
     void load(const native_context &native, context &ctx, std::uintptr_t slot_entry) {
         const auto &m = native.uc_mcontext;
         std::memcpy(&ctx.x0, &m.regs[0], k_gpr_bytes);

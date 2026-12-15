@@ -89,6 +89,10 @@ namespace shng::detail::bp {
         return freeze::ip(uc) - k_trap_size;
     }
 
+    void resume_at_slot(ucontext_t &uc, std::uintptr_t slot_entry) {
+        freeze::set_ip(uc, slot_entry);
+    }
+
 #ifdef SHNG_ARCH_X64
     void load(const native_context &native, context &ctx, std::uintptr_t slot_entry) {
         if (const void *xmm = xmm_area(native); xmm != nullptr) {

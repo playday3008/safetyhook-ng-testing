@@ -402,13 +402,14 @@ namespace shng {
     /// runs the instruction and the signal waits until it unblocks SIGTRAP, when it is dropped:
     /// that hit is missed. On x86 an execute breakpoint is a fault, and the kernel sets RF in
     /// the context so the instruction can run once without trapping again; the thread resumes
-    /// in the slot, where RF covers the copy, so the breakpoint fires again on the next pass, and
-    /// a callback that sets pc to the target itself runs it once unhooked. The handler leaves a
-    /// thread on the target itself only for a hit of a hook whose events are already closed
-    /// (disabled or destroyed meanwhile), where nothing can fire again. The ARM kernels step
-    /// past a hit breakpoint themselves (arm64: a single step; ARM32: a mismatch breakpoint);
-    /// that this combines with a context the handler moved into the slot, and with a return to
-    /// the target after the event is gone, is verified on arm64 hardware, not on ARM32.
+    /// in the slot, where RF covers the copy, so the breakpoint fires again on the next pass. On
+    /// every OS and architecture a callback that sets pc to the target itself resumes in the
+    /// slot too, which runs the instruction from its copy. The handler leaves a thread on the
+    /// target itself only for a hit of a hook whose events are already closed (disabled or
+    /// destroyed meanwhile), where nothing can fire again. The ARM kernels step past a hit
+    /// breakpoint themselves (arm64: a single step; ARM32: a mismatch breakpoint); that this
+    /// combines with a context the handler moved into the slot, and with a return to the target
+    /// after the event is gone, is verified on arm64 hardware, not on ARM32.
     ///
     /// exec and fork. The events are removed on exec (attr.remove_on_exec, which the kernel
     /// requires with sigtrap), and their descriptors are close-on-exec. A child of fork() gets

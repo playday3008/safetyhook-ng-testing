@@ -31,6 +31,11 @@ namespace shng::detail::bp {
     /// at any time: SIGTRAP with TRAP_PERF from a breakpoint event that carries the sig_data
     /// hw_arm() gives the address it reports. Nothing for any other signal. Async-signal-safe.
     auto perf_hit_of(const siginfo_t &info) -> std::optional<perf_hit>;
+
+    /// Sets `uc` to resume at `slot_entry`, a slot's entry as the record holds it: on ARM32 at
+    /// its address without bit 0, in the state bit 0 names, as store() resumes at a context's
+    /// pc; elsewhere at the address itself.
+    void resume_at_slot(ucontext_t &uc, std::uintptr_t slot_entry);
 #endif
 
 #if defined(SHNG_OS_FREEBSD) && defined(SHNG_ARCH_ARM32)

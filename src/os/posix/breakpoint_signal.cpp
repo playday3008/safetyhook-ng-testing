@@ -159,6 +159,13 @@ namespace shng::detail::bp {
         /// freeze can park it in this handler, where its saved ip could not be remapped.
         void run(record &r, ucontext_t &uc) {
             dispatch(r, uc);
+#if defined(SHNG_OS_LINUX) && defined(SHNG_HAS_HARDWARE_BREAKPOINTS)
+            if (r.kind == breakpoint_kind::hardware && freeze::ip(uc) == r.trap_address) {
+                // The callback left the thread on the target, where the breakpoint could fire
+                // again before the instruction runs: it runs from its copy in the slot instead.
+                resume_at_slot(uc, r.slot_entry);
+            }
+#endif
 #ifdef SHNG_OS_LINUX
             linux_sys::block_all_signals();
 #else
