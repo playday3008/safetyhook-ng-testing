@@ -241,7 +241,8 @@ namespace {
         }
         g_sampled.store(false);
         std::uintptr_t pc = 0;
-        if (pthread_kill(thread, SIGUSR1) == 0 && wait_for(g_sampled, std::chrono::seconds {5})) {
+        if (pthread_kill(thread, SIGUSR1) == 0 &&
+            wait_for(g_sampled, std::chrono::seconds {5} * shng::test::time_scale())) {
             pc = g_sampled_pc.load();
         } else {
             // Ignoring the signal discards it if it is still pending, so the previous action
@@ -1986,13 +1987,14 @@ namespace {
         bp::record         rec {};
         std::atomic<pid_t> child {0};
         std::atomic<bool>  forked {false};
+        unsigned           alarm_s {10U * static_cast<unsigned>(shng::test::time_scale())};
     };
 
     void SHNG_MID_CC fork_in_callback(shng::context & /*ctx*/, void *user) {
         auto       &self = *static_cast<forking_hook *>(user);
         const pid_t pid  = fork();
         if (pid == 0) {
-            alarm(10);
+            alarm(self.alarm_s);
             const auto t = bp::own_thread();
             _exit(bp::inside_own_callback(self.rec) && t.has_value() && !t->fresh ? 0 : 1);
         }
@@ -2024,11 +2026,12 @@ TEST_CASE("a fork child can retract a record another thread was counted in", "[b
             bp::release(*f.rec);
         }
     }};
-    const bool          held   = wait_for(counted);
-    const std::uint32_t active = r.active.load();
-    const pid_t         pid    = held ? fork() : -1;
+    const bool          held    = wait_for(counted);
+    const std::uint32_t active  = r.active.load();
+    const unsigned      alarm_s = 10U * static_cast<unsigned>(shng::test::time_scale());
+    const pid_t         pid     = held ? fork() : -1;
     if (pid == 0) {
-        alarm(10);
+        alarm(alarm_s);
         bp::retract(r);
         bp::wait_idle(r);
         _exit(0);
@@ -2088,7 +2091,8 @@ TEST_CASE("a fork child keeps the freeze lock only if the forking thread held it
     REQUIRE(bp::publish(r).has_value());
     bp::retract(r);
 
-    pid_t pid = -1;
+    const unsigned alarm_s = 10U * static_cast<unsigned>(shng::test::time_scale());
+    pid_t          pid     = -1;
     SECTION("held by another thread") {
         std::atomic<bool> held {false};
         std::atomic<bool> finish {false};
@@ -2103,7 +2107,7 @@ TEST_CASE("a fork child keeps the freeze lock only if the forking thread held it
         const bool        taken = wait_for(held);
         pid                     = taken ? fork() : -1;
         if (pid == 0) {
-            alarm(10);
+            alarm(alarm_s);
             _exit(freeze_lock_try_acquire(0) ? 0 : 1);
         }
         finish.store(true);
@@ -2114,7 +2118,7 @@ TEST_CASE("a fork child keeps the freeze lock only if the forking thread held it
         freeze_lock_acquire();
         pid = fork();
         if (pid == 0) {
-            alarm(10);
+            alarm(alarm_s);
             // Recursive only for the owner.
             _exit(freeze_lock_try_acquire(0) ? 0 : 1);
         }
