@@ -312,6 +312,20 @@ namespace shng::detail::bp {
     }
 
     void handler_after_fork_child() {
+        // The probe signal is given back here whoever settles: a settling thread of the parent
+        // is not in the child, and a forking thread that was settling finds nothing left to give
+        // back when it closes the probe. Every real-time signal whose action is on_probe() gets
+        // g_probe_previous back, which claim_signal() filled in the call that installed it, so a
+        // fork before the store of g_probe_signal leaves none behind either. Nothing is queued in
+        // a new process.
+        g_probe_signal.store(0, std::memory_order_release);
+        for (int s = SIGRTMIN; s <= SIGRTMAX; ++s) {
+            struct sigaction cur {};
+            if (sigaction(s, nullptr, &cur) == 0 && (cur.sa_flags & SA_SIGINFO) != 0 &&
+                cur.sa_sigaction == &on_probe) {
+                sigaction(s, &g_probe_previous, nullptr);
+            }
+        }
         if (g_state.load(std::memory_order_acquire) != install_state::installing) {
             return;
         }

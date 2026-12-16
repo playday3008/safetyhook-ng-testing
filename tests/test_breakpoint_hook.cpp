@@ -66,6 +66,9 @@
 #include "support/code_buffer.hpp"
 #include "support/counting_heap.hpp"
 #include "support/describe.hpp"
+#ifndef SHNG_OS_WINDOWS
+#    include "support/signal_stop_support.hpp"
+#endif
 #include "support/time_scale.hpp"
 
 // GCC can otherwise see through a noinline function and drop the call.
@@ -2949,6 +2952,90 @@ TEST_CASE("reset from the callback does not wait for another thread inside the c
           "[breakpoint]") {
     reset_from_callback_with_another_inside(breakpoint_kind::software);
 }
+
+#ifndef SHNG_OS_WINDOWS
+TEST_CASE("a fork child forked while reset waits does not keep the probe signal",
+          "[breakpoint][fork]") {
+    auto code = test::make_code(k_plus1);
+    REQUIRE(code.address() != 0);
+
+    const auto before = test::rt_dispositions();
+    // Whether real-time signal SIGRTMIN + `i`, default before, is not now and is not the one
+    // the freeze keeps. Allocates nothing: the fork child calls it.
+    const auto taken = [&before](std::size_t i) -> bool {
+        const int sig = SIGRTMIN + static_cast<int>(i);
+        if (sig == test::kept_stop_signal() || before[i].handler != nullptr ||
+            (before[i].flags & SA_SIGINFO) != 0) {
+            return false;
+        }
+        struct sigaction now {};
+        sigaction(sig, nullptr, &now);
+        return now.sa_sigaction != before[i].handler ||
+               (now.sa_flags & ~test::k_sa_restorer) != before[i].flags;
+    };
+    const auto any_taken = [&before, &taken]() -> bool {
+        for (std::size_t i = 0; i < before.size(); ++i) {
+            if (taken(i)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto h = breakpoint_hook<none_policies>::create(
+        at(code, k_add_at),
+        [](context &) -> void {},
+        {},
+        breakpoint_kind::software);
+    INFO(test::describe(h));
+    REQUIRE(h.has_value());
+
+    // The worker leaves the callback with the real-time signals blocked, so the probe reset
+    // sends it stays pending and reset waits for it.
+    std::atomic<bool> worker_called {false};
+    std::atomic<bool> unblock {false};
+    std::thread       worker {[&] -> void {
+        sigset_t rt;
+        sigemptyset(&rt);
+        for (int sig = SIGRTMIN; sig <= SIGRTMAX; ++sig) {
+            sigaddset(&rt, sig);
+        }
+        pthread_sigmask(SIG_BLOCK, &rt, nullptr);
+        (void)entry<int_fn>(code)(1);
+        worker_called.store(true);
+        while (!unblock.load()) {
+            std::this_thread::yield();
+        }
+        pthread_sigmask(SIG_UNBLOCK, &rt, nullptr);
+    }};
+    while (!worker_called.load()) {
+        std::this_thread::yield();
+    }
+    std::thread resetter {[&] -> void { h->reset(); }};
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {10};
+    while (!any_taken() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    const bool probe_open = any_taken();
+    int        status     = -1;
+    if (probe_open) {
+        const pid_t pid = fork();
+        if (pid == 0) {
+            _exit(any_taken() ? 1 : 0);
+        }
+        REQUIRE(pid > 0);
+        status = test::wait_child(pid);
+    }
+    unblock.store(true);
+    resetter.join();
+    worker.join();
+
+    CHECK(probe_open);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+#endif
 
 #ifdef SHNG_HAS_HARDWARE_BREAKPOINTS
 TEST_CASE("reset from a hardware callback does not wait for another thread inside the callback",
