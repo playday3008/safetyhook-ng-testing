@@ -62,9 +62,10 @@ namespace shng::memory {
         /// lacks write permission in a private mapping, other than an I/O, PFN-map or hugetlb
         /// one, fails with errc::not_supported, os_code EIO and the address of the first byte
         /// not written. Every other failure is errc::failed_to_write with the errno at that
-        /// address: an unmapped page, a shared or I/O, PFN-map or hugetlb mapping without write
-        /// permission, which no kernel writes through this file, and any failure before prepare()
-        /// has run in the process, or where /proc/self/smaps cannot be read.
+        /// address: an unmapped page, a shared or I/O or PFN-map mapping without write
+        /// permission, which no kernel writes through this file, a hugetlb mapping without write
+        /// permission, which kernels since 6.2 do not write through this file, and any failure
+        /// before prepare() has run in the process, or where /proc/self/smaps cannot be read.
         SHNG_API static auto write(std::uintptr_t address, std::span<const std::uint8_t> bytes)
             -> std::expected<void, error>;
     };
