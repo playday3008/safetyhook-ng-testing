@@ -595,6 +595,7 @@ TEST_CASE("smaps parser tells private memory from shared, I/O, PFN-map and huget
     text += smaps_entry(0x4000, 0x5000, " rd mr pf", "r--p");
     text += smaps_entry(0x5000, 0x6000, " rd mr ht", "r--p");
     text += smaps_entry(0x6000, 0x7000, " rd mr hti iox", "r--p");
+    text += smaps_entry(0x7000, 0x8000, " rd io", "r--p");
     const temp_file                   file {text};
     const shng::detail::maps::sources from {.self = file.c_str(), .thread = nullptr};
 
@@ -608,11 +609,12 @@ TEST_CASE("smaps parser tells private memory from shared, I/O, PFN-map and huget
     CHECK_FALSE(at(0x3000));
     CHECK_FALSE(at(0x4fff));
     CHECK_FALSE(at(0x5000));
+    CHECK_FALSE(at(0x7000));
     // Only whole tokens count.
     CHECK(at(0x6000));
     // Outside every mapping.
     CHECK_FALSE(at(0x800));
-    CHECK_FALSE(at(0x7000));
+    CHECK_FALSE(at(0x8000));
 
     // A kernel without smaps (CONFIG_PROC_PAGE_MONITOR=n) cannot tell, which is an error.
     const auto missing = private_memory(0x1800,
