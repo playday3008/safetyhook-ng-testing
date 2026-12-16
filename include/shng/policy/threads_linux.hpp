@@ -83,6 +83,21 @@ namespace shng::threads {
     /// take one instance of the stop signal per pass and the pass is given up; the freeze fails by
     /// timeout if every pass finds that thread back in sigwaitinfo.
     ///
+    /// Only the context the signal interrupted is moved. A parked thread that was itself inside
+    /// another signal handler returns to that handler, and the context the handler interrupted
+    /// keeps its instruction pointer, which may be some `maps[i].from`. So a freeze with maps does
+    /// not call `fn` while a thread it parked shows it was inside another handler: the stack
+    /// pointer the signal interrupted lies on the thread's registered alternate signal stack, or
+    /// the interrupted mask holds SIGSEGV, SIGBUS, SIGILL, SIGFPE or SIGTRAP while that signal's
+    /// action is a handler, as it does inside that handler unless it runs with SA_NODEFER. The
+    /// freeze then gives the pass up as above, and fails at `o.freeze_timeout_ms` if every pass
+    /// finds such a thread. A freeze with no maps goes on. A thread that parks only once the freeze
+    /// went on, because it unblocked the signal while `fn` runs, is not checked and cannot fail it.
+    /// Not detected, and so a remaining risk: a thread inside another handler that neither runs on
+    /// the alternate stack nor handles one of those signals without SA_NODEFER, and a thread whose
+    /// alternate stack was set with SS_AUTODISARM, which a handler nested on that stack sees as
+    /// empty.
+    ///
     /// Fails with errc::thread_freeze_failed, without calling `fn` and after releasing every
     /// parked thread, if no signal in the range is free, if some thread has not reached the
     /// handler within `o.freeze_timeout_ms` (for example because it sleeps uninterruptibly),

@@ -107,6 +107,12 @@ namespace shng::detail::freeze {
         constinit std::atomic<bool>      g_apply {false};
         constinit const threads::ip_map *g_maps      = nullptr;
         constinit std::size_t            g_map_count = 0;
+        /// Whether a thread that joined this pass was inside another signal handler; a handler
+        /// stores true.
+        constinit std::atomic<bool> g_nested {false};
+        /// The synchronous fault signals whose action is a handler, read before the first signal
+        /// of a freeze is sent.
+        constinit sigset_t g_fault_handled {};
 
         static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
         static_assert(std::atomic<slot_state>::is_always_lock_free);
@@ -121,6 +127,30 @@ namespace shng::detail::freeze {
                     return;
                 }
             }
+        }
+
+        /// The signals a fault or a debugger raises synchronously.
+        constexpr std::array k_fault_signals {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP};
+
+        /// True if the context the stop signal interrupted shows it was itself inside a signal
+        /// handler: its stack pointer is on the alternate signal stack, or its mask holds a fault
+        /// signal whose action is a handler, which a thread does not block outside that handler.
+        auto nested(const ucontext_t &uc) -> bool {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+            const auto base = reinterpret_cast<std::uintptr_t>(uc.uc_stack.ss_sp);
+            // FreeBSD keeps reporting the last registered range, with SS_DISABLE, once the
+            // alternate stack is disabled.
+            if ((uc.uc_stack.ss_flags & SS_DISABLE) == 0 && uc.uc_stack.ss_size != 0 &&
+                sp(uc) - base < uc.uc_stack.ss_size) {
+                return true;
+            }
+            for (const int sig : k_fault_signals) {
+                if (sigismember(&g_fault_handled, sig) == 1 &&
+                    sigismember(&uc.uc_sigmask, sig) == 1) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /// The stop signal's work: parks the thread for the freeze the signal belongs to, if it
@@ -143,6 +173,10 @@ namespace shng::detail::freeze {
                                                     std::memory_order_acquire,
                                                     std::memory_order_relaxed));
 
+            // The release store below publishes it to the freezer.
+            if (nested(*static_cast<const ucontext_t *>(context))) {
+                g_nested.store(true, std::memory_order_relaxed);
+            }
             // Index bounded by the loop or capacity guard.
             // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             g_states[slot].store(slot_state::arrived, std::memory_order_release);
@@ -510,6 +544,7 @@ namespace shng::detail::freeze {
             f.gen   = ((g_state.load(std::memory_order_relaxed) >> 16) + 1) & 0xFFFFU;
             f.count = 0;
             g_apply.store(false, std::memory_order_relaxed);
+            g_nested.store(false, std::memory_order_relaxed);
             std::atomic_ref<std::uint32_t> {g_release}.store(0, std::memory_order_relaxed);
             g_state.store(f.gen << 16, std::memory_order_seq_cst);
         }
@@ -555,8 +590,26 @@ namespace shng::detail::freeze {
         auto async_signals() -> sigset_t {
             sigset_t set;
             sigfillset(&set);
-            for (const int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP}) {
+            for (const int sig : k_fault_signals) {
                 sigdelset(&set, sig);
+            }
+            return set;
+        }
+
+        /// The fault signals whose action is a handler.
+        auto fault_handled() -> sigset_t {
+            sigset_t set;
+            sigemptyset(&set);
+            for (const int sig : k_fault_signals) {
+                struct sigaction cur {};
+                if (sigaction(sig, nullptr, &cur) != 0) {
+                    continue;
+                }
+                // sa_handler and sa_sigaction share storage, and the kernel compares sa_handler
+                // with SIG_DFL and SIG_IGN whatever the flags.
+                if (cur.sa_handler != SIG_DFL && cur.sa_handler != SIG_IGN) {
+                    sigaddset(&set, sig);
+                }
             }
             return set;
         }
@@ -628,8 +681,9 @@ namespace shng::detail::freeze {
         }
 
         session f {.sig = sig, .pid = posix::self_pid(), .self = self(), .uid = getuid()};
-        g_maps      = maps.data();
-        g_map_count = maps.size();
+        g_maps          = maps.data();
+        g_map_count     = maps.size();
+        g_fault_handled = fault_handled();
         open_pass(f);
 
         // Parked threads cannot start new ones, so a complete pass that finds none ends the
@@ -651,7 +705,24 @@ namespace shng::detail::freeze {
                 result = make_error(errc::thread_freeze_failed);
                 break;
             }
-            if (a == arrival::retry) {
+            bool retry = a == arrival::retry;
+            if (!retry && scan->added == 0 && scan->complete) {
+                // Only the context the stop signal interrupted is moved, so a thread parked
+                // inside another handler is waited out: it would return into a context the
+                // maps never reach.
+                if (maps.empty() || !g_nested.load(std::memory_order_relaxed)) {
+                    frozen = true;
+                    break;
+                }
+                if (now_ms() >= deadline) {
+                    result = make_error(errc::thread_freeze_failed);
+                    break;
+                }
+                retry = true;
+            } else if (retry) {
+                ++retries;
+            }
+            if (retry) {
                 // Nothing is frozen from here to the next pass. The discard keeps a signal of
                 // this pass from reaching a thread later; the generation check in on_signal
                 // covers one already being delivered.
@@ -664,13 +735,8 @@ namespace shng::detail::freeze {
                 for (const std::uint64_t until = now_ms() + k_retry_backoff_ms; now_ms() < until;) {
                     sched_yield();
                 }
-                ++retries;
                 open_pass(f);
                 continue;
-            }
-            if (scan->added == 0 && scan->complete) {
-                frozen = true;
-                break;
             }
             if (now_ms() >= deadline) {
                 result = make_error(errc::thread_freeze_failed);

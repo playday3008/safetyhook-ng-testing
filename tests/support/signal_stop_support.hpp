@@ -11,9 +11,11 @@
 #include <expected>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <span>
 #include <spawn.h>
 #include <string>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -361,6 +363,141 @@ namespace shng::test {
         std::atomic<int>   taken_ {0};
         std::atomic<bool>  stop_ {false};
         std::thread        thread_;
+    };
+
+    /// How a handler_thread enters its signal handler.
+    enum class handler_entry : std::uint8_t {
+        /// SIGUSR1, raised by the thread itself and taken on its alternate stack.
+        altstack,
+        /// SIGSEGV, from a read of a PROT_NONE page, taken on the thread's own stack.
+        fault,
+    };
+
+    inline constinit std::atomic<bool>           g_handler_entered {false};
+    inline constinit std::atomic<bool>           g_handler_leave {false};
+    inline constinit std::atomic<std::uintptr_t> g_fault_page {0};
+    inline constinit std::atomic<std::size_t>    g_fault_page_size {0};
+
+    inline void stay_in_handler() {
+        g_handler_entered.store(true);
+        while (!g_handler_leave.load()) {
+            sched_yield();
+        }
+    }
+
+    inline void altstack_handler(int /*sig*/, siginfo_t * /*info*/, void * /*ctx*/) {
+        stay_in_handler();
+    }
+
+    inline void fault_handler(int sig, siginfo_t *info, void * /*ctx*/) {
+        const std::uintptr_t page = g_fault_page.load();
+        const std::size_t    size = g_fault_page_size.load();
+        if (reinterpret_cast<std::uintptr_t>(info->si_addr) - page >= size) {
+            // Not the test's fault: the default action ends the process as the read retries.
+            signal(sig, SIG_DFL);
+            return;
+        }
+        stay_in_handler();
+        // The read retries on return.
+        mprotect(reinterpret_cast<void *>(page), size, PROT_READ);
+    }
+
+    /// A thread that stays inside a signal handler, entered as `entry` says, from construction
+    /// until release(). The handler is installed for the object's lifetime.
+    class handler_thread {
+      public:
+        explicit handler_thread(handler_entry entry)
+            : entry_(entry),
+              sig_(entry == handler_entry::altstack ? SIGUSR1 : SIGSEGV) {
+            g_handler_entered.store(false);
+            g_handler_leave.store(false);
+            if (entry == handler_entry::fault) {
+                page_size_ = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+                void *const page =
+                    mmap(nullptr, page_size_, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (page == MAP_FAILED) {
+                    return;
+                }
+                page_ = page;
+                g_fault_page.store(reinterpret_cast<std::uintptr_t>(page));
+                g_fault_page_size.store(page_size_);
+            }
+            struct sigaction sa {};
+            sa.sa_sigaction = entry == handler_entry::altstack ? &altstack_handler : &fault_handler;
+            sa.sa_flags     = SA_SIGINFO | (entry == handler_entry::altstack ? SA_ONSTACK : 0);
+            sigemptyset(&sa.sa_mask);
+            if (sigaction(sig_, &sa, &saved_) != 0) {
+                return;
+            }
+            installed_ = true;
+            thread_    = std::thread([this]() -> void { run(); });
+            wait_for([&]() -> bool { return g_handler_entered.load() || left_.load(); });
+        }
+        handler_thread(const handler_thread &)                     = delete;
+        auto operator=(const handler_thread &) -> handler_thread & = delete;
+        handler_thread(handler_thread &&)                          = delete;
+        auto operator=(handler_thread &&) -> handler_thread &      = delete;
+        ~handler_thread() {
+            if (thread_.joinable()) {
+                release();
+                stop_.store(true);
+                stop_.notify_all();
+                thread_.join();
+            }
+            if (installed_) {
+                sigaction(sig_, &saved_, nullptr);
+            }
+            if (page_ != nullptr) {
+                munmap(page_, page_size_);
+            }
+        }
+
+        /// True if the thread is inside the handler.
+        [[nodiscard]] auto inside() const -> bool {
+            return g_handler_entered.load() && !left_.load();
+        }
+
+        /// Lets the handler return and waits until it has.
+        void release() {
+            g_handler_leave.store(true);
+            wait_for([&]() -> bool { return left_.load(); });
+        }
+
+      private:
+        static constexpr std::size_t k_altstack_size = std::size_t {64} * 1024;
+
+        void run() {
+            std::vector<std::byte> altstack;
+            if (entry_ == handler_entry::altstack) {
+                altstack.resize(k_altstack_size);
+                stack_t ss {};
+                ss.ss_sp    = altstack.data();
+                ss.ss_size  = altstack.size();
+                ss.ss_flags = 0;
+                if (sigaltstack(&ss, nullptr) == 0) {
+                    pthread_kill(pthread_self(), SIGUSR1);
+                }
+            } else {
+                static_cast<void>(*static_cast<const volatile char *>(page_));
+            }
+            left_.store(true);
+            stop_.wait(false);
+            if (entry_ == handler_entry::altstack) {
+                stack_t off {};
+                off.ss_flags = SS_DISABLE;
+                sigaltstack(&off, nullptr);
+            }
+        }
+
+        handler_entry     entry_;
+        int               sig_;
+        struct sigaction  saved_ {};
+        bool              installed_ {false};
+        void             *page_ {nullptr};
+        std::size_t       page_size_ {0};
+        std::atomic<bool> left_ {false};
+        std::atomic<bool> stop_ {false};
+        std::thread       thread_;
     };
 
     /// A thread inside posix_spawn whose child blocks opening a FIFO for reading, before it

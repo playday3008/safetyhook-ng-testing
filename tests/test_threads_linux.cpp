@@ -498,6 +498,73 @@ TEST_CASE("signal_stop takes the stop signal on the alternate stack", "[threads]
     CHECK((flags & SA_SIGINFO) != 0);
 }
 
+TEST_CASE("signal_stop fails a freeze that would move a thread inside a handler on its alternate "
+          "stack",
+          "[threads]") {
+    using hook_t = inline_hook<spin_fn, with_patch<stop_policies, spin_patch>>;
+    auto code    = test::make_code(k_spin);
+    REQUIRE(code.address() != 0);
+    auto      *target = short_code_entry<spin_fn>(code.address());
+    const auto before = bytes_at(code.address(), k_spin.size());
+
+    handler_thread nested {handler_entry::altstack};
+    REQUIRE(nested.inside());
+
+    options o;
+    // The absolute form on ARM64 clobbers x16, which k_spin leaves dead. RV64 ignores it.
+    o.allow_scratch_clobber = true;
+    o.freeze_timeout_ms     = 300 * time_scale();
+    const auto refused      = hook_t::create(target, &spin_seven, o);
+    INFO(test::describe(refused));
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().code == errc::thread_freeze_failed);
+    CHECK(bytes_at(code.address(), k_spin.size()) == before);
+
+    nested.release();
+    const auto h = hook_t::create(target, &spin_seven, o);
+    INFO(test::describe(h));
+    CHECK(h.has_value());
+}
+
+TEST_CASE("signal_stop with no maps ignores a thread on its alternate stack", "[threads]") {
+    const handler_thread nested {handler_entry::altstack};
+    REQUIRE(nested.inside());
+
+    options o;
+    o.freeze_timeout_ms = 300 * time_scale();
+    bool       ran      = false;
+    const auto frozen   = threads::linux_signal_stop<>::run_frozen<memory::posix_mprotect>(
+        {},
+        [&ran]() -> std::expected<void, error> {
+            ran = true;
+            return {};
+        },
+        o);
+    INFO(test::describe(frozen));
+    CHECK(frozen.has_value());
+    CHECK(ran);
+}
+
+TEST_CASE("signal_stop fails a freeze that would move a thread inside a fault handler",
+          "[threads]") {
+    using hook_t = inline_hook<spin_fn, with_patch<stop_policies, spin_patch>>;
+    auto code    = test::make_code(k_spin);
+    REQUIRE(code.address() != 0);
+    const auto before = bytes_at(code.address(), k_spin.size());
+
+    const handler_thread nested {handler_entry::fault};
+    REQUIRE(nested.inside());
+
+    options o;
+    o.allow_scratch_clobber = true;
+    o.freeze_timeout_ms     = 300 * time_scale();
+    const auto refused = hook_t::create(short_code_entry<spin_fn>(code.address()), &spin_seven, o);
+    INFO(test::describe(refused));
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().code == errc::thread_freeze_failed);
+    CHECK(bytes_at(code.address(), k_spin.size()) == before);
+}
+
 TEST_CASE("signal_stop stops threads that are being created", "[threads]") {
     using marking_hook = inline_hook<int(), with_memory<stop_policies, marking_memory>>;
     auto code          = test::make_code(k_ret43);

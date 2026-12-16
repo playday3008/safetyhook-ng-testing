@@ -16,7 +16,7 @@
 
 /// The signal freeze behind each OS's signal_stop thread policy. run() holds the OS-neutral
 /// state machine; the backend functions below are defined once per OS. The ones the signal
-/// handler calls (wait, ip, set_ip) are async-signal-safe, and none of them takes a userspace
+/// handler calls (wait, ip, sp, set_ip) are async-signal-safe, and none of them takes a userspace
 /// lock or touches the heap.
 namespace shng::detail::freeze {
     /// Most threads one freeze tracks, the freezing thread aside.
@@ -78,6 +78,9 @@ namespace shng::detail::freeze {
 
     /// The instruction pointer saved in a signal context.
     auto ip(const ucontext_t &uc) -> std::uintptr_t;
+
+    /// The stack pointer saved in a signal context.
+    auto sp(const ucontext_t &uc) -> std::uintptr_t;
 
     /// Sets the instruction pointer a signal context resumes at.
     void set_ip(ucontext_t &uc, std::uintptr_t ip);

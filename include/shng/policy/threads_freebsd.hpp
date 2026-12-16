@@ -82,6 +82,19 @@ namespace shng::threads {
     /// and the pass is given up; the freeze fails by timeout if every pass finds that thread back
     /// in the wait.
     ///
+    /// Only the context the signal interrupted is moved. A parked thread that was itself inside
+    /// another signal handler returns to that handler, and the context the handler interrupted
+    /// keeps its instruction pointer, which may be some `maps[i].from`. So a freeze with maps does
+    /// not call `fn` while a thread it parked shows it was inside another handler: the stack
+    /// pointer the signal interrupted lies on the thread's registered alternate signal stack, or
+    /// the interrupted mask holds SIGSEGV, SIGBUS, SIGILL, SIGFPE or SIGTRAP while that signal's
+    /// action is a handler, as it does inside that handler unless it runs with SA_NODEFER. The
+    /// freeze then gives the pass up as above, and fails at `o.freeze_timeout_ms` if every pass
+    /// finds such a thread. A freeze with no maps goes on. A thread that parks only once the freeze
+    /// went on, because it unblocked the signal while `fn` runs, is not checked and cannot fail it.
+    /// Not detected, and so a remaining risk: a thread inside another handler that neither runs on
+    /// the alternate stack nor handles one of those signals without SA_NODEFER.
+    ///
     /// On ARM32, an arm64 kernel cannot return a 32-bit thread to Thumb state from a signal
     /// handler: freebsd32_sigreturn ends the process with exit status 0 instead. So the handler
     /// resumes a thread stopped in Thumb code through an A32 stub that pops the resume address,

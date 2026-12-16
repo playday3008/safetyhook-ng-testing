@@ -266,12 +266,20 @@ namespace shng::detail::freeze {
         return static_cast<std::uintptr_t>(uc.uc_mcontext.mc_rip);
     }
 
+    auto sp(const ucontext_t &uc) -> std::uintptr_t {
+        return static_cast<std::uintptr_t>(uc.uc_mcontext.mc_rsp);
+    }
+
     void set_ip(ucontext_t &uc, std::uintptr_t ip) {
         uc.uc_mcontext.mc_rip = static_cast<__register_t>(ip);
     }
 #elifdef SHNG_ARCH_X86
     auto ip(const ucontext_t &uc) -> std::uintptr_t {
         return static_cast<std::uintptr_t>(uc.uc_mcontext.mc_eip);
+    }
+
+    auto sp(const ucontext_t &uc) -> std::uintptr_t {
+        return static_cast<std::uintptr_t>(uc.uc_mcontext.mc_esp);
     }
 
     void set_ip(ucontext_t &uc, std::uintptr_t ip) {
@@ -282,12 +290,20 @@ namespace shng::detail::freeze {
         return static_cast<std::uintptr_t>(uc.uc_mcontext.mc_gpregs.gp_elr);
     }
 
+    auto sp(const ucontext_t &uc) -> std::uintptr_t {
+        return static_cast<std::uintptr_t>(uc.uc_mcontext.mc_gpregs.gp_sp);
+    }
+
     void set_ip(ucontext_t &uc, std::uintptr_t ip) {
         uc.uc_mcontext.mc_gpregs.gp_elr = static_cast<__register_t>(ip);
     }
 #elifdef SHNG_ARCH_RV64
     auto ip(const ucontext_t &uc) -> std::uintptr_t {
         return static_cast<std::uintptr_t>(uc.uc_mcontext.mc_gpregs.gp_sepc);
+    }
+
+    auto sp(const ucontext_t &uc) -> std::uintptr_t {
+        return static_cast<std::uintptr_t>(uc.uc_mcontext.mc_gpregs.gp_sp);
     }
 
     void set_ip(ucontext_t &uc, std::uintptr_t ip) {
@@ -300,6 +316,10 @@ namespace shng::detail::freeze {
     // The T bit in _REG_CPSR is left alone: the trampoline copy runs in the original's state.
     auto ip(const ucontext_t &uc) -> std::uintptr_t {
         return static_cast<std::uintptr_t>(uc.uc_mcontext.__gregs[_REG_PC]);
+    }
+
+    auto sp(const ucontext_t &uc) -> std::uintptr_t {
+        return static_cast<std::uintptr_t>(uc.uc_mcontext.__gregs[_REG_SP]);
     }
 
     void set_ip(ucontext_t &uc, std::uintptr_t ip) {

@@ -336,12 +336,20 @@ namespace shng::detail::freeze {
         return static_cast<std::uintptr_t>(uc.uc_mcontext.gregs[REG_RIP]);
     }
 
+    auto sp(const ucontext_t &uc) -> std::uintptr_t {
+        return static_cast<std::uintptr_t>(uc.uc_mcontext.gregs[REG_RSP]);
+    }
+
     void set_ip(ucontext_t &uc, std::uintptr_t ip) {
         uc.uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(ip);
     }
 #elifdef SHNG_ARCH_X86
     auto ip(const ucontext_t &uc) -> std::uintptr_t {
         return static_cast<std::uintptr_t>(uc.uc_mcontext.gregs[REG_EIP]);
+    }
+
+    auto sp(const ucontext_t &uc) -> std::uintptr_t {
+        return static_cast<std::uintptr_t>(uc.uc_mcontext.gregs[REG_ESP]);
     }
 
     void set_ip(ucontext_t &uc, std::uintptr_t ip) {
@@ -352,12 +360,20 @@ namespace shng::detail::freeze {
         return static_cast<std::uintptr_t>(uc.uc_mcontext.pc);
     }
 
+    auto sp(const ucontext_t &uc) -> std::uintptr_t {
+        return static_cast<std::uintptr_t>(uc.uc_mcontext.sp);
+    }
+
     void set_ip(ucontext_t &uc, std::uintptr_t ip) {
         uc.uc_mcontext.pc = ip;
     }
 #elifdef SHNG_ARCH_RV64
     auto ip(const ucontext_t &uc) -> std::uintptr_t {
         return static_cast<std::uintptr_t>(uc.uc_mcontext.__gregs[REG_PC]);
+    }
+
+    auto sp(const ucontext_t &uc) -> std::uintptr_t {
+        return static_cast<std::uintptr_t>(uc.uc_mcontext.__gregs[REG_SP]);
     }
 
     void set_ip(ucontext_t &uc, std::uintptr_t ip) {
@@ -368,6 +384,10 @@ namespace shng::detail::freeze {
     // address in both states.
     auto ip(const ucontext_t &uc) -> std::uintptr_t {
         return static_cast<std::uintptr_t>(uc.uc_mcontext.arm_pc);
+    }
+
+    auto sp(const ucontext_t &uc) -> std::uintptr_t {
+        return static_cast<std::uintptr_t>(uc.uc_mcontext.arm_sp);
     }
 
     void set_ip(ucontext_t &uc, std::uintptr_t ip) {
