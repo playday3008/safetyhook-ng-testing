@@ -82,6 +82,7 @@ namespace shng::threads {
     /// handler within `o.freeze_timeout_ms` (for example because it sleeps uninterruptibly),
     /// or if the process has more than 4096 threads. Holds the freeze lock throughout, and
     /// allocates nothing and takes no other lock while any thread is parked.
+    /// The calling thread cannot be cancelled while it runs.
     template<int Offset = 0>
     struct linux_signal_stop {
         static_assert(Offset >= 0);

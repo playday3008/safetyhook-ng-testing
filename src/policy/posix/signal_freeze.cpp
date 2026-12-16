@@ -171,6 +171,21 @@ namespace shng::detail::freeze {
             bool owned_;
         };
 
+        /// Disables cancellation of the calling thread for its lifetime: a cancel acting at a
+        /// cancellation point while other threads are parked would leave them parked.
+        class cancel_guard {
+          public:
+            cancel_guard() { pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_); }
+            ~cancel_guard() { pthread_setcancelstate(old_, nullptr); }
+            cancel_guard(const cancel_guard &)                     = delete;
+            auto operator=(const cancel_guard &) -> cancel_guard & = delete;
+            cancel_guard(cancel_guard &&)                          = delete;
+            auto operator=(cancel_guard &&) -> cancel_guard &      = delete;
+
+          private:
+            int old_ {};
+        };
+
         auto is_default(const struct sigaction &sa) -> bool {
             return (sa.sa_flags & SA_SIGINFO) == 0 && sa.sa_handler == SIG_DFL;
         }
@@ -487,6 +502,7 @@ namespace shng::detail::freeze {
              std::span<const threads::ip_map>           maps,
              function_ref<std::expected<void, error>()> fn,
              const options                             &o) -> std::expected<void, error> {
+        const cancel_guard no_cancel;
         const freeze_guard guard {o.lock_timeout_ms};
         if (!guard.owned()) {
             return make_error(errc::thread_freeze_failed);

@@ -817,6 +817,102 @@ TEST_CASE("signal_stop in a forked child", "[threads]") {
     CHECK(WEXITSTATUS(status) == 0);
 }
 
+namespace {
+    std::atomic<bool> g_installer_ready {false};
+    std::atomic<bool> g_cancel_pending {false};
+    std::atomic<bool> g_installed {false};
+    std::uintptr_t    g_cancel_target = 0;
+
+    /// Enables cancellation in prepare(), which runs right before the freeze and after the
+    /// hook's analysis, so the pending cancel can only act inside the freeze or after it.
+    struct cancel_enabling_memory : default_policies::memory {
+        static void prepare() {
+            default_policies::memory::prepare();
+            int old = 0;
+            pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, &old);
+        }
+    };
+
+    using cancel_hook = inline_hook<int(), with_memory<default_policies, cancel_enabling_memory>>;
+
+    std::optional<cancel_hook> g_cancel_hook;
+
+    /// Creates a hook with a cancellation pending but disabled until the policy's prepare(),
+    /// then reaches a cancellation point where the cancel must land.
+    void *install_with_pending_cancel(void * /*arg*/) {
+        int old = 0;
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old);
+        g_installer_ready.store(true);
+        while (!g_cancel_pending.load()) {
+            usleep(100);
+        }
+        auto h = cancel_hook::create(reinterpret_cast<int (*)()>(g_cancel_target), &seven);
+        if (h) {
+            g_cancel_hook.emplace(std::move(*h));
+            g_installed.store(true);
+        }
+        pthread_testcancel();
+        return nullptr;
+    }
+
+    template<class Pred>
+    auto child_wait(Pred pred) -> bool {
+        for (int i = 0; i < 5000 && !pred(); ++i) {
+            usleep(1000);
+        }
+        return pred();
+    }
+} // namespace
+
+TEST_CASE("signal_stop finishes a freeze its thread is cancelled in", "[threads]") {
+    const pid_t child = fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        auto code = test::make_code(k_ret43);
+        if (code.address() == 0) {
+            _exit(3);
+        }
+        g_cancel_target = code.address();
+        pthread_t spinner {};
+        pthread_t installer {};
+        if (pthread_create(&spinner, nullptr, &spin_forever, nullptr) != 0 ||
+            pthread_create(&installer, nullptr, &install_with_pending_cancel, nullptr) != 0) {
+            _exit(4);
+        }
+        if (!child_wait([] { return g_installer_ready.load(); })) {
+            _exit(5);
+        }
+        pthread_cancel(installer);
+        g_cancel_pending.store(true);
+        void *ret = nullptr;
+        pthread_join(installer, &ret);
+        if (ret != PTHREAD_CANCELED) {
+            _exit(6);
+        }
+        if (!g_installed.load()) {
+            _exit(7);
+        }
+        const auto before = g_child_spins.load();
+        if (!child_wait([&] { return g_child_spins.load() > before; })) {
+            _exit(8);
+        }
+        g_cancel_hook.reset();
+        auto h = inline_hook<int()>::create(code.as<int()>(), &seven);
+        if (!h || code.as<int()>()() != 7) {
+            _exit(9);
+        }
+        if (!h->disable() || code.as<int()>()() != 43) {
+            _exit(10);
+        }
+        _exit(0);
+    }
+    const int status = wait_child(child);
+    INFO("child status " << status);
+    REQUIRE(status != -1);
+    REQUIRE(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
 TEST_CASE("concurrent installs from two threads", "[threads]") {
     std::array codes {test::make_code(k_ret43), test::make_code(k_ret43)};
     REQUIRE(codes[0].address() != 0);

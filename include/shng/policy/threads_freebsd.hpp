@@ -94,6 +94,7 @@ namespace shng::threads {
     /// mapped before the first signal is sent and unmapped after the thaw; a pass that outgrows it
     /// maps a larger one, with system calls only. Allocates nothing from the heap and takes no
     /// other lock while any thread is parked.
+    /// The calling thread cannot be cancelled while it runs.
     template<int Offset = 0>
     struct freebsd_signal_stop {
         static_assert(Offset >= 0);
