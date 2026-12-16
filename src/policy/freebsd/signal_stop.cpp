@@ -296,11 +296,13 @@ namespace shng::detail::freeze {
         /// ITSTATE: IT[1:0] in bits 26:25, IT[7:2] in bits 15:10.
         constexpr std::uint32_t k_cpsr_it = (0x3U << 25) | (0x3FU << 10);
 
-        // The sigframe the kernel builds below the interrupted sp ends with the VFP context, so
-        // the word just below sp is either that struct's tail padding or alignment slack, and
-        // sigreturn reads nothing from it: sendsig (sys/arm/arm/exec_machdep.c) and
-        // freebsd32_sendsig (sys/arm64/arm64/freebsd32_machdep.c) place the frame at
-        // (sp - sizeof frame) & ~7, and the frame ends with sf_vfp.
+        // Without an alternate stack the sigframe the kernel builds below the interrupted sp ends
+        // with the VFP context, so the word just below sp is either that struct's tail padding
+        // or alignment slack, and sigreturn reads nothing from it: sendsig
+        // (sys/arm/arm/exec_machdep.c) and freebsd32_sendsig
+        // (sys/arm64/arm64/freebsd32_machdep.c) place the frame at (sp - sizeof frame) & ~7, and
+        // the frame ends with sf_vfp. A thread with an alternate stack gets the frame there and
+        // its own stack below sp stays untouched.
         static_assert(sizeof(mcontext_vfp_t) - offsetof(mcontext_vfp_t, mcv_fpscr) -
                           sizeof(mcontext_vfp_t {}.mcv_fpscr) >=
                       4);

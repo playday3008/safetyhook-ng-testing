@@ -28,7 +28,7 @@ namespace shng::threads {
     ///
     /// Takes the first real-time signal in [SIGRTMIN + Offset, SIGRTMAX] whose disposition is
     /// SIG_DFL, so a signal the host uses is never touched, and installs a handler on it with
-    /// SA_SIGINFO | SA_RESTART. Every thread in a kern.proc.pid snapshot taken with
+    /// SA_SIGINFO | SA_ONSTACK | SA_RESTART. Every thread in a kern.proc.pid snapshot taken with
     /// KERN_PROC_INC_THREAD is sent the signal with a thread-directed sigqueue and waits in the
     /// handler on a umtx word; the snapshot is taken again after each wave until a pass finds no
     /// new thread. The kernel fills the snapshot under the process lock, so it never misses a

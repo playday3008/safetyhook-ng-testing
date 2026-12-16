@@ -502,7 +502,7 @@ namespace shng::detail::freeze {
 
         struct sigaction ours {};
         ours.sa_sigaction = &on_signal;
-        ours.sa_flags     = SA_SIGINFO | SA_RESTART;
+        ours.sa_flags     = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
         // A parked thread runs no host handler, which could execute the code being patched.
         sigfillset(&ours.sa_mask);
 

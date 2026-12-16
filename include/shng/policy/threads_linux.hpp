@@ -28,9 +28,9 @@ namespace shng::threads {
     ///
     /// Takes the first real-time signal in [SIGRTMIN + Offset, SIGRTMAX] whose disposition is
     /// SIG_DFL, so a signal the host uses is never touched, and installs a handler on it with
-    /// SA_SIGINFO | SA_RESTART. Every thread listed in /proc/self/task is sent the signal and
-    /// waits in the handler on a futex; the list is read again after each wave until a pass
-    /// finds no new thread and lists as many threads as /proc/self/status counts before and
+    /// SA_SIGINFO | SA_ONSTACK | SA_RESTART. Every thread listed in /proc/self/task is sent the
+    /// signal and waits in the handler on a futex; the list is read again after each wave until a
+    /// pass finds no new thread and lists as many threads as /proc/self/status counts before and
     /// after it (a thread that exits while the listing stands on it ends the listing early).
     /// A thread that has exited but is still listed, such as a zombie thread-group leader, is
     /// skipped. Once `fn` succeeds, a parked thread whose instruction pointer equals some

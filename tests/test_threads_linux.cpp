@@ -231,6 +231,46 @@ TEST_CASE("ip inside stolen bytes is moved to trampoline", "[threads]") {
     CHECK(result.load() == 42);
 }
 
+struct flags_memory {
+    static inline std::atomic<int> sa_flags {-1};
+    static inline std::atomic<int> sig {0};
+
+    static void prepare() { memory::posix_mprotect::prepare(); }
+    static auto protect(std::uintptr_t address, std::size_t size, os::access prot)
+        -> std::expected<memory::restore_token, error> {
+        return memory::posix_mprotect::protect(address, size, prot);
+    }
+    static void restore(const memory::restore_token &token) {
+        memory::posix_mprotect::restore(token);
+    }
+    static auto write(std::uintptr_t address, std::span<const std::uint8_t> bytes)
+        -> std::expected<void, error> {
+        struct sigaction cur {};
+        if (sigaction(sig.load(), nullptr, &cur) == 0) {
+            sa_flags.store(cur.sa_flags);
+        }
+        return memory::posix_mprotect::write(address, bytes);
+    }
+};
+
+TEST_CASE("signal_stop takes the stop signal on the alternate stack", "[threads]") {
+    using flags_hook = inline_hook<int(), with_memory<stop_policies, flags_memory>>;
+    auto code        = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+
+    const int sig = first_default_rt_signal();
+    REQUIRE(sig != 0);
+    flags_memory::sig.store(sig);
+    flags_memory::sa_flags.store(-1);
+    auto h = flags_hook::create(code.as<int()>(), &seven);
+    REQUIRE(h.has_value());
+
+    const int flags = flags_memory::sa_flags.load();
+    REQUIRE(flags != -1);
+    CHECK((flags & SA_ONSTACK) != 0);
+    CHECK((flags & SA_SIGINFO) != 0);
+}
+
 TEST_CASE("signal_stop stops threads that are being created", "[threads]") {
     using marking_hook = inline_hook<int(), with_memory<stop_policies, marking_memory>>;
     auto code          = test::make_code(k_ret43);
