@@ -182,8 +182,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y "${packages[@]}" qemu-utils xorriso rsync
 
-      # Only the verified downloads are cached: the overlay, seed, key and run state are made
-      # afresh by each job. The key changes with the image pins in tools/linux-vm.sh.
+      # The verified downloads are cached under one key, which changes with the image pins in
+      # tools/linux-vm.sh. The overlay, seed and key of a glibc guest are cached under another, so
+      # the first boot's provisioning runs once per change to them. The ssh key is cached with the
+      # overlay because the seed that provisioned the overlay carries its public half; it opens
+      # only a loopback guest inside one job.
       - name: Key the guest's downloads
         id: guest-key
         if: matrix.guest
@@ -200,6 +203,12 @@ jobs:
             END { exit !seen }
           ' tools/linux-vm.sh)
           echo "key=linux-guest-$SHNG_TEST_GUEST-$(printf '%s\n' "$config" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          # The overlay is also what the seed and the overlay check make of the image.
+          disk=$(awk '
+            /^(make_seed|prepare_disk)\(\) \{$/ { fn = 1 }
+            fn { print; if ($0 == "}") fn = 0 }
+          ' tools/linux-vm.sh)
+          echo "disk-key=linux-guest-disk-$SHNG_TEST_GUEST-$(printf '%s\n%s\n' "$config" "$disk" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
       - name: Restore the guest's downloads
         id: guest-cache
@@ -214,6 +223,34 @@ jobs:
             ~/.cache/safetyhook-ng/linux/${{ matrix.guest }}/SHA256SUMS-*
             ~/.cache/safetyhook-ng/linux/${{ matrix.guest }}/SHA512SUMS-*
             !~/.cache/safetyhook-ng/linux/${{ matrix.guest }}/*.part
+
+      - name: Restore the guest's provisioned disk
+        id: disk-cache
+        if: contains(fromJSON('["arm32-glibc","rv64-glibc"]'), matrix.guest)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.guest-key.outputs.disk-key }}
+          path: &guest-disk |
+            ~/.cache/safetyhook-ng/linux/${{ matrix.guest }}/overlay.qcow2
+            ~/.cache/safetyhook-ng/linux/${{ matrix.guest }}/overlay.id
+            ~/.cache/safetyhook-ng/linux/${{ matrix.guest }}/seed/
+            ~/.cache/safetyhook-ng/linux/${{ matrix.guest }}/seed.iso
+            ~/.cache/safetyhook-ng/linux/${{ matrix.guest }}/id_ed25519
+            ~/.cache/safetyhook-ng/linux/${{ matrix.guest }}/id_ed25519.pub
+
+      # The first boot installs the guest's packages, which takes most of an hour under TCG. The
+      # tests boot the guest again from the overlay this leaves.
+      - name: Provision the guest
+        id: provision
+        if: ${{ contains(fromJSON('["arm32-glibc","rv64-glibc"]'), matrix.guest) && steps.disk-cache.outputs.cache-hit != 'true' }}
+        run: tools/linux-vm.sh "$SHNG_TEST_GUEST" --ssh true && tools/linux-vm.sh "$SHNG_TEST_GUEST" --stop
+
+      - name: Save the guest's provisioned disk
+        if: ${{ steps.provision.outcome == 'success' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.guest-key.outputs.disk-key }}
+          path: *guest-disk
 
       - name: Static
         if: ${{ !cancelled() && contains(matrix.variants, 'static') }}
