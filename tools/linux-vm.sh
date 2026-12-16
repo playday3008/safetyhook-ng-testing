@@ -281,9 +281,10 @@ ssh_opts=(-i "$key" -p "$port"
 ssh_as() {
     local user=$1
     shift
-    # The command is built on this side, quoted for the guest shell.
+    # The command is built on this side, quoted for the guest shell. -n keeps ssh from consuming
+    # the caller's stdin, which no command run through here reads.
     # shellcheck disable=SC2029
-    ssh "${ssh_opts[@]}" "$user@127.0.0.1" "$@"
+    ssh -n "${ssh_opts[@]}" "$user@127.0.0.1" "$@"
 }
 
 guest() {
@@ -815,6 +816,16 @@ if [[ $# -gt 0 && ($1 == debug || $1 == release) ]]; then
     config=$1
     shift
 fi
+
+# The script passes its own -E, and a second one replaces it, which would run the cases it leaves
+# out.
+for arg in "$@"; do
+    case $arg in
+        -E | --exclude-regex | --exclude-regex=*)
+            die "$arg replaces the exclusion this script passes to ctest; select tests with -R instead"
+            ;;
+    esac
+done
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 host_build=$repo/build/$preset
