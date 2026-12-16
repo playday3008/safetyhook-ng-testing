@@ -953,11 +953,9 @@ if [[ $# -gt 0 ]]; then
     log "the [breakpoint] aggregates run only without ctest arguments"
     exit "$rc"
 fi
-# ctest's limit for the aggregates.
-pattern='^ *set_tests_properties(\[=\[breakpoint\.hooks\]=\] .* TIMEOUT "\([0-9]*\)".*'
-limit=$(sed -n "s/$pattern/\\1/p" "$host_build/tests/CTestTestfile.cmake" | head -n 1)
-[[ -n $limit ]] ||
-    die "$host_build/tests/CTestTestfile.cmake has no TIMEOUT for breakpoint.hooks"
+# ctest's limit for the aggregates, from where tests/CMakeLists.txt sets it.
+limit=$(sed -n 's/^set(SHNG_AGGREGATE_TEST_TIMEOUT \([0-9]*\))$/\1/p' "$repo/tests/CMakeLists.txt")
+[[ -n $limit ]] || die "$repo/tests/CMakeLists.txt sets no SHNG_AGGREGATE_TEST_TIMEOUT"
 spec=("[breakpoint]")
 for name in "${left_out[@]}"; do
     # In a Catch test spec a comma or a backslash is syntax even between quotes, and a quote ends
@@ -965,11 +963,11 @@ for name in "${left_out[@]}"; do
     # shellcheck disable=SC2001
     spec+=("~\"$(sed 's/[\\,"]/\\&/g' <<<"$name")\"")
 done
-# The Thumb run, where the build has breakpoint.hooks.thumb, sets what ctest sets for it.
+# The arm32 guests also run it the way ctest runs breakpoint.hooks.thumb.
 thumbs=("")
-if grep -q '\[=\[breakpoint\.hooks\.thumb\]=\]' "$host_build/tests/CTestTestfile.cmake"; then
-    thumbs+=(SHNG_TEST_BREAKPOINT_THUMB=1)
-fi
+case $guest_name in
+    arm32-*) thumbs+=(SHNG_TEST_BREAKPOINT_THUMB=1) ;;
+esac
 # --durations names each case that ran.
 for thumb in "${thumbs[@]}"; do
     log "running the [breakpoint] aggregate${thumb:+ with $thumb} without them"
