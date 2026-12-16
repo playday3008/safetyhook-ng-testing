@@ -150,6 +150,7 @@ namespace shng::detail::freeze {
                 .internal = sigismember(&kp.ki_sigmask, SIGTHR) == 1,
                 .worker   = false,
                 .asleep   = off_cpu && (kp.ki_stat == SSTOP || interruptible),
+                .pending  = sigismember(&kp.ki_siglist, sig) == 1,
                 .cpu_ns   = static_cast<std::uint64_t>(kp.ki_runtime) * 1000U,
                 .valid    = true,
             };
@@ -215,9 +216,12 @@ namespace shng::detail::freeze {
         }
     }
 
-    /// Reads the thread's record: ki_sigmask (its td_sigmask), ki_stat, ki_tdflags, ki_oncpu
-    /// and ki_runtime. Answers from one snapshot per pass of the arrival wait. A thread that
-    /// changes after that snapshot is seen so on the next pass.
+    /// Reads the thread's record: ki_sigmask (its td_sigmask), ki_siglist (its td_siglist, the
+    /// signals queued to the thread, which the freeze queues the stop signal as), ki_stat,
+    /// ki_tdflags, ki_oncpu and ki_runtime. fill_kinfo_thread (kern_proc.c) copies the two sets
+    /// under the process lock and the thread lock, so they are one reading. Answers from one
+    /// snapshot per pass of the arrival wait. A thread that changes after that snapshot is seen so
+    /// on the next pass.
     auto sample(pid_t tid, int sig) -> thread_sample {
         if (!g_pass_listed) {
             g_pass_ok     = snapshot() == 0;
@@ -422,6 +426,9 @@ namespace shng::detail {
                                  std::span<const threads::ip_map>                   maps,
                                  detail::function_ref<std::expected<void, error>()> fn,
                                  const options &o) -> std::expected<void, error> {
+        if (auto registered = freeze::ensure_fork_handler(); !registered) {
+            return std::unexpected {registered.error()};
+        }
         if (!freeze_lock_try_acquire(o.lock_timeout_ms)) {
             return make_error(errc::thread_freeze_failed);
         }

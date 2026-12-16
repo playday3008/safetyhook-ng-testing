@@ -36,7 +36,7 @@ namespace shng::threads {
     /// skipped. Once `fn` succeeds, a parked thread whose instruction pointer equals some
     /// `maps[i].from` resumes at `maps[i].to`; if `fn` fails, no thread is moved. The old
     /// action is restored, with any undelivered instance of the signal discarded, before
-    /// returning.
+    /// returning, unless a thread left behind still holds the signal (see below).
     ///
     /// Every thread is sent the signal, and one that has it blocked takes it the moment it unblocks
     /// it. A kernel worker of the process, a task with PF_IO_WORKER or PF_USER_WORKER in the flags
@@ -55,8 +55,8 @@ namespace shng::threads {
     ///   time since it was found. Until then it is waited for.
     /// Once every thread still awaited is one these rules leave behind, and a poll finds as many
     /// threads parked as the poll before, the freeze goes on without them, their signal still
-    /// queued (if one unblocks it while `fn` runs, it parks then; otherwise the final SIG_IGN
-    /// discards it). A thread these rules still wait for at `o.freeze_timeout_ms` fails the freeze.
+    /// queued (if one unblocks it while `fn` runs, it parks then; for one that unblocks it later,
+    /// see below). A thread these rules still wait for at `o.freeze_timeout_ms` fails the freeze.
     ///
     /// A thread that blocks the signal only after it was sent it is not left behind in that pass,
     /// as it may have taken the signal in sigwaitinfo. If such a thread is among the threads still
@@ -82,6 +82,35 @@ namespace shng::threads {
     /// can receive the stop signal. sigwaitinfo unblocks them for the wait, so such a thread can
     /// take one instance of the stop signal per pass and the pass is given up; the freeze fails by
     /// timeout if every pass finds that thread back in sigwaitinfo.
+    ///
+    /// A thread left behind that still holds its signal when the freeze ends is moved when it takes
+    /// it. If `fn` succeeded with maps, the freeze keeps them, and the handler moves the context
+    /// the late signal interrupted through them and through those of every later freeze that kept
+    /// its own, oldest first; if a freeze is running then, the thread also parks in it and is moved
+    /// through its maps last. The context waited with the signal blocked, so it has not moved since
+    /// the freeze went on: the case this serves is a thread whose context sits at some
+    /// `maps[i].from` while it runs a signal handler whose sa_mask holds the stop signal, which
+    /// takes the signal as that handler returns, before the context runs again. A later freeze
+    /// queues no second instance to a thread that still holds one, and keeps its maps for that
+    /// thread as well. A thread that takes its instance in sigwaitinfo is not moved. So the signal
+    /// can stay claimed, with the handler installed, after `run_frozen` returns, for as long as a
+    /// thread left behind by a freeze with maps still holds it; later freezes use the same signal,
+    /// except one whose range leaves it out, which gives it back first, keeping nothing. It is
+    /// given back, with any undelivered instance discarded, at the end of the first freeze that
+    /// finds every such thread served or gone, when the library is unloaded or the process exits,
+    /// and in the child of fork(). Each freeze keeps at most 64 maps for at most 8 threads, and at
+    /// most 4 freezes are kept at a time. A freeze that needs more, or finds 4 kept, keeps nothing:
+    /// it gives the signal back as above, and every thread kept so far resumes without the kept
+    /// maps, as one left behind does when nothing is kept, and so does every thread kept once 16384
+    /// passes have run since the signal was last given back. A kept thread that parks as a late
+    /// thread in the freeze that keeps nothing is moved by that freeze's maps alone. A host that
+    /// installs its own handler on the kept signal receives the instances still queued, SI_QUEUE
+    /// from this process; the next freeze finds the handler gone, forgets everything kept without
+    /// restoring an action, and claims a signal anew. A thread stopped (SIGSTOP or a debugger)
+    /// inside the handler holds up freezes: one stopped while a freeze releases its threads keeps
+    /// that freeze, and with it `run_frozen` and the freeze lock, waiting until the thread
+    /// continues, as a stopped parked thread does; one stopped between freezes, while it applies
+    /// kept maps, fails the next freeze at `o.freeze_timeout_ms`.
     ///
     /// Only the context the signal interrupted is moved. A parked thread that was itself inside
     /// another signal handler returns to that handler, and the context the handler interrupted

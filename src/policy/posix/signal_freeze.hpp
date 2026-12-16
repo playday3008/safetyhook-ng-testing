@@ -28,6 +28,7 @@ namespace shng::detail::freeze {
         bool          internal {}; // mask shows a libc-internal block
         bool          worker {};   // kernel worker of the process; runs no user code
         bool          asleep {};   // in an interruptible sleep or stopped
+        bool          pending {};  // stop signal queued to the thread, read with `blocked`
         std::uint64_t cpu_ns {};   // CPU time the thread has consumed
         bool          valid {};    // false if it could not be read
     };
@@ -54,8 +55,9 @@ namespace shng::detail::freeze {
     auto send(pid_t tid, const siginfo_t &info) -> int;
 
     /// Reads thread `tid` now: whether it has `sig` blocked, so it cannot take the signal before
-    /// it unblocks it, and how it is scheduled. A sample that cannot be read has `valid` false
-    /// and every other field zero.
+    /// it unblocks it, whether an instance of `sig` is queued to it, and how it is scheduled.
+    /// The mask and the queued signals come from one reading. A sample that cannot be read has
+    /// `valid` false and every other field zero.
     auto sample(pid_t tid, int sig) -> thread_sample;
 
     /// Starts one pass of the arrival wait over the pending slots. Until the next call,
@@ -104,10 +106,22 @@ namespace shng::detail::freeze {
     /// any thread, then restores `old`.
     void release_signal(int sig, const struct sigaction &old);
 
+    /// The signal run() keeps claimed for threads a finished freeze went on without, which the
+    /// next freeze with offset 0 uses; 0 if none is kept.
+    auto kept_signal() -> int;
+
+    /// Registers, once per process, the fork handler that drops in the child what run() kept
+    /// for threads of the parent. Called before the freeze lock is taken: pthread_atfork takes
+    /// libc's atfork lock, which a forking thread holds while its prepare handlers wait for
+    /// other locks. Fails with errc::bad_allocation or errc::not_supported, with the error of
+    /// pthread_atfork in `os_code`.
+    auto ensure_fork_handler() -> std::expected<void, error>;
+
     /// Parks every other thread of the process in a handler on a free real-time signal in
     /// [SIGRTMIN + offset, SIGRTMAX] while `fn` runs, and remaps their instruction pointers
-    /// through `maps` once `fn` succeeded. The contract is the one threads::linux_signal_stop
-    /// documents.
+    /// through `maps` once `fn` succeeded. A thread it goes on without that still holds the
+    /// signal is remapped when it takes it. The contract is the one threads::linux_signal_stop
+    /// documents. Call ensure_fork_handler() first.
     auto run(int                                        offset,
              std::span<const threads::ip_map>           maps,
              function_ref<std::expected<void, error>()> fn,

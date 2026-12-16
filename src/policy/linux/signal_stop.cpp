@@ -152,15 +152,72 @@ namespace shng::detail::freeze {
             return -1;
         }
 
-        /// Reads the number after `key` from the status file open on `fd` in `base` (10 or 16),
-        /// and closes `fd`. `key` starts with the newline before the field: "Name:" is always
-        /// the first line, so no field sought starts the file.
-        auto status_field(int fd, std::string_view key, unsigned base)
-            -> std::optional<std::uint64_t> {
-            std::size_t           matched = 0;
-            std::uint64_t         value   = 0;
+        /// What status_fields() has read so far: the key it looks for next and how much of it,
+        /// or that key's number, once the key matched.
+        class field_scan {
+          public:
+            field_scan(std::span<const std::string_view> keys,
+                       unsigned                          base,
+                       std::span<std::uint64_t>          out)
+                : keys_(keys),
+                  base_(base),
+                  out_(out) {}
+
+            [[nodiscard]] auto done() const -> bool { return next_ == keys_.size(); }
+
+            /// Takes the next character of the file; not called once done().
+            void take(char c) {
+                // Indices bounded by done() and the key length.
+                // NOLINTBEGIN(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                const std::string_view key = keys_[next_];
+                if (matched_ == key.size()) {
+                    const int digit = hex_value(c);
+                    if (digit >= 0 && std::cmp_less(digit, base_)) {
+                        value_ = (value_ * base_) + static_cast<std::uint64_t>(digit);
+                        return;
+                    }
+                    out_[next_++] = value_;
+                    value_        = 0;
+                    matched_      = c == '\n' ? 1 : 0;
+                } else if (c == key[matched_]) {
+                    ++matched_;
+                } else {
+                    matched_ = c == '\n' ? 1 : 0;
+                }
+                // NOLINTEND(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+            }
+
+            /// Ends the scan at the end of the file; true if every key had its number.
+            auto finish() -> bool {
+                // Indices bounded by done().
+                // NOLINTBEGIN(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                if (!done() && matched_ == keys_[next_].size()) {
+                    out_[next_++] = value_;
+                }
+                // NOLINTEND(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                return done();
+            }
+
+          private:
+            std::span<const std::string_view> keys_;
+            unsigned                          base_;
+            std::span<std::uint64_t>          out_;
+            std::size_t                       next_ {};
+            std::size_t                       matched_ {};
+            std::uint64_t                     value_ {};
+        };
+
+        /// Reads the number after each of `keys`, in the order the status file open on `fd` lists
+        /// them, in `base` (10 or 16) into `out`, and closes `fd`. False if one is missing. Each
+        /// key starts with the newline before the field: "Name:" is always the first line, so no
+        /// field sought starts the file.
+        auto status_fields(int                               fd,
+                           std::span<const std::string_view> keys,
+                           unsigned                          base,
+                           std::span<std::uint64_t>          out) -> bool {
+            field_scan            scan {keys, base, out};
             std::array<char, 256> buf {};
-            for (;;) {
+            while (!scan.done()) {
                 const auto n = ::read(fd, buf.data(), buf.size());
                 if (n < 0 && errno == EINTR) {
                     continue;
@@ -168,31 +225,15 @@ namespace shng::detail::freeze {
                 if (n <= 0) {
                     break;
                 }
-                for (std::size_t i = 0; std::cmp_less(i, n); ++i) {
-                    // Index bounded by the loop or capacity guard.
-                    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
-                    const char c = buf[i];
-                    if (matched == key.size()) {
-                        const int digit = hex_value(c);
-                        if (digit < 0 || std::cmp_greater_equal(digit, base)) {
-                            ::close(fd);
-                            return value;
-                        }
-                        value = (value * base) + static_cast<std::uint64_t>(digit);
-                        // matched < key.size() on this branch.
-                        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
-                    } else if (c == key[matched]) {
-                        ++matched;
-                    } else {
-                        matched = c == '\n' ? 1 : 0;
+                for (const char c : std::span {buf}.first(static_cast<std::size_t>(n))) {
+                    if (scan.done()) {
+                        break;
                     }
+                    scan.take(c);
                 }
             }
             ::close(fd);
-            if (matched == key.size()) {
-                return value;
-            }
-            return std::nullopt;
+            return scan.finish();
         }
 
         /// The number of threads in the process, from /proc/self/status, if it can be read.
@@ -201,7 +242,12 @@ namespace shng::detail::freeze {
             if (fd < 0) {
                 return std::nullopt;
             }
-            return status_field(fd, "\nThreads:\t", 10);
+            constexpr std::array<std::string_view, 1> keys {"\nThreads:\t"};
+            std::array<std::uint64_t, 1>              count {};
+            if (!status_fields(fd, keys, 10, count)) {
+                return std::nullopt;
+            }
+            return count.front();
         }
 
         auto parse_tid(const char *name) -> pid_t {
@@ -281,8 +327,10 @@ namespace shng::detail::freeze {
         return errno;
     }
 
-    /// Reads the thread's CPU-time clock, then its stat file, then the SigBlk mask in its status
-    /// file.
+    /// Reads the thread's CPU-time clock, then its stat file, then the SigPnd and SigBlk masks in
+    /// its status file, which the kernel fills under one hold of the thread's signal lock
+    /// (fs/proc/array.c task_sig). SigPnd holds the signals queued to the thread itself, as the
+    /// freeze queues the stop signal.
     auto sample(pid_t tid, int sig) -> thread_sample {
         const auto cpu_ns = thread_cpu_ns(tid);
         if (!cpu_ns) {
@@ -296,16 +344,20 @@ namespace shng::detail::freeze {
         if (fd < 0) {
             return {};
         }
-        // The mask is in hex, the bit for signal n at n - 1.
-        const auto mask = status_field(fd, "\nSigBlk:\t", 16);
-        if (!mask) {
+        // The masks are in hex, the bit for signal n at n - 1.
+        constexpr std::array<std::string_view, 2> keys {"\nSigPnd:\t", "\nSigBlk:\t"};
+        std::array<std::uint64_t, 2>              masks {};
+        if (!status_fields(fd, keys, 16, masks)) {
             return {};
         }
+        const auto [pending, blocked] = masks;
+        const auto bit                = static_cast<unsigned>(sig - 1);
         return {
-            .blocked  = ((*mask >> (sig - 1)) & 1U) != 0,
-            .internal = (*mask & k_internal_mask) != 0,
+            .blocked  = ((blocked >> bit) & 1U) != 0,
+            .internal = (blocked & k_internal_mask) != 0,
             .worker   = (stat->flags & (k_pf_io_worker | k_pf_user_worker)) != 0,
             .asleep   = stat->state == 'S' || stat->state == 'T' || stat->state == 't',
+            .pending  = ((pending >> bit) & 1U) != 0,
             .cpu_ns   = *cpu_ns,
             .valid    = true,
         };
@@ -407,6 +459,9 @@ namespace shng::detail {
                          std::span<const threads::ip_map>                   maps,
                          detail::function_ref<std::expected<void, error>()> fn,
                          const options &o) -> std::expected<void, error> {
+        if (auto registered = freeze::ensure_fork_handler(); !registered) {
+            return std::unexpected {registered.error()};
+        }
         return freeze::run(offset, maps, fn, o);
     }
 } // namespace shng::detail

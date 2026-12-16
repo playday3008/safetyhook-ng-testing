@@ -21,6 +21,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <span>
+#include <string>
 #include <string_view>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -485,7 +486,7 @@ TEST_CASE("signal_stop takes the stop signal on the alternate stack", "[threads]
     auto code        = test::make_code(k_ret43);
     REQUIRE(code.address() != 0);
 
-    const int sig = first_default_rt_signal();
+    const int sig = stop_signal();
     REQUIRE(sig != 0);
     flags_memory::sig.store(sig);
     flags_memory::sa_flags.store(-1);
@@ -999,8 +1000,220 @@ TEST_CASE("signal_stop goes on without a thread that keeps the signal blocked", 
     CHECK(code.as<int()>()() == 43);
 }
 
+namespace {
+    /// Runs `body` in a forked child `runs` times; each child must exit 0.
+    template<class Body>
+    void in_children(int runs, Body body) {
+        for (int run = 0; run < runs; ++run) {
+            const pid_t child = fork();
+            REQUIRE(child >= 0);
+            if (child == 0) {
+                body();
+            }
+            const int status = wait_child(child);
+            INFO("run " << run << " child status " << status);
+            REQUIRE(status != -1);
+            REQUIRE(WIFEXITED(status));
+            CHECK(WEXITSTATUS(status) == 0);
+        }
+    }
+
+    /// Options for the late-signal cases. The absolute form on ARM64 clobbers x16, which k_spin
+    /// leaves dead. RV64 ignores it.
+    auto late_options() -> options {
+        options o;
+        o.allow_scratch_clobber = true;
+        o.freeze_timeout_ms     = 1000 * time_scale();
+        return o;
+    }
+
+    using spin_hook = inline_hook<spin_fn, with_patch<stop_policies, spin_patch>>;
+} // namespace
+
+TEST_CASE("signal_stop moves a thread that took the signal after the freeze", "[threads]") {
+    // The signal interrupts the worker at a mapped address only when it lands past the loop's
+    // first instruction, so the child runs several times.
+    in_children(5, [] { late_signal_child<spin_hook>(late_options(), &current_tid); });
+}
+
+#ifdef SHNG_TEST_INTERNALS
+// join_memory recognises the parked thread with the freeze's own sample().
+TEST_CASE("signal_stop parks a thread that takes its late signal during the next freeze",
+          "[threads]") {
+    using join_hook =
+        inline_hook<spin_fn, with_memory<with_patch<stop_policies, spin_patch>, join_memory>>;
+    in_children(3, [] { late_join_child<join_hook>(late_options(), &current_tid); });
+}
+#endif
+
+TEST_CASE("signal_stop moves a late thread through every freeze kept since it was left",
+          "[threads]") {
+    in_children(3, [] { late_composition_child<spin_hook>(late_options(), &current_tid); });
+}
+
+namespace {
+    /// A thread that blocks every real-time signal for good and sleeps on a pipe. drain() has it
+    /// take every queued real-time signal with sigtimedwait; wake() ends it.
+    class blocked_sleeper {
+      public:
+        blocked_sleeper() {
+            REQUIRE(::pipe2(fds_.data(), O_CLOEXEC) == 0);
+            thread_ = std::thread([this]() -> void { run(); });
+            wait_for([&]() -> bool { return tid_.load() != 0; });
+            for (int i = 0; i < 5000 && task_state(tid_.load()) != 'S'; ++i) {
+                std::this_thread::sleep_for(1ms);
+            }
+            REQUIRE(task_state(tid_.load()) == 'S');
+        }
+        blocked_sleeper(const blocked_sleeper &)                     = delete;
+        auto operator=(const blocked_sleeper &) -> blocked_sleeper & = delete;
+        blocked_sleeper(blocked_sleeper &&)                          = delete;
+        auto operator=(blocked_sleeper &&) -> blocked_sleeper &      = delete;
+        ~blocked_sleeper() {
+            wake();
+            ::close(fds_.at(0));
+            ::close(fds_.at(1));
+        }
+
+        /// How many instances of a freeze's signal the thread had queued, which it takes with
+        /// sigtimedwait; it keeps the signals blocked and sleeps again.
+        auto drain() -> int {
+            drained_.store(-1);
+            command('d');
+            for (int i = 0; i < 5000 && drained_.load() < 0; ++i) {
+                std::this_thread::sleep_for(1ms);
+            }
+            return drained_.load();
+        }
+
+        /// Lets the thread end and joins it.
+        void wake() {
+            if (thread_.joinable()) {
+                command('q');
+                thread_.join();
+            }
+        }
+
+      private:
+        void command(char c) { [[maybe_unused]] const ssize_t sent = ::write(fds_.at(1), &c, 1); }
+
+        void run() {
+            const sigset_t set = rt_set();
+            pthread_sigmask(SIG_BLOCK, &set, nullptr);
+            tid_.store(current_tid());
+            for (;;) {
+                char       c = 0;
+                const auto n = ::read(fds_.at(0), &c, 1);
+                if (n < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (n != 1 || c != 'd') {
+                    return;
+                }
+                int       count = 0;
+                siginfo_t info {};
+                timespec  none {};
+                while (sigtimedwait(&set, &info, &none) > 0) {
+                    count += static_cast<int>(info.si_code == SI_QUEUE && info.si_pid == getpid());
+                }
+                drained_.store(count);
+            }
+        }
+
+        std::array<int, 2> fds_ {-1, -1};
+        std::atomic<pid_t> tid_ {0};
+        std::atomic<int>   drained_ {0};
+        std::thread        thread_;
+    };
+} // namespace
+
+TEST_CASE("signal_stop does not queue a second signal to a thread that still holds one",
+          "[threads]") {
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    blocked_sleeper sleeper;
+
+    // Three freezes with maps, each of which goes on without the sleeper and keeps its maps for
+    // it. A second instance would make it take the second freeze's maps twice.
+    options o;
+    o.freeze_timeout_ms = 1000 * time_scale();
+    auto h              = ret43_hook::create(code.as<int()>(), &seven, o);
+    REQUIRE(h.has_value());
+    const auto off = h->disable();
+    INFO("disable " << test::describe(off));
+    REQUIRE(off.has_value());
+    const auto on = h->enable();
+    INFO("enable " << test::describe(on));
+    REQUIRE(on.has_value());
+    const int held = sleeper.drain();
+    h->reset();
+
+    CHECK(held == 1);
+    CHECK(code.as<int()>()() == 43);
+}
+
+TEST_CASE("signal_stop gives the signal back once no thread holds a late one", "[threads]") {
+    const int sig = stop_signal();
+    REQUIRE(sig != 0);
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    blocked_sleeper sleeper;
+
+    options o;
+    o.freeze_timeout_ms = 1000 * time_scale();
+    auto h              = ret43_hook::create(code.as<int()>(), &seven, o);
+    REQUIRE(h.has_value());
+    // The sleeper was left behind with the signal queued, so the handler stays.
+    struct sigaction kept {};
+    REQUIRE(sigaction(sig, nullptr, &kept) == 0);
+    CHECK((kept.sa_flags & SA_SIGINFO) != 0);
+    h->reset();
+
+    sleeper.wake();
+    auto again = ret43_hook::create(code.as<int()>(), &seven, o);
+    REQUIRE(again.has_value());
+    again->reset();
+
+    struct sigaction now {};
+    REQUIRE(sigaction(sig, nullptr, &now) == 0);
+    CHECK((now.sa_flags & SA_SIGINFO) == 0);
+    CHECK(now.sa_handler == SIG_DFL);
+}
+
+TEST_CASE("signal_stop gives the signal back once a thread took its signal in sigtimedwait",
+          "[threads]") {
+    const int sig = stop_signal();
+    REQUIRE(sig != 0);
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    blocked_sleeper sleeper;
+
+    options o;
+    o.freeze_timeout_ms = 1000 * time_scale();
+    auto h              = ret43_hook::create(code.as<int()>(), &seven, o);
+    REQUIRE(h.has_value());
+    h->reset();
+    struct sigaction kept {};
+    REQUIRE(sigaction(sig, nullptr, &kept) == 0);
+    REQUIRE((kept.sa_flags & SA_SIGINFO) != 0);
+    CHECK(sleeper.drain() == 1);
+
+    // The sleeper holds nothing now and still blocks the signal, so the next freeze drops what
+    // was kept for it. With no maps, that freeze keeps nothing of its own.
+    const auto frozen = threads::linux_signal_stop<>::run_frozen<memory::posix_mprotect>(
+        {},
+        []() -> std::expected<void, error> { return {}; },
+        o);
+    REQUIRE(frozen.has_value());
+
+    struct sigaction now {};
+    REQUIRE(sigaction(sig, nullptr, &now) == 0);
+    CHECK((now.sa_flags & SA_SIGINFO) == 0);
+    CHECK(now.sa_handler == SIG_DFL);
+}
+
 TEST_CASE("signal_stop retries when a thread takes the signal and then blocks it", "[threads]") {
-    const int sig = first_default_rt_signal();
+    const int sig = stop_signal();
     REQUIRE(sig != 0);
     // The first pass finds the waiter not blocking the signal, then its sigwaitinfo takes the
     // signal, and it never reaches the handler. Only a fresh pass, which finds it blocking the

@@ -4,9 +4,11 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <expected>
@@ -35,8 +37,17 @@ namespace shng::detail::freeze {
         /// thread-group leader that exited while other threads run) but runs no user code;
         /// `worker` is a kernel worker of the process, which runs no user code and is never sent
         /// the signal; `blocked` had the signal blocked from before it was sent it until the
-        /// freeze went on without it, so it is no longer waited for.
-        enum class slot_state : std::uint8_t { pending, arrived, gone, zombie, worker, blocked };
+        /// freeze went on without it, so it is no longer waited for; `joined` parked on an
+        /// instance of the signal an earlier pass sent it, and still holds any this pass did.
+        enum class slot_state : std::uint8_t {
+            pending,
+            arrived,
+            gone,
+            zombie,
+            worker,
+            blocked,
+            joined,
+        };
 
         /// How a pending slot's thread has blocked the signal since before it was sent it, as
         /// last sampled: not, by a libc-internal block, or otherwise.
@@ -77,6 +88,24 @@ namespace shng::detail::freeze {
         static_assert(retry_grace_ms(0xFFFFFFFFU, 1000) == 1000);
         static_assert(retry_grace_ms(0, 3) == 3);
 
+        /// Finished freezes whose maps are kept for threads they went on without, and the most
+        /// maps and such threads one set keeps. A freeze that needs more, or finds every set
+        /// taken, keeps none and gives the signal back, as if nothing had been kept.
+        constexpr std::size_t k_linger_sets  = 4;
+        constexpr std::size_t k_linger_maps  = 64;
+        constexpr std::size_t k_linger_slots = 8;
+
+        /// The bit of linger_set::gen_live that marks a set valid.
+        constexpr std::uint32_t k_linger_valid = 0x10000;
+
+        /// Matches no generation.
+        constexpr std::uint32_t k_no_gen = 0x10000;
+
+        /// Passes after which a freeze discards every queued instance of the signal, and every
+        /// kept set with them. Pass generations are the odd values below 0x10000, so an instance
+        /// outliving 32768 passes would carry the generation of a new one.
+        constexpr std::uint32_t k_flush_passes = 0x4000;
+
         // Everything below is written only by the freeze lock owner, except where a handler is
         // named as a writer.
 
@@ -95,10 +124,14 @@ namespace shng::detail::freeze {
         /// Consecutive polls that found each slot's thread asleep with no CPU time used since
         /// the poll before.
         constinit std::array<std::uint8_t, k_max_threads> g_quiet {};
-        /// Generation in the high 16 bits, number of handlers inside the freeze in the low 16.
-        /// A handler joins only while the generation matches the one in its signal value, so a
-        /// late signal from an earlier freeze, or one arriving after this freeze has closed,
-        /// touches nothing.
+        /// Value of the instance of the signal each slot's thread holds queued: the one this pass
+        /// sent it, or one an earlier pass did; 0 if none is known.
+        constinit std::array<std::uint32_t, k_max_threads> g_values {};
+        /// Generation in the high 16 bits, odd while a pass is open and even between passes;
+        /// number of handlers inside the freeze in the low 16. A handler whose signal carries the
+        /// open generation joins that pass on its own slot. Any other handler of ours counts
+        /// itself in whatever generation it finds and joins an open pass as a late thread, so no
+        /// pass opens while it reads the kept sets.
         constinit std::atomic<std::uint32_t> g_state {0};
         /// Wait word: 0 while handlers must wait, 1 once they may leave.
         alignas(std::atomic_ref<std::uint32_t>::required_alignment) constinit std::uint32_t
@@ -113,15 +146,59 @@ namespace shng::detail::freeze {
         /// The synchronous fault signals whose action is a handler, read before the first signal
         /// of a freeze is sent.
         constinit sigset_t g_fault_handled {};
+        /// Threads that joined the open pass as late threads, in the order they did; a handler
+        /// appends. An entry still 0 below g_joined_count is one whose store has not landed.
+        constinit std::array<std::atomic<pid_t>, k_max_threads> g_joined {};
+        constinit std::atomic<std::uint32_t>                    g_joined_count {0};
+
+        /// A thread that may hold an instance of the signal queued, and that instance's value.
+        struct carried {
+            pid_t         tid;
+            std::uint32_t value;
+        };
+        /// The threads finished passes left holding an instance of the signal, so that a later
+        /// pass knows the value each holds and does not queue it another.
+        constinit std::array<carried, k_max_threads> g_carry {};
+        constinit std::size_t                        g_carry_count = 0;
+
+        /// The maps of a finished freeze, kept for the threads it went on without that still
+        /// hold its signal: each remaps itself when it takes the signal (park()). A handler reads
+        /// a set only while it is counted in g_state, and only once no pass is open or the pass
+        /// it joined has released it; the freezer writes a set's maps and entries only between
+        /// opening a pass and releasing it, so they never change under a reader. Freeing a set
+        /// only clears gen_live.
+        struct linger_set {
+            /// The generation of the freeze's last pass | k_linger_valid while valid, 0 when free.
+            std::atomic<std::uint32_t> gen_live;
+            /// Larger for a set kept later.
+            std::uint32_t                              seq;
+            std::uint32_t                              map_count;
+            std::array<threads::ip_map, k_linger_maps> maps;
+            /// The threads left behind; 0 once served or gone.
+            std::array<std::atomic<pid_t>, k_linger_slots> tids;
+            /// The value of the instance of the signal each of them holds.
+            std::array<std::uint32_t, k_linger_slots> values;
+        };
+        constinit std::array<linger_set, k_linger_sets> g_linger {};
+        /// The signal run() keeps claimed while some set is valid, else 0. Stored after
+        /// g_linger_old, which the fork handler reads after it.
+        constinit std::atomic<int> g_linger_sig {0};
+        /// The action g_linger_sig replaced.
+        // POSIX names the type like the function, so the elaborated specifier is needed.
+        constinit struct sigaction g_linger_old {};
+        constinit std::uint32_t    g_linger_seq = 0;
+        /// Passes opened since every queued instance of the signal was last discarded.
+        constinit std::uint32_t g_unflushed_passes = 0;
 
         static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
         static_assert(std::atomic<slot_state>::is_always_lock_free);
         static_assert(std::atomic<bool>::is_always_lock_free);
+        static_assert(std::atomic<pid_t>::is_always_lock_free);
+        static_assert(std::atomic<int>::is_always_lock_free);
 
-        void remap(void *context) {
-            auto      &uc = *static_cast<ucontext_t *>(context);
+        void remap(ucontext_t &uc, std::span<const threads::ip_map> maps) {
             const auto at = ip(uc);
-            for (const threads::ip_map &m : std::span {g_maps, g_map_count}) {
+            for (const threads::ip_map &m : maps) {
                 if (m.from == at) {
                     set_ip(uc, m.to);
                     return;
@@ -153,39 +230,123 @@ namespace shng::detail::freeze {
             return false;
         }
 
-        /// The stop signal's work: parks the thread for the freeze the signal belongs to, if it
-        /// is still open, and remaps it once released.
+        /// Remaps `uc` through the kept sets the instance `value` of thread `me` is owed: the
+        /// oldest valid set that names the thread with that value, then every newer valid set in
+        /// the order they were kept, leaving out the set of generation `skip`. The thread held
+        /// the instance with the signal blocked since the first of them went on without it, so
+        /// the context the instance interrupts has not moved since, and each later freeze's maps
+        /// apply to it in turn. Clears the entries that name the thread with the value.
+        void apply_kept(pid_t me, std::uint32_t value, std::uint32_t skip, ucontext_t &uc) {
+            std::array<const linger_set *, k_linger_sets> order {};
+            std::size_t                                   count = 0;
+            bool                                          named = false;
+            std::uint32_t                                 first = 0;
+            for (linger_set &k : g_linger) {
+                const std::uint32_t live = k.gen_live.load(std::memory_order_acquire);
+                if ((live & k_linger_valid) == 0 || (live & 0xFFFFU) == skip) {
+                    continue;
+                }
+                for (std::size_t n = 0; n < k_linger_slots; ++n) {
+                    // Index bounded by the loop.
+                    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                    if (k.values[n] != value || k.tids[n].load(std::memory_order_relaxed) != me) {
+                        continue;
+                    }
+                    k.tids[n].store(0, std::memory_order_relaxed);
+                    // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                    first = !named || k.seq < first ? k.seq : first;
+                    named = true;
+                }
+                // Insertion into `order` by seq; at most k_linger_sets entries.
+                // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                std::size_t at = count++;
+                for (; at > 0 && order[at - 1]->seq > k.seq; --at) {
+                    order[at] = order[at - 1];
+                }
+                order[at] = &k;
+                // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+            }
+            if (!named) {
+                return;
+            }
+            for (const linger_set *k : std::span {order}.first(count)) {
+                if (k->seq >= first) {
+                    remap(uc, std::span {k->maps}.first(k->map_count));
+                }
+            }
+        }
+
+        /// Clears every entry naming `me` in the kept set of generation `gen`, or in every kept
+        /// set if `gen` is k_no_gen: the thread parked in that freeze's last pass, so its maps
+        /// have reached the thread.
+        void forget(pid_t me, std::uint32_t gen) {
+            for (linger_set &k : g_linger) {
+                const std::uint32_t live = k.gen_live.load(std::memory_order_acquire);
+                if ((live & k_linger_valid) == 0 || (gen != k_no_gen && (live & 0xFFFFU) != gen)) {
+                    continue;
+                }
+                for (std::atomic<pid_t> &t : k.tids) {
+                    if (t.load(std::memory_order_relaxed) == me) {
+                        t.store(0, std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
+
+        /// The stop signal's work. The thread first counts itself in g_state. An instance of the
+        /// open pass parks it on its slot. Any other instance, one a freeze queued while the
+        /// thread had the signal blocked and that it takes only now, parks it as a late thread if
+        /// a pass is open, and remaps it through the kept sets it is owed. Once released, a
+        /// parked thread is remapped through the pass's maps if `fn` succeeded.
         void park(const siginfo_t *info, void *context) {
             if (info->si_code != SI_QUEUE || info->si_pid != posix::self_pid()) {
                 return;
             }
+            auto      &uc    = *static_cast<ucontext_t *>(context);
             const auto value = static_cast<std::uint32_t>(info->si_value.sival_int);
-            const auto gen   = value >> 16;
             const auto slot  = value & 0xFFFFU;
 
             std::uint32_t s = g_state.load(std::memory_order_relaxed);
-            do {
-                if ((s >> 16) != gen || slot >= k_max_threads) {
-                    return;
+            while (!g_state.compare_exchange_weak(s,
+                                                  s + 1,
+                                                  std::memory_order_acquire,
+                                                  std::memory_order_relaxed)) {
+            }
+            const std::uint32_t gen  = s >> 16;
+            const bool          open = (gen & 1U) != 0;
+            const bool          own  = gen == (value >> 16) && slot < k_max_threads;
+            const pid_t         me   = self();
+            if (open) {
+                // The release store below publishes it to the freezer.
+                if (nested(uc)) {
+                    g_nested.store(true, std::memory_order_relaxed);
                 }
-            } while (!g_state.compare_exchange_weak(s,
-                                                    s + 1,
-                                                    std::memory_order_acquire,
-                                                    std::memory_order_relaxed));
-
-            // The release store below publishes it to the freezer.
-            if (nested(*static_cast<const ucontext_t *>(context))) {
-                g_nested.store(true, std::memory_order_relaxed);
+                if (own) {
+                    // Index bounded by the guard above.
+                    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                    g_states[slot].store(slot_state::arrived, std::memory_order_release);
+                } else if (const auto at = g_joined_count.fetch_add(1, std::memory_order_relaxed);
+                           at < k_max_threads) {
+                    // Index bounded by the condition.
+                    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                    g_joined[at].store(me, std::memory_order_release);
+                }
+                const std::atomic_ref<std::uint32_t> release {g_release};
+                while (release.load(std::memory_order_acquire) == 0) {
+                    wait(&g_release, 0);
+                }
             }
-            // Index bounded by the loop or capacity guard.
-            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
-            g_states[slot].store(slot_state::arrived, std::memory_order_release);
-            const std::atomic_ref<std::uint32_t> release {g_release};
-            while (release.load(std::memory_order_acquire) == 0) {
-                wait(&g_release, 0);
+            if (!own) {
+                apply_kept(me, value, open ? gen : k_no_gen, uc);
             }
-            if (g_apply.load(std::memory_order_relaxed)) {
-                remap(context);
+            if (open) {
+                if (g_apply.load(std::memory_order_relaxed)) {
+                    remap(uc, {g_maps, g_map_count});
+                }
+                // A thread parked on its own slot was sent this pass's instance, so it held no
+                // other: any entry still naming it is stale, and would keep its set from being
+                // freed.
+                forget(me, own ? k_no_gen : gen);
             }
             g_state.fetch_sub(1, std::memory_order_release);
         }
@@ -257,6 +418,10 @@ namespace shng::detail::freeze {
             pid_t         self {};
             uid_t         uid {};
             std::size_t   count {};
+            /// Whether a pass is open.
+            bool open {};
+            /// Entries of g_joined already moved to their slots.
+            std::uint32_t joined_seen {};
         };
 
         /// A tid whose slot is gone may have been reused by a new thread, so it counts as unknown.
@@ -278,16 +443,17 @@ namespace shng::detail::freeze {
         auto signal_slot(const session &f, std::size_t slot) -> int {
             siginfo_t info;
             std::memset(&info, 0, sizeof(info));
-            info.si_signo = f.sig;
-            info.si_code  = SI_QUEUE;
-            info.si_pid   = f.pid;
-            info.si_uid   = f.uid;
-            info.si_value.sival_int =
-                static_cast<int>((f.gen << 16) | static_cast<std::uint32_t>(slot));
+            info.si_signo             = f.sig;
+            info.si_code              = SI_QUEUE;
+            info.si_pid               = f.pid;
+            info.si_uid               = f.uid;
+            const std::uint32_t value = (f.gen << 16) | static_cast<std::uint32_t>(slot);
+            info.si_value.sival_int   = static_cast<int>(value);
             // Index bounded by the caller.
             // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             g_states[slot].store(slot_state::pending, std::memory_order_release);
-            const int e = send(g_tids[slot], info);
+            g_values[slot] = value;
+            const int e    = send(g_tids[slot], info);
             if (e == ESRCH) {
                 g_states[slot].store(slot_state::gone, std::memory_order_relaxed);
                 // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
@@ -296,15 +462,76 @@ namespace shng::detail::freeze {
             return e;
         }
 
+        /// The value of the instance the carry has thread `tid` hold, or 0.
+        auto carried_value(pid_t tid) -> std::uint32_t {
+            for (const carried &c : std::span {g_carry}.first(g_carry_count)) {
+                if (c.tid == tid) {
+                    return c.value;
+                }
+            }
+            return 0;
+        }
+
+        /// True if thread `tid` joined the open pass as a late thread.
+        auto joined(pid_t tid) -> bool {
+            const std::uint32_t n =
+                std::min<std::uint32_t>(g_joined_count.load(std::memory_order_acquire),
+                                        k_max_threads);
+            return std::ranges::any_of(std::span {g_joined}.first(n),
+                                       [tid](const std::atomic<pid_t> &j) -> bool {
+                                           return j.load(std::memory_order_acquire) == tid;
+                                       });
+        }
+
+        /// Moves the slot of each thread that joined the open pass as a late thread since the
+        /// last call from `pending` to `joined`. One not listed yet is found by joined() when it
+        /// is.
+        void absorb_joined(session &f) {
+            const std::uint32_t n =
+                std::min<std::uint32_t>(g_joined_count.load(std::memory_order_acquire),
+                                        k_max_threads);
+            for (; f.joined_seen < n; ++f.joined_seen) {
+                // Index bounded by the loop.
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                const pid_t tid = g_joined[f.joined_seen].load(std::memory_order_acquire);
+                if (tid == 0) {
+                    break;
+                }
+                for (std::size_t i = 0; i < f.count; ++i) {
+                    // Index bounded by the loop.
+                    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                    slot_state st = slot_state::pending;
+                    if (g_tids[i] == tid) {
+                        g_states[i].compare_exchange_strong(st,
+                                                            slot_state::joined,
+                                                            std::memory_order_relaxed);
+                    }
+                    // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                }
+            }
+        }
+
+        /// What classify() found a listed thread to be.
+        enum class found : std::uint8_t {
+            /// A kernel worker: its slot is `worker`, not sent the signal and not counted as added.
+            worker,
+            /// A thread that joined the open pass as a late thread, or one that still holds an
+            /// instance of the signal, which parks it as a late thread: not sent another.
+            holding,
+            /// Any other thread: to be sent the signal.
+            fresh,
+        };
+
         /// Records the block state of the thread of `slot` from `s`, read before it is sent the
-        /// signal. Returns false if the thread is a kernel worker: the slot is then `worker` and is
-        /// not sent the signal.
-        auto classify(std::size_t slot, const thread_sample &s) -> bool {
+        /// signal, and the instance the carry has it hold. A thread that still holds one is not
+        /// queued another, which the kernel would refuse once threads hold enough.
+        auto classify(std::size_t slot, const thread_sample &s) -> found {
             // Index bounded by the caller.
             // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+            g_values[slot] = carried_value(g_tids[slot]);
             if (s.worker) {
                 g_states[slot].store(slot_state::worker, std::memory_order_relaxed);
-                return false;
+                return found::worker;
             }
             if (!s.blocked) {
                 g_block_class[slot] = block_class::none;
@@ -314,12 +541,20 @@ namespace shng::detail::freeze {
             g_cpu_first[slot] = s.cpu_ns;
             g_cpu_last[slot]  = s.cpu_ns;
             g_quiet[slot]     = 0;
+            if (joined(g_tids[slot])) {
+                g_states[slot].store(slot_state::joined, std::memory_order_relaxed);
+                return found::holding;
+            }
+            if (g_values[slot] != 0 && s.pending) {
+                g_states[slot].store(slot_state::pending, std::memory_order_release);
+                return found::holding;
+            }
             // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
-            return true;
+            return found::fresh;
         }
 
         struct scan_result {
-            /// Threads given a slot and the signal.
+            /// Threads given a slot, kernel workers aside.
             std::size_t added {};
             /// False if the listing may have missed a live thread.
             bool complete {};
@@ -346,10 +581,11 @@ namespace shng::detail::freeze {
                               g_tids[slot] = tid;
                               // Sampled before the signal is sent: a thread blocking it then cannot
                               // be taking it.
-                              if (!classify(slot, sample_now())) {
+                              const found what = classify(slot, sample_now());
+                              added += static_cast<std::size_t>(what != found::worker);
+                              if (what != found::fresh) {
                                   return {};
                               }
-                              ++added;
                               if (const int e = signal_slot(f, slot); e != 0) {
                                   return make_error(errc::thread_freeze_failed,
                                                     0,
@@ -437,7 +673,7 @@ namespace shng::detail::freeze {
         ///   blocked when found, so the first rule applies to it there.
         // One poll loop over the slots with the retry state; splitting it would spread them.
         // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-        auto wait_arrivals(const session &f, std::uint64_t deadline, std::uint64_t retry_grace)
+        auto wait_arrivals(session &f, std::uint64_t deadline, std::uint64_t retry_grace)
             -> arrival {
             bool          settling = false;
             std::uint64_t settle_start {};
@@ -449,6 +685,7 @@ namespace shng::detail::freeze {
                 bool        leaving       = false;
                 bool        blocked_after = false;
                 std::size_t resolved      = 0;
+                absorb_joined(f);
                 begin_pass();
                 for (std::size_t i = 0; i < f.count; ++i) {
                     // A waiting slot fails the pass at the deadline, so the rest need no look.
@@ -476,7 +713,7 @@ namespace shng::detail::freeze {
                         }
                     }
                     if (st == slot_state::arrived || st == slot_state::gone ||
-                        st == slot_state::zombie) {
+                        st == slot_state::zombie || st == slot_state::joined) {
                         ++resolved;
                     } else if (st == slot_state::pending) {
                         if (g_block_class[i] != block_class::none) {
@@ -538,20 +775,52 @@ namespace shng::detail::freeze {
             }
         }
 
-        /// Starts a pass under a new generation, with no slots. No handler is inside the freeze:
-        /// the previous freeze or pass waited for all of them to leave.
-        void open_pass(session &f) {
-            f.gen   = ((g_state.load(std::memory_order_relaxed) >> 16) + 1) & 0xFFFFU;
-            f.count = 0;
+        /// Starts a pass under the next generation, odd, with no slots, once no handler is
+        /// inside: a handler counted between passes may be reading the kept sets. Every handler of
+        /// the previous pass has left, so the per-pass state can be reset first. False if a
+        /// handler is still inside at `deadline`.
+        auto open_pass(session &f, std::uint64_t deadline) -> bool {
+            f.count       = 0;
+            f.joined_seen = 0;
             g_apply.store(false, std::memory_order_relaxed);
             g_nested.store(false, std::memory_order_relaxed);
             std::atomic_ref<std::uint32_t> {g_release}.store(0, std::memory_order_relaxed);
-            g_state.store(f.gen << 16, std::memory_order_seq_cst);
+            const std::uint32_t joined =
+                std::min<std::uint32_t>(g_joined_count.load(std::memory_order_relaxed),
+                                        k_max_threads);
+            for (std::atomic<pid_t> &j : std::span {g_joined}.first(joined)) {
+                j.store(0, std::memory_order_relaxed);
+            }
+            g_joined_count.store(0, std::memory_order_relaxed);
+            for (;;) {
+                std::uint32_t s = g_state.load(std::memory_order_relaxed);
+                if ((s & 0xFFFFU) == 0) {
+                    const std::uint32_t gen = ((s >> 16) + 1) & 0xFFFFU;
+                    if (g_state.compare_exchange_weak(s,
+                                                      gen << 16,
+                                                      std::memory_order_seq_cst,
+                                                      std::memory_order_relaxed)) {
+                        f.gen  = gen;
+                        f.open = true;
+                        ++g_unflushed_passes;
+                        return true;
+                    }
+                    continue;
+                }
+                if (now_ms() >= deadline) {
+                    return false;
+                }
+                sched_yield();
+            }
         }
 
         /// Lets every parked thread go, closes the generation so no late signal joins it, and
-        /// waits for every handler that joined it to leave.
-        void release_pass() {
+        /// waits for every handler that joined it to leave. Does nothing if no pass is open.
+        void release_pass(session &f) {
+            if (!f.open) {
+                return;
+            }
+            f.open = false;
             std::atomic_ref<std::uint32_t> {g_release}.store(1, std::memory_order_release);
             wake_all(&g_release);
 
@@ -613,7 +882,281 @@ namespace shng::detail::freeze {
             }
             return set;
         }
+
+        /// True if slot `i` of the pass just released may still hold an instance of the signal.
+        auto holds(std::size_t i) -> bool {
+            // Index bounded by the caller.
+            // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+            const slot_state st = g_states[i].load(std::memory_order_relaxed);
+            return g_values[i] != 0 && (st == slot_state::pending || st == slot_state::blocked ||
+                                        st == slot_state::joined);
+            // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+        }
+
+        auto listed(const session &f, pid_t tid) -> bool {
+            return std::ranges::find(std::span {g_tids}.first(f.count), tid) !=
+                   std::span {g_tids}.first(f.count).end();
+        }
+
+        /// Rebuilds the carry once a pass is released: every slot that may still hold an instance,
+        /// then, as far as room is left, the earlier entries of threads the pass did not list.
+        void carry_pass(const session &f) {
+            std::size_t held = 0;
+            for (std::size_t i = 0; i < f.count; ++i) {
+                held += static_cast<std::size_t>(holds(i));
+            }
+            std::size_t n = 0;
+            for (std::size_t i = 0; i < g_carry_count && n < k_max_threads - held; ++i) {
+                // Index bounded by the loop; n <= i.
+                // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                if (!listed(f, g_carry[i].tid)) {
+                    g_carry[n++] = g_carry[i];
+                }
+            }
+            for (std::size_t i = 0; i < f.count; ++i) {
+                if (holds(i)) {
+                    g_carry[n++] = {.tid = g_tids[i], .value = g_values[i]};
+                }
+                // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+            }
+            g_carry_count = n;
+        }
+
+        auto any_kept() -> bool {
+            return std::ranges::any_of(g_linger, [](const linger_set &k) -> bool {
+                return (k.gen_live.load(std::memory_order_relaxed) & k_linger_valid) != 0;
+            });
+        }
+
+        /// Keeps the maps of the freeze whose last pass is `f` for the threads it went on without,
+        /// while the pass is still open. True if it kept them or had no thread to keep them for;
+        /// false if they do not fit or every set is taken.
+        auto keep_set(const session &f, std::span<const threads::ip_map> maps) -> bool {
+            std::size_t left = 0;
+            for (std::size_t i = 0; i < f.count; ++i) {
+                // Index bounded by the loop.
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                left += static_cast<std::size_t>(g_states[i].load(std::memory_order_relaxed) ==
+                                                 slot_state::blocked);
+            }
+            if (left == 0) {
+                return true;
+            }
+            linger_set *free = nullptr;
+            for (linger_set &k : g_linger) {
+                if (k.gen_live.load(std::memory_order_relaxed) == 0) {
+                    free = &k;
+                    break;
+                }
+            }
+            if (left > k_linger_slots || maps.size() > k_linger_maps || free == nullptr) {
+                return false;
+            }
+            linger_set &k = *free;
+            k.seq         = ++g_linger_seq;
+            k.map_count   = static_cast<std::uint32_t>(maps.size());
+            std::ranges::copy(maps, k.maps.begin());
+            std::size_t n = 0;
+            for (std::size_t i = 0; i < f.count; ++i) {
+                // Index bounded by the loops; n < left <= k_linger_slots.
+                // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                if (g_states[i].load(std::memory_order_relaxed) == slot_state::blocked) {
+                    k.tids[n].store(g_tids[i], std::memory_order_relaxed);
+                    k.values[n] = g_values[i];
+                    ++n;
+                }
+            }
+            for (; n < k_linger_slots; ++n) {
+                k.tids[n].store(0, std::memory_order_relaxed);
+                // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+            }
+            k.gen_live.store(f.gen | k_linger_valid, std::memory_order_release);
+            return true;
+        }
+
+        void drop_kept() {
+            for (linger_set &k : g_linger) {
+                k.gen_live.store(0, std::memory_order_release);
+            }
+        }
+
+        /// Ends what run() keeps between freezes: every set, the carry and the kept signal. The
+        /// caller has discarded the queued instances or no longer owns the signal.
+        void forget_all() {
+            drop_kept();
+            g_carry_count      = 0;
+            g_unflushed_passes = 0;
+            g_linger_sig.store(0, std::memory_order_relaxed);
+        }
+
+        auto handler_is_ours(int sig) -> bool {
+            struct sigaction cur {};
+            return sigaction(sig, nullptr, &cur) == 0 && (cur.sa_flags & SA_SIGINFO) != 0 &&
+                   cur.sa_sigaction == &on_signal;
+        }
+
+        /// True if thread `tid` no longer holds an instance of `sig` and cannot be about to take
+        /// one in the handler: none is queued, it has `sig` blocked, so it did not dequeue one for
+        /// the handler, which needs the signal unblocked, and it has SIGSEGV unblocked, so it is
+        /// not inside the handler, which blocks every signal. Such a thread took its instance in
+        /// sigwaitinfo, or in the handler and was served.
+        auto taken_elsewhere(pid_t tid, int sig) -> bool {
+            const thread_sample s = sample(tid, sig);
+            if (!s.valid || s.pending || !s.blocked) {
+                return false;
+            }
+            const thread_sample fault = sample(tid, SIGSEGV);
+            return fault.valid && !fault.blocked;
+        }
+
+        /// At the start of a freeze, with its first pass open: clears the kept-set entries of
+        /// threads that are gone or took their instance elsewhere, frees each set left without
+        /// entries, and drops threads that are gone from the carry.
+        void reap(const session &f) {
+            begin_pass();
+            for (linger_set &k : g_linger) {
+                if ((k.gen_live.load(std::memory_order_relaxed) & k_linger_valid) == 0) {
+                    continue;
+                }
+                bool live = false;
+                for (std::atomic<pid_t> &t : k.tids) {
+                    const pid_t tid = t.load(std::memory_order_relaxed);
+                    if (tid == 0) {
+                        continue;
+                    }
+                    if (liveness_of(f.pid, tid) != liveness::running ||
+                        taken_elsewhere(tid, f.sig)) {
+                        t.store(0, std::memory_order_relaxed);
+                    } else {
+                        live = true;
+                    }
+                }
+                if (!live) {
+                    k.gen_live.store(0, std::memory_order_relaxed);
+                }
+            }
+            std::size_t n = 0;
+            for (const carried &c : std::span {g_carry}.first(g_carry_count)) {
+                if (liveness_of(f.pid, c.tid) == liveness::running) {
+                    // n never passes the entry being read.
+                    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                    g_carry[n++] = c;
+                }
+            }
+            g_carry_count = n;
+        }
+
+        /// The signal a freeze uses: the kept one, if some set is valid and it is still ours and
+        /// in [SIGRTMIN + offset, SIGRTMAX], else a newly claimed one, with the action it replaced
+        /// in `old`. A kept signal that cannot be used is given back if still ours, and everything
+        /// kept with it is forgotten.
+        auto take_signal(int offset, const struct sigaction &ours, struct sigaction &old) -> int {
+            if (const int kept = g_linger_sig.load(std::memory_order_relaxed); kept != 0) {
+                const bool still = handler_is_ours(kept);
+                if (still && offset >= 0 && kept - SIGRTMIN >= offset) {
+                    old = g_linger_old;
+                    return kept;
+                }
+                if (still) {
+                    release_signal(kept, g_linger_old);
+                }
+                forget_all();
+            }
+            return claim_signal(offset, ours, old);
+        }
+
+        constexpr pid_t k_fork_handler_none = 0;
+        constexpr pid_t k_fork_handler_done = -1;
+        /// Whether the fork handler is registered: k_fork_handler_none, then the pid of the
+        /// process one of whose threads is registering it, then k_fork_handler_done for good. A
+        /// child that inherits its parent's pid here takes it as none: the registering thread is
+        /// not in the child.
+        constinit std::atomic<pid_t> g_fork_handler {k_fork_handler_none};
+
+        /// In the child of fork(), whose one thread is the forking one: forgets the kept sets and
+        /// the carry, which name threads of the parent, gives the kept signal back if it is still
+        /// ours (nothing is queued in a new process), and closes any pass with no handler inside.
+        /// Async-signal-safe: the child of a multithreaded process may call nothing else.
+        void after_fork_child() {
+            g_fork_handler.store(k_fork_handler_done, std::memory_order_release);
+            const int sig = g_linger_sig.load(std::memory_order_acquire);
+            if (sig != 0 && handler_is_ours(sig)) {
+                sigaction(sig, &g_linger_old, nullptr);
+            }
+            forget_all();
+            const std::uint32_t gen = g_state.load(std::memory_order_relaxed) >> 16;
+            g_state.store(((gen + (gen & 1U)) & 0xFFFFU) << 16, std::memory_order_relaxed);
+        }
+
+        /// How long teardown() waits for handlers already inside to leave.
+        constexpr std::uint64_t k_teardown_wait_ms = 100;
+
+        /// Whether teardown() is registered with atexit. Written under the freeze lock.
+        constinit bool g_teardown_registered = false;
+
+        /// Runs from atexit: at process exit, and when a shared build is unloaded. glibc's atexit
+        /// registers with the module's __dso_handle, FreeBSD's __cxa_finalize runs every atexit
+        /// function whose address lies in the module, and musl never unloads one. Gives the kept
+        /// signal back, so an instance still queued never reaches a handler that is gone, then
+        /// waits, bounded, for handlers already inside to leave. Not while another thread is in a
+        /// freeze: that freeze settles the signal itself, and none runs while the library is
+        /// unloaded.
+        void teardown() {
+            if (g_linger_sig.load(std::memory_order_acquire) == 0 || !freeze_lock_try_acquire(0)) {
+                return;
+            }
+            if (const int sig = g_linger_sig.load(std::memory_order_relaxed);
+                sig != 0 && handler_is_ours(sig)) {
+                release_signal(sig, g_linger_old);
+            }
+            forget_all();
+            for (const std::uint64_t until = now_ms() + k_teardown_wait_ms;
+                 (g_state.load(std::memory_order_acquire) & 0xFFFFU) != 0 && now_ms() < until;) {
+                sched_yield();
+            }
+            freeze_lock_release();
+        }
+
+        /// Registers teardown() once; false if atexit refuses.
+        auto ensure_teardown() -> bool {
+            if (!g_teardown_registered) {
+                g_teardown_registered = std::atexit(&teardown) == 0;
+            }
+            return g_teardown_registered;
+        }
     } // namespace
+
+    auto kept_signal() -> int {
+        return g_linger_sig.load(std::memory_order_acquire);
+    }
+
+    auto ensure_fork_handler() -> std::expected<void, error> {
+        for (;;) {
+            pid_t state = g_fork_handler.load(std::memory_order_acquire);
+            if (state == k_fork_handler_done) {
+                return {};
+            }
+            const pid_t me = posix::self_pid();
+            if (state == me) {
+                sched_yield();
+                continue;
+            }
+            if (g_fork_handler.compare_exchange_weak(state,
+                                                     me,
+                                                     std::memory_order_acquire,
+                                                     std::memory_order_relaxed)) {
+                break;
+            }
+        }
+        if (const int e = pthread_atfork(nullptr, nullptr, &after_fork_child); e != 0) {
+            g_fork_handler.store(k_fork_handler_none, std::memory_order_release);
+            return make_error(e == ENOMEM ? errc::bad_allocation : errc::not_supported,
+                              0,
+                              static_cast<std::uint32_t>(e));
+        }
+        g_fork_handler.store(k_fork_handler_done, std::memory_order_release);
+        return {};
+    }
 
     auto claim_signal(int offset, const struct sigaction &ours, struct sigaction &old) -> int {
         if (offset < 0 || offset > SIGRTMAX - SIGRTMIN) {
@@ -674,7 +1217,7 @@ namespace shng::detail::freeze {
         sigfillset(&ours.sa_mask);
 
         struct sigaction old {};
-        const int        sig = claim_signal(offset, ours, old);
+        const int        sig = take_signal(offset, ours, old);
         if (sig == 0) {
             pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
             return make_error(errc::thread_freeze_failed);
@@ -684,7 +1227,6 @@ namespace shng::detail::freeze {
         g_maps          = maps.data();
         g_map_count     = maps.size();
         g_fault_handled = fault_handled();
-        open_pass(f);
 
         // Parked threads cannot start new ones, so a complete pass that finds none ends the
         // freeze. A thread the freeze went on without can, and its new thread starts with
@@ -693,7 +1235,19 @@ namespace shng::detail::freeze {
         bool                       frozen  = false;
         bool                       owned   = true;
         std::uint32_t              retries = 0;
-        for (;;) {
+        if (!open_pass(f, deadline)) {
+            result = make_error(errc::thread_freeze_failed);
+        } else if (any_kept() && g_unflushed_passes >= k_flush_passes) {
+            // Before a new pass could carry the generation of an instance still queued.
+            forget_all();
+            owned = discard_pending(sig, ours);
+            if (!owned) {
+                result = make_error(errc::thread_freeze_failed);
+            }
+        } else if (any_kept()) {
+            reap(f);
+        }
+        while (result.has_value()) {
             const auto scan = signal_new_threads(f, deadline);
             if (!scan) {
                 result = std::unexpected {scan.error()};
@@ -723,19 +1277,30 @@ namespace shng::detail::freeze {
                 ++retries;
             }
             if (retry) {
-                // Nothing is frozen from here to the next pass. The discard keeps a signal of
-                // this pass from reaching a thread later; the generation check in on_signal
-                // covers one already being delivered.
-                release_pass();
-                if (!discard_pending(sig, ours)) {
+                // Nothing is frozen from here to the next pass. With no set kept, the discard
+                // keeps a signal of this pass from reaching a thread later, and a thread taking
+                // one already being delivered parks as a late thread. A kept set needs the
+                // instances its threads hold, so then every instance stays, and the carry tells
+                // the next pass which threads hold one.
+                release_pass(f);
+                carry_pass(f);
+                const bool kept = any_kept();
+                if (kept ? !handler_is_ours(sig) : !discard_pending(sig, ours)) {
                     owned  = false;
                     result = make_error(errc::thread_freeze_failed);
                     break;
                 }
+                if (!kept) {
+                    g_carry_count      = 0;
+                    g_unflushed_passes = 0;
+                }
                 for (const std::uint64_t until = now_ms() + k_retry_backoff_ms; now_ms() < until;) {
                     sched_yield();
                 }
-                open_pass(f);
+                if (!open_pass(f, deadline)) {
+                    result = make_error(errc::thread_freeze_failed);
+                    break;
+                }
                 continue;
             }
             if (now_ms() >= deadline) {
@@ -749,10 +1314,27 @@ namespace shng::detail::freeze {
             g_apply.store(result.has_value(), std::memory_order_relaxed);
         }
 
-        release_pass();
+        // Kept while the pass is open, so that a thread taking its signal late finds the set
+        // once the pass has closed. If it cannot be kept, a thread already kept would resume
+        // without this freeze's maps: every set goes, and the signal is given back.
+        const bool kept = !frozen || !result || maps.empty() || keep_set(f, maps);
+        if (!kept) {
+            // While the pass is open, so that no thread takes its signal late between the release
+            // and the give-back and applies the kept maps without this freeze's.
+            drop_kept();
+        }
+        release_pass(f);
+        carry_pass(f);
 
-        if (owned) {
-            release_signal(sig, old);
+        if (owned && kept && any_kept() && ensure_teardown()) {
+            // Read by the fork handler after g_linger_sig.
+            g_linger_old = old;
+            g_linger_sig.store(sig, std::memory_order_release);
+        } else {
+            if (owned) {
+                release_signal(sig, old);
+            }
+            forget_all();
         }
 
         g_maps      = nullptr;

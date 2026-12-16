@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cerrno>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +31,12 @@
 #include <shng/policy/default_policies.hpp>
 #include <shng/policy/memory.hpp>
 #include <shng/policy/patch.hpp>
+
+#include "support/code_buffer.hpp"
+
+#ifdef SHNG_TEST_INTERNALS
+#    include "policy/posix/signal_freeze.hpp"
+#endif
 
 extern char **environ;
 
@@ -293,9 +300,23 @@ namespace shng::test {
         }
     }
 
-    /// The real-time signal signal_stop with offset 0 claims: the first from SIGRTMIN whose
-    /// action is SIG_DFL, or 0 if there is none.
-    inline auto first_default_rt_signal() -> int {
+    /// The signal an earlier signal_stop freeze keeps claimed for a thread it went on without, or
+    /// 0. Without the internals, as against the shared library, always 0, which is right in a
+    /// process where no earlier freeze kept one.
+    inline auto kept_stop_signal() -> int {
+#ifdef SHNG_TEST_INTERNALS
+        return detail::freeze::kept_signal();
+#else
+        return 0;
+#endif
+    }
+
+    /// The real-time signal the next signal_stop freeze with offset 0 uses: kept_stop_signal(),
+    /// else the first from SIGRTMIN whose action is SIG_DFL, or 0 if there is none.
+    inline auto stop_signal() -> int {
+        if (const int kept = kept_stop_signal(); kept != 0) {
+            return kept;
+        }
         for (int sig = SIGRTMIN; sig <= SIGRTMAX; ++sig) {
             struct sigaction sa {};
             if (sigaction(sig, nullptr, &sa) == 0 && (sa.sa_flags & SA_SIGINFO) == 0 &&
@@ -499,6 +520,207 @@ namespace shng::test {
         std::atomic<bool> stop_ {false};
         std::thread       thread_;
     };
+
+    inline constinit std::atomic<bool> g_late_in_handler {false};
+    inline constinit std::atomic<bool> g_late_left {false};
+    inline constinit std::atomic<int>  g_late_pipe {-1};
+    inline constinit std::atomic<int>  g_late_wake {-1};
+
+    /// SIGUSR1's handler for late_worker: sleeps on a pipe until the worker is woken.
+    inline void late_sleep_handler(int /*sig*/, siginfo_t * /*info*/, void * /*ctx*/) {
+        g_late_in_handler.store(true);
+        char c = 0;
+        while (::read(g_late_pipe.load(), &c, 1) < 0 && errno == EINTR) {
+        }
+        g_late_left.store(true);
+    }
+
+    /// Wakes the worker of the late_worker in this process; it then leaves SIGUSR1's handler.
+    inline void wake_late_worker() {
+        const char go = 1;
+
+        [[maybe_unused]] const auto sent = ::write(g_late_wake.load(), &go, 1);
+    }
+
+    /// For a forked child: a worker spins in k_spin's stolen loop until SIGUSR1 interrupts it
+    /// there; the handler, installed for good, blocks every signal and sleeps until
+    /// wake_late_worker(). A freeze then goes on without the worker, its stop signal queued, and
+    /// the worker takes that signal as the handler returns. Exits the process with status 3 if
+    /// the setup fails. `self_tid` returns the calling thread's id as the freeze lists it.
+    class late_worker {
+      public:
+        explicit late_worker(pid_t (*self_tid)()) : code_(make_code(k_spin)) {
+            std::array<int, 2> fds {-1, -1};
+            if (code_.address() == 0 || ::pipe(fds.data()) != 0) {
+                _exit(3);
+            }
+            g_late_pipe.store(fds.at(0));
+            g_late_wake.store(fds.at(1));
+            struct sigaction sa {};
+            sa.sa_sigaction = &late_sleep_handler;
+            sa.sa_flags     = SA_SIGINFO;
+            sigfillset(&sa.sa_mask);
+            if (sigaction(SIGUSR1, &sa, nullptr) != 0) {
+                _exit(3);
+            }
+            thread_ = std::thread([this, self_tid]() -> void {
+                tid_.store(self_tid());
+                result_.store(call_spin(entry(), &flag_));
+            });
+            wait_for([&]() -> bool { return tid_.load() != 0; });
+            // Long enough that the worker sits in the loop when the signal arrives.
+            std::this_thread::sleep_for(std::chrono::milliseconds {50});
+            pthread_kill(thread_.native_handle(), SIGUSR1);
+            wait_for([]() -> bool { return g_late_in_handler.load(); });
+        }
+        late_worker(const late_worker &)                     = delete;
+        auto operator=(const late_worker &) -> late_worker & = delete;
+        late_worker(late_worker &&)                          = delete;
+        auto operator=(late_worker &&) -> late_worker &      = delete;
+        ~late_worker() { finish(); }
+
+        [[nodiscard]] auto entry() const -> spin_fn * {
+            return short_code_entry<spin_fn>(code_.address());
+        }
+
+        [[nodiscard]] auto code_address() const -> std::uintptr_t { return code_.address(); }
+
+        [[nodiscard]] auto tid() const -> pid_t { return tid_.load(); }
+
+        /// Wakes the worker if nothing has, lets it leave the loop and joins it; returns what
+        /// k_spin returned, 42 when the worker left the loop through either copy of it.
+        auto finish() -> int {
+            if (thread_.joinable()) {
+                wake_late_worker();
+                flag_ = 1;
+                thread_.join();
+            }
+            return result_.load();
+        }
+
+      private:
+        code_buffer           code_;
+        volatile std::uint8_t flag_ {0};
+        std::atomic<pid_t>    tid_ {0};
+        std::atomic<int>      result_ {0};
+        std::thread           thread_;
+    };
+
+    /// Makes the page holding `address` inaccessible, unless it also holds `keep`, so that a
+    /// thread left inside a freed trampoline faults instead of running stale bytes.
+    inline void seal_page(std::uintptr_t address, std::uintptr_t keep) {
+        const auto page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
+        const auto at   = address & ~(page - 1);
+        if (at != (keep & ~(page - 1))) {
+            mprotect(reinterpret_cast<void *>(at), page, PROT_NONE);
+        }
+    }
+
+    /// The body of a forked child for "moves a thread that took the signal after the freeze":
+    /// `Hook::create` with `o` goes on without the late_worker, which then takes its signal.
+    /// Exits 0 only if the worker left the loop through the trampoline copy; 4 if the create
+    /// failed.
+    template<class Hook>
+    [[noreturn]] void late_signal_child(const options &o, pid_t (*self_tid)()) {
+        late_worker w {self_tid};
+        const auto  h = Hook::create(w.entry(), &spin_seven, o);
+        const int   r = w.finish();
+        if (!h) {
+            _exit(4);
+        }
+        _exit(r == 42 ? 0 : 1);
+    }
+
+    /// The body of a forked child: create (kept set A), disable (kept set B) and reset while the
+    /// late_worker sleeps in its handler, with the freed trampoline's page sealed; then the worker
+    /// takes its signal. A then B return it to the original loop. Exits 0 only if it left that
+    /// loop; 4 or 5 if the create or the disable failed. A alone, or B before A, would leave it in
+    /// the sealed trampoline.
+    template<class Hook>
+    [[noreturn]] void late_composition_child(const options &o, pid_t (*self_tid)()) {
+        late_worker w {self_tid};
+        auto        h = Hook::create(w.entry(), &spin_seven, o);
+        if (!h) {
+            _exit(4);
+        }
+        if (!h->disable()) {
+            _exit(5);
+        }
+        const auto trampoline = reinterpret_cast<std::uintptr_t>(h->original());
+        h->reset();
+        seal_page(trampoline, w.code_address());
+        _exit(w.finish() == 42 ? 0 : 1);
+    }
+
+#ifdef SHNG_TEST_INTERNALS
+    inline constinit std::atomic<bool>  g_join_armed {false};
+    inline constinit std::atomic<bool>  g_join_parked {false};
+    inline constinit std::atomic<pid_t> g_join_tid {0};
+
+    /// True if thread `tid` is asleep with SIGSEGV blocked, which, once the late_worker has left
+    /// SIGUSR1's handler, only the stop signal's handler does.
+    inline auto parked_in_stop_handler(pid_t tid) -> bool {
+        detail::freeze::begin_pass();
+        const detail::freeze::thread_sample s = detail::freeze::sample(tid, SIGSEGV);
+        return s.valid && s.blocked && s.asleep;
+    }
+
+    /// posix_mprotect, except that the first write once g_join_armed is set wakes the late_worker
+    /// and waits, bounded, until it has left SIGUSR1's handler and parked in the stop signal's
+    /// handler, which it can only do inside the freeze running the write, as a late thread.
+    /// g_join_parked records that it did.
+    struct join_memory {
+        static void prepare() { memory::posix_mprotect::prepare(); }
+        static auto protect(std::uintptr_t address, std::size_t size, os::access prot)
+            -> std::expected<memory::restore_token, error> {
+            return memory::posix_mprotect::protect(address, size, prot);
+        }
+        static void restore(const memory::restore_token &token) {
+            memory::posix_mprotect::restore(token);
+        }
+        static auto write(std::uintptr_t address, std::span<const std::uint8_t> bytes)
+            -> std::expected<void, error> {
+            if (g_join_armed.exchange(false)) {
+                wake_late_worker();
+                for (int i = 0; i < 10000 && !g_join_parked.load(); ++i) {
+                    if (g_late_left.load() && parked_in_stop_handler(g_join_tid.load())) {
+                        g_join_parked.store(true);
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::milliseconds {1});
+                    }
+                }
+            }
+            return memory::posix_mprotect::write(address, bytes);
+        }
+    };
+
+    /// The body of a forked child: create (kept set A) while the late_worker sleeps in its
+    /// handler, then disable with join_memory, so the worker takes its signal during the disable's
+    /// freeze and parks in it; then reset, with the freed trampoline's page sealed. The worker
+    /// is moved through A, then through the disable's maps, back to the original loop. Exits 0
+    /// only if it parked in the disable's freeze and left the original loop; 4 or 5 if the create
+    /// or the disable failed, 6 if it did not park.
+    template<class Hook>
+    [[noreturn]] void late_join_child(const options &o, pid_t (*self_tid)()) {
+        late_worker w {self_tid};
+        auto        h = Hook::create(w.entry(), &spin_seven, o);
+        if (!h) {
+            _exit(4);
+        }
+        g_join_tid.store(w.tid());
+        g_join_armed.store(true);
+        if (!h->disable()) {
+            _exit(5);
+        }
+        if (!g_join_parked.load()) {
+            _exit(6);
+        }
+        const auto trampoline = reinterpret_cast<std::uintptr_t>(h->original());
+        h->reset();
+        seal_page(trampoline, w.code_address());
+        _exit(w.finish() == 42 ? 0 : 1);
+    }
+#endif
 
     /// A thread inside posix_spawn whose child blocks opening a FIFO for reading, before it
     /// execs, until a helper process opens the FIFO for writing. The helper is forked before any
