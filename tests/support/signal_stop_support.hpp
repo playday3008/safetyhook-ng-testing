@@ -9,8 +9,12 @@
 #include <atomic>
 #include <chrono>
 #include <expected>
+#include <fcntl.h>
 #include <pthread.h>
 #include <span>
+#include <spawn.h>
+#include <string>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <thread>
@@ -19,10 +23,13 @@
 
 #include <shng/config.hpp>
 #include <shng/error.hpp>
+#include <shng/options.hpp>
 #include <shng/os.hpp>
 #include <shng/policy/default_policies.hpp>
 #include <shng/policy/memory.hpp>
 #include <shng/policy/patch.hpp>
+
+extern char **environ;
 
 /// Targets and helpers shared by the signal_stop thread policy tests of each POSIX OS.
 namespace shng::test {
@@ -356,6 +363,123 @@ namespace shng::test {
         std::thread        thread_;
     };
 
+    /// A thread inside posix_spawn whose child blocks opening a FIFO for reading, before it
+    /// execs, until a helper process opens the FIFO for writing. The helper is forked before any
+    /// thread exists, so no fork runs concurrently with the posix_spawn.
+    class fifo_spawn {
+      public:
+        /// `self_tid` returns the calling thread's id as the freeze lists it. After release(),
+        /// the helper waits `delay_ms` before it opens the FIFO.
+        fifo_spawn(pid_t (*self_tid)(), int delay_ms) {
+            char tmpl[] = "/tmp/shng-spawn-XXXXXX";
+            if (mkdtemp(tmpl) == nullptr) {
+                return;
+            }
+            dir_  = tmpl;
+            fifo_ = dir_ + "/fifo";
+            if (mkfifo(fifo_.c_str(), 0600) != 0 || pipe2(go_.data(), O_CLOEXEC) != 0) {
+                return;
+            }
+            helper_ = fork();
+            if (helper_ == 0) {
+                close(go_[1]);
+                char go = 0;
+                if (read(go_[0], &go, 1) == 1) {
+                    usleep(static_cast<useconds_t>(go != 0 ? delay_ms : 0) * 1000);
+                    const int fd = open(fifo_.c_str(), O_WRONLY);
+                    if (fd >= 0) {
+                        close(fd);
+                    }
+                }
+                _exit(0);
+            }
+            close(go_[0]);
+            go_[0] = -1;
+            if (helper_ < 0) {
+                return;
+            }
+            thread_ = std::thread([this, self_tid]() -> void { run(self_tid); });
+            wait_for([&]() -> bool { return tid_.load() != 0; });
+        }
+        fifo_spawn(const fifo_spawn &)                     = delete;
+        auto operator=(const fifo_spawn &) -> fifo_spawn & = delete;
+        fifo_spawn(fifo_spawn &&)                          = delete;
+        auto operator=(fifo_spawn &&) -> fifo_spawn &      = delete;
+        ~fifo_spawn() {
+            signal_helper(false);
+            if (thread_.joinable()) {
+                thread_.join();
+            }
+            if (helper_ > 0) {
+                // A failed spawn leaves the helper blocked opening a FIFO nobody reads.
+                if (!ok_.load()) {
+                    kill(helper_, SIGKILL);
+                }
+                int status = 0;
+                waitpid(helper_, &status, 0);
+            }
+            if (go_[1] >= 0) {
+                close(go_[1]);
+            }
+            if (!fifo_.empty()) {
+                unlink(fifo_.c_str());
+            }
+            if (!dir_.empty()) {
+                rmdir(dir_.c_str());
+            }
+        }
+
+        [[nodiscard]] auto ready() const -> bool { return tid_.load() != 0; }
+        [[nodiscard]] auto tid() const -> pid_t { return tid_.load(); }
+
+        /// True once the thread is about to call posix_spawn.
+        [[nodiscard]] auto started() const -> bool { return started_.load(); }
+
+        /// Starts the helper's delay.
+        void release() { signal_helper(true); }
+
+        /// Joins the thread; true if posix_spawn succeeded and the child exited with 0.
+        auto finish() -> bool {
+            thread_.join();
+            return ok_.load();
+        }
+
+      private:
+        void signal_helper(bool delayed) {
+            if (go_[1] >= 0) {
+                const char                  go = delayed ? 1 : 0;
+                [[maybe_unused]] const auto n  = write(go_[1], &go, 1);
+                close(go_[1]);
+                go_[1] = -1;
+            }
+        }
+
+        void run(pid_t (*self_tid)()) {
+            tid_.store(self_tid());
+            posix_spawn_file_actions_t fa;
+            posix_spawn_file_actions_init(&fa);
+            posix_spawn_file_actions_addopen(&fa, 3, fifo_.c_str(), O_RDONLY, 0);
+            char        arg0[] = "true";
+            char *const argv[] = {arg0, nullptr};
+            started_.store(true);
+            pid_t     child = 0;
+            const int rc    = posix_spawnp(&child, "true", &fa, nullptr, argv, environ);
+            posix_spawn_file_actions_destroy(&fa);
+            int status = 0;
+            ok_.store(rc == 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+                      WEXITSTATUS(status) == 0);
+        }
+
+        std::string        dir_;
+        std::string        fifo_;
+        std::array<int, 2> go_ {-1, -1};
+        pid_t              helper_ {0};
+        std::atomic<pid_t> tid_ {0};
+        std::atomic<bool>  started_ {false};
+        std::atomic<bool>  ok_ {false};
+        std::thread        thread_;
+    };
+
     /// Raised by marking_memory while a write is in progress.
     inline constinit std::atomic<bool> g_writing {false};
 
@@ -382,6 +506,82 @@ namespace shng::test {
             return r;
         }
     };
+
+    /// What hook_while_creating counted. `ran_during_write` and `wrong` are correctness;
+    /// timeouts (thread_freeze_failed) and other errors of create and disable are liveness.
+    struct creation_result {
+        int           ran_during_write {0};
+        int           wrong {0};
+        int           create_timeouts {0};
+        int           disable_timeouts {0};
+        int           create_errors {0};
+        int           disable_errors {0};
+        std::uint64_t created {0};
+        error         first_error {};
+    };
+
+    /// Hooks and disables `target`, an `int()` function that returns 43, `iterations` times
+    /// while four threads keep creating threads that run it. A new thread starts with its
+    /// signals blocked and unblocks them only once it runs, so a freeze can find it blocked.
+    /// Stops after a failed disable, since the target is still patched then.
+    template<class Hook>
+    auto hook_while_creating(void *target, int iterations, const shng::options &o)
+        -> creation_result {
+        auto *const fn = reinterpret_cast<int (*)()>(target);
+
+        std::atomic<int>           ran_during_write {0};
+        std::atomic<int>           wrong {0};
+        std::atomic<std::uint64_t> created {0};
+        spin_workers               creators;
+        creators.spawn(4, [&](const std::atomic<bool> &stop) {
+            while (!stop.load(std::memory_order_relaxed)) {
+                std::thread t([&] {
+                    for (int i = 0; i < 4; ++i) {
+                        if (g_writing.load()) {
+                            ran_during_write.fetch_add(1);
+                        }
+                        const int r = fn();
+                        if (r != 43 && r != 7) {
+                            wrong.fetch_add(1);
+                        }
+                    }
+                });
+                t.join();
+                created.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+        wait_for([&] { return created.load() >= 100; });
+
+        creation_result r;
+        bool            have_first = false;
+        auto            note       = [&](const error &e, int &timeouts, int &errors) {
+            ++(e.code == errc::thread_freeze_failed ? timeouts : errors);
+            if (!have_first) {
+                r.first_error = e;
+                have_first    = true;
+            }
+        };
+        for (int i = 0; i < iterations; ++i) {
+            auto h = Hook::create(fn, &seven, o);
+            if (!h) {
+                note(h.error(), r.create_timeouts, r.create_errors);
+                continue;
+            }
+            auto d = h->disable();
+            if (!d) {
+                note(d.error(), r.disable_timeouts, r.disable_errors);
+            }
+            h->reset();
+            if (!d) {
+                break;
+            }
+        }
+        creators.stop();
+        r.ran_during_write = ran_during_write.load();
+        r.wrong            = wrong.load();
+        r.created          = created.load();
+        return r;
+    }
 
 #ifdef __linux__
     /// SA_RESTORER, which glibc's and musl's sigaction add to every action they install, SIG_DFL

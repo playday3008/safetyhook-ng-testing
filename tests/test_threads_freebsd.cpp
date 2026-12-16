@@ -12,6 +12,7 @@
 #include <optional>
 #include <pthread.h>
 #include <signal.h>
+#include <string>
 #include <string_view>
 #include <sys/types.h>
 // sys/types.h first: the headers below need its types.
@@ -36,6 +37,7 @@
 #include <shng/policy/threads.hpp>
 
 #include "support/code_buffer.hpp"
+#include "support/describe.hpp"
 #include "support/signal_stop_support.hpp"
 #include "support/time_scale.hpp"
 
@@ -477,48 +479,68 @@ TEST_CASE("signal_stop stops threads that are being created", "[threads]") {
     using marking_hook = inline_hook<int(), with_memory<stop_policies, marking_memory>>;
     auto code          = test::make_code(k_ret43);
     REQUIRE(code.address() != 0);
-    auto *fn = code.as<int()>();
 
-    // Each new thread runs the target and records whether it ever ran while a write was in
-    // progress.
-    std::atomic<int>           ran_during_write {0};
-    std::atomic<int>           wrong {0};
-    std::atomic<std::uint64_t> created {0};
-    spin_workers               creators;
-    creators.spawn(4, [&](const std::atomic<bool> &stop) {
-        while (!stop.load(std::memory_order_relaxed)) {
-            std::thread t([&] {
-                for (int i = 0; i < 4; ++i) {
-                    if (g_writing.load()) {
-                        ran_during_write.fetch_add(1);
-                    }
-                    const int r = fn();
-                    if (r != 43 && r != 7) {
-                        wrong.fetch_add(1);
-                    }
-                }
-            });
-            t.join();
-            created.fetch_add(1, std::memory_order_relaxed);
-        }
-    });
-    wait_for([&] { return created.load() >= 100; });
+    options o;
+    o.freeze_timeout_ms = 1000 * time_scale();
+    const auto r =
+        hook_while_creating<marking_hook>(reinterpret_cast<void *>(code.address()), 200, o);
 
-    int failures = 0;
-    for (int i = 0; i < 200; ++i) {
-        auto h = marking_hook::create(fn, &seven);
-        if (!h) {
-            ++failures;
-            continue;
-        }
+    INFO("first error " << test::describe(r.first_error));
+    CAPTURE(r.ran_during_write,
+            r.wrong,
+            r.create_errors,
+            r.disable_errors,
+            r.create_timeouts,
+            r.disable_timeouts,
+            r.created);
+    CHECK(r.ran_during_write == 0);
+    CHECK(r.wrong == 0);
+    CHECK(r.create_errors == 0);
+    CHECK(r.disable_errors == 0);
+    CHECK(r.create_timeouts == 0);
+    CHECK(r.disable_timeouts == 0);
+    CHECK(code.as<int()>()() == 43);
+}
+
+TEST_CASE("signal_stop waits for a thread inside posix_spawn", "[threads]") {
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+
+    fifo_spawn spawner(
+        []() -> pid_t {
+            long tid = 0;
+            thr_self(&tid);
+            return static_cast<pid_t>(tid);
+        },
+        50);
+    REQUIRE(spawner.ready());
+    // The spawning thread waits for its child, which blocks opening the FIFO before it execs.
+    std::string wmesg;
+    for (int i = 0; i < 5000 * time_scale() && !sleeps_on(spawner.tid(), "ppwait"); ++i) {
+        std::this_thread::sleep_for(1ms);
+    }
+    if (const auto r = thread_record(spawner.tid())) {
+        wmesg = r->ki_wmesg;
+    }
+    INFO("wait channel " << wmesg);
+    REQUIRE(sleeps_on(spawner.tid(), "ppwait"));
+
+    options o;
+    o.freeze_timeout_ms = 2000 * time_scale();
+    const auto start    = std::chrono::steady_clock::now();
+    spawner.release();
+    auto       h       = ret43_hook::create(code.as<int()>(), &seven, o);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    const bool hooked  = h.has_value() && code.as<int()>()() == 7;
+    if (h) {
         h->reset();
     }
-    creators.stop();
 
-    CHECK(failures == 0);
-    CHECK(ran_during_write.load() == 0);
-    CHECK(wrong.load() == 0);
-    CHECK(fn() == 43);
+    INFO("first error " << test::describe(h));
+    CHECK(hooked);
+    // The freeze waited for the spawn to end instead of going on without the thread.
+    CHECK(elapsed >= 50ms);
+    CHECK(spawner.finish());
 }
 
 TEST_CASE("signal_stop no deadlock with malloc-hammering threads", "[threads]") {

@@ -18,6 +18,7 @@
 #include <linux/io_uring.h>
 #include <optional>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <span>
 #include <string_view>
@@ -501,49 +502,113 @@ TEST_CASE("signal_stop stops threads that are being created", "[threads]") {
     using marking_hook = inline_hook<int(), with_memory<stop_policies, marking_memory>>;
     auto code          = test::make_code(k_ret43);
     REQUIRE(code.address() != 0);
-    auto *fn = code.as<int()>();
 
-    // A new thread starts with every signal blocked and unblocks them only once it runs, so
-    // the freeze can find it blocked. Each one runs the target and records whether it ever ran
-    // while a write was in progress.
-    std::atomic<int>           ran_during_write {0};
-    std::atomic<int>           wrong {0};
-    std::atomic<std::uint64_t> created {0};
-    spin_workers               creators;
-    creators.spawn(4, [&](const std::atomic<bool> &stop) {
-        while (!stop.load(std::memory_order_relaxed)) {
-            std::thread t([&] {
-                for (int i = 0; i < 4; ++i) {
-                    if (g_writing.load()) {
-                        ran_during_write.fetch_add(1);
-                    }
-                    const int r = fn();
-                    if (r != 43 && r != 7) {
-                        wrong.fetch_add(1);
-                    }
-                }
-            });
-            t.join();
-            created.fetch_add(1, std::memory_order_relaxed);
-        }
-    });
-    wait_for([&] { return created.load() >= 100; });
+    options o;
+    o.freeze_timeout_ms = 1000 * time_scale();
+    const auto r =
+        hook_while_creating<marking_hook>(reinterpret_cast<void *>(code.address()), 200, o);
 
-    int failures = 0;
-    for (int i = 0; i < 200; ++i) {
-        auto h = marking_hook::create(fn, &seven);
-        if (!h) {
-            ++failures;
-            continue;
-        }
+    INFO("first error " << test::describe(r.first_error));
+    CAPTURE(r.ran_during_write,
+            r.wrong,
+            r.create_errors,
+            r.disable_errors,
+            r.create_timeouts,
+            r.disable_timeouts,
+            r.created);
+    CHECK(r.ran_during_write == 0);
+    CHECK(r.wrong == 0);
+    CHECK(r.create_errors == 0);
+    CHECK(r.disable_errors == 0);
+    CHECK(r.create_timeouts == 0);
+    CHECK(r.disable_timeouts == 0);
+    CHECK(code.as<int()>()() == 43);
+}
+
+TEST_CASE("signal_stop waits for a thread inside posix_spawn", "[threads]") {
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+
+    fifo_spawn spawner([]() -> pid_t { return static_cast<pid_t>(syscall(SYS_gettid)); }, 50);
+    REQUIRE(spawner.ready());
+    // The spawning thread waits for its child, which blocks opening the FIFO before it execs.
+    for (int i = 0; i < 5000 && task_state(spawner.tid()) != 'D'; ++i) {
+        std::this_thread::sleep_for(1ms);
+    }
+    REQUIRE(task_state(spawner.tid()) == 'D');
+
+    options o;
+    o.freeze_timeout_ms = 2000 * time_scale();
+    const auto start    = std::chrono::steady_clock::now();
+    spawner.release();
+    auto       h       = ret43_hook::create(code.as<int()>(), &seven, o);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    const bool hooked  = h.has_value() && code.as<int()>()() == 7;
+    if (h) {
         h->reset();
     }
-    creators.stop();
 
-    CHECK(failures == 0);
-    CHECK(ran_during_write.load() == 0);
-    CHECK(wrong.load() == 0);
-    CHECK(fn() == 43);
+    INFO("first error " << test::describe(h));
+    CHECK(hooked);
+    // The freeze waited for the spawn to end instead of going on without the thread.
+    CHECK(elapsed >= 50ms);
+    CHECK(spawner.finish());
+}
+
+TEST_CASE("signal_stop stops threads being created on one starved CPU", "[threads]") {
+    using marking_hook = inline_hook<int(), with_memory<stop_policies, marking_memory>>;
+    auto code          = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+
+    // Threads inherit the affinity of their creator, so everything below runs on one CPU.
+    struct affinity_guard {
+        cpu_set_t saved {};
+        bool      set {false};
+        affinity_guard() { set = sched_getaffinity(0, sizeof saved, &saved) == 0; }
+        ~affinity_guard() {
+            if (set) {
+                sched_setaffinity(0, sizeof saved, &saved);
+            }
+        }
+    } guard;
+    REQUIRE(guard.set);
+    const int cpu = sched_getcpu();
+    REQUIRE(cpu >= 0);
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(cpu, &one);
+    REQUIRE(sched_setaffinity(0, sizeof one, &one) == 0);
+
+    // Spinners that block the freeze's signal never take it, and keep the CPU busy.
+    spin_workers spinners;
+    spinners.spawn(3, [](const std::atomic<bool> &stop) {
+        const sigset_t set = rt_set();
+        pthread_sigmask(SIG_BLOCK, &set, nullptr);
+        while (!stop.load(std::memory_order_relaxed)) {
+        }
+    });
+
+    options o;
+    o.freeze_timeout_ms = 1000 * time_scale();
+    const auto r =
+        hook_while_creating<marking_hook>(reinterpret_cast<void *>(code.address()), 30, o);
+    spinners.stop();
+
+    INFO("first error " << test::describe(r.first_error));
+    CAPTURE(r.ran_during_write,
+            r.wrong,
+            r.create_errors,
+            r.disable_errors,
+            r.create_timeouts,
+            r.disable_timeouts,
+            r.created);
+    CHECK(r.ran_during_write == 0);
+    CHECK(r.wrong == 0);
+    CHECK(r.create_errors == 0);
+    CHECK(r.disable_errors == 0);
+    CHECK(r.create_timeouts == 0);
+    CHECK(r.disable_timeouts == 0);
+    CHECK(code.as<int()>()() == 43);
 }
 
 TEST_CASE("signal_stop no deadlock with malloc-hammering threads", "[threads]") {
