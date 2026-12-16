@@ -8,16 +8,22 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
+#include <dirent.h>
 #include <expected>
 #include <fcntl.h>
 #include <ios>
+#include <limits>
+#include <linux/io_uring.h>
 #include <optional>
 #include <pthread.h>
 #include <signal.h>
 #include <span>
 #include <string_view>
+#include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <thread>
 #include <type_traits>
@@ -72,8 +78,88 @@ namespace {
         return paren != nullptr && paren[1] == ' ' ? paren[2] : 0;
     }
 
+    /// The flags field of /proc/self/task/<tid>/stat, if it can be read.
+    auto task_flags(pid_t tid) -> std::optional<std::uint32_t> {
+        std::array<char, 64> path {};
+        std::snprintf(path.data(), path.size(), "/proc/self/task/%d/stat", static_cast<int>(tid));
+        const int fd = ::open(path.data(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            return std::nullopt;
+        }
+        std::array<char, 512> buf {};
+        const auto            n = ::read(fd, buf.data(), buf.size() - 1);
+        ::close(fd);
+        std::string_view text {buf.data(), n > 0 ? static_cast<std::size_t>(n) : 0};
+        const auto       paren = text.rfind(')');
+        if (paren == std::string_view::npos) {
+            return std::nullopt;
+        }
+        text.remove_prefix(paren + 1);
+        // State, ppid, pgrp, session, tty_nr and tpgid come before the flags.
+        for (int field = 0; field < 6; ++field) {
+            const auto at  = text.find_first_not_of(' ');
+            const auto end = at == std::string_view::npos ? at : text.find(' ', at);
+            if (end == std::string_view::npos) {
+                return std::nullopt;
+            }
+            text.remove_prefix(end);
+        }
+        text.remove_prefix(std::min(text.find_first_not_of(' '), text.size()));
+        std::uint32_t flags = 0;
+        const auto    r     = std::from_chars(text.data(), text.data() + text.size(), flags);
+        return r.ec == std::errc {} ? std::optional {flags} : std::nullopt;
+    }
+
+    /// True if kernel release `release`, such as "5.10.0-27-riscv64", is at least
+    /// `major`.`minor`, or cannot be read as a version.
+    auto release_at_least(std::string_view release, unsigned major, unsigned minor) -> bool {
+        const char *const end = release.data() + release.size();
+        unsigned          maj = 0;
+        unsigned          min = 0;
+        const auto        r   = std::from_chars(release.data(), end, maj);
+        if (r.ec != std::errc {} || r.ptr == end || *r.ptr != '.' ||
+            std::from_chars(r.ptr + 1, end, min).ec != std::errc {}) {
+            return true;
+        }
+        return maj != major ? maj > major : min >= minor;
+    }
+
+    /// True if /proc/self/task lists a kernel worker of this process: a task with PF_IO_WORKER
+    /// or PF_USER_WORKER in its flags.
+    auto has_kernel_worker() -> bool {
+        DIR *const dir = ::opendir("/proc/self/task");
+        if (dir == nullptr) {
+            return false;
+        }
+        bool found = false;
+        while (const dirent *e = ::readdir(dir)) {
+            pid_t      tid = 0;
+            const auto len = std::strlen(e->d_name);
+            if (std::from_chars(e->d_name, e->d_name + len, tid).ec != std::errc {}) {
+                continue;
+            }
+            const auto flags = task_flags(tid);
+            if (flags && (*flags & (0x10U | 0x4000U)) != 0) {
+                found = true;
+                break;
+            }
+        }
+        ::closedir(dir);
+        return found;
+    }
+
     auto current_tid() -> pid_t {
         return static_cast<pid_t>(syscall(SYS_gettid));
+    }
+
+    /// Every real-time signal.
+    auto rt_set() -> sigset_t {
+        sigset_t set;
+        sigemptyset(&set);
+        for (int sig = SIGRTMIN; sig <= SIGRTMAX; ++sig) {
+            sigaddset(&set, sig);
+        }
+        return set;
     }
 
     /// Closes `fd` when it goes out of scope.
@@ -120,10 +206,11 @@ namespace {
 
     /// A thread that cannot take the stop signal although signal_stop does not see it block
     /// the signal. Natively it is the parent side of a vfork, which sleeps uninterruptibly until
-    /// the child, waiting on a pipe, exits on release().
+    /// the child, waiting on a pipe, exits on release(). With `block_rt`, the thread blocks every
+    /// real-time signal before the vfork.
     class stalled_thread {
       public:
-        stalled_thread() {
+        explicit stalled_thread(bool block_rt = false) : block_rt_(block_rt) {
             REQUIRE(::pipe2(pipe_.data(), O_CLOEXEC) == 0);
             thread_ = std::thread([this] { run(); });
             wait_for([&] { return tid_.load() != 0; });
@@ -151,6 +238,10 @@ namespace {
 
       private:
         void run() {
+            if (block_rt_) {
+                const sigset_t set = rt_set();
+                pthread_sigmask(SIG_BLOCK, &set, nullptr);
+            }
             tid_.store(static_cast<pid_t>(syscall(SYS_gettid)));
             // The child only blocks in read and exits, both raw system calls.
             // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.vfork)
@@ -164,10 +255,127 @@ namespace {
             ok_.store(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status));
         }
 
+        bool               block_rt_;
         std::array<int, 2> pipe_ {-1, -1};
         std::atomic<pid_t> tid_ {0};
         std::atomic<bool>  ok_ {false};
         std::thread        thread_;
+    };
+
+    /// Unmaps a mapping when it goes out of scope.
+    class mapping {
+      public:
+        mapping(void *at, std::size_t size) : at_(at), size_(size) {}
+        mapping(const mapping &)                     = delete;
+        auto operator=(const mapping &) -> mapping & = delete;
+        mapping(mapping &&)                          = delete;
+        auto operator=(mapping &&) -> mapping &      = delete;
+        ~mapping() {
+            if (at_ != MAP_FAILED) {
+                ::munmap(at_, size_);
+            }
+        }
+
+        [[nodiscard]] auto get() const -> void * { return at_; }
+
+      private:
+        void       *at_;
+        std::size_t size_;
+    };
+
+    /// A thread that submits one IORING_OP_READ with IOSQE_ASYNC on an empty pipe, which the
+    /// kernel hands to an io-wq worker of the process, and keeps the ring until stopped. The
+    /// io-wq workers belong to the submitting thread and end with it.
+    class uring_reader {
+      public:
+        uring_reader() : thread_([this] -> void { run(); }) {
+            wait_for([&] -> bool { return result_.load() != k_running; });
+        }
+        uring_reader(const uring_reader &)                     = delete;
+        auto operator=(const uring_reader &) -> uring_reader & = delete;
+        uring_reader(uring_reader &&)                          = delete;
+        auto operator=(uring_reader &&) -> uring_reader &      = delete;
+        ~uring_reader() { stop(); }
+
+        /// 0 once the read is submitted; otherwise the errno of the step that failed, negated
+        /// for io_uring_setup.
+        [[nodiscard]] auto result() const -> int { return result_.load(); }
+
+        void stop() {
+            if (thread_.joinable()) {
+                stop_.store(true);
+                stop_.notify_all();
+                thread_.join();
+            }
+        }
+
+      private:
+        static constexpr int k_running = std::numeric_limits<int>::min();
+
+        void run() {
+            io_uring_params params {};
+            const auto      ring = static_cast<int>(syscall(SYS_io_uring_setup, 1, &params));
+            if (ring < 0) {
+                result_.store(-errno);
+                return;
+            }
+            const fd_guard     ring_guard {ring};
+            std::array<int, 2> fds {-1, -1};
+            if (::pipe2(fds.data(), O_CLOEXEC) != 0) {
+                result_.store(errno);
+                return;
+            }
+            const fd_guard    read_end {fds.at(0)};
+            const fd_guard    write_end {fds.at(1)};
+            const std::size_t sq_size   = params.sq_off.array + (params.sq_entries * sizeof(__u32));
+            const std::size_t sqes_size = params.sq_entries * sizeof(io_uring_sqe);
+            const mapping     sq {::mmap(nullptr,
+                                         sq_size,
+                                         PROT_READ | PROT_WRITE,
+                                         MAP_SHARED | MAP_POPULATE,
+                                         ring,
+                                         IORING_OFF_SQ_RING),
+                                  sq_size};
+            const mapping     sqes {::mmap(nullptr,
+                                           sqes_size,
+                                           PROT_READ | PROT_WRITE,
+                                           MAP_SHARED | MAP_POPULATE,
+                                           ring,
+                                           IORING_OFF_SQES),
+                                    sqes_size};
+            if (sq.get() == MAP_FAILED || sqes.get() == MAP_FAILED) {
+                result_.store(errno);
+                return;
+            }
+            // The io_uring ABI: union fields of the entry and offsets into the shared ring.
+            // NOLINTBEGIN(cppcoreguidelines-pro-type-union-access,cppcoreguidelines-pro-type-reinterpret-cast,cppcoreguidelines-pro-bounds-pointer-arithmetic)
+            auto *const sqe       = static_cast<io_uring_sqe *>(sqes.get());
+            *sqe                  = io_uring_sqe {};
+            sqe->opcode           = IORING_OP_READ;
+            sqe->flags            = IOSQE_ASYNC;
+            sqe->fd               = fds.at(0);
+            sqe->addr             = reinterpret_cast<std::uintptr_t>(&byte_);
+            sqe->len              = 1;
+            sqe->off              = ~__u64 {0};
+            auto *const ring_base = static_cast<char *>(sq.get());
+            *reinterpret_cast<__u32 *>(ring_base + params.sq_off.array) = 0;
+            const std::atomic_ref<__u32> tail {
+                *reinterpret_cast<__u32 *>(ring_base + params.sq_off.tail)};
+            // NOLINTEND(cppcoreguidelines-pro-type-union-access,cppcoreguidelines-pro-type-reinterpret-cast,cppcoreguidelines-pro-bounds-pointer-arithmetic)
+            tail.store(tail.load() + 1, std::memory_order_release);
+            if (syscall(SYS_io_uring_enter, ring, 1, 0, 0, nullptr, 0) != 1) {
+                result_.store(errno);
+                return;
+            }
+            result_.store(0);
+            stop_.wait(false);
+        }
+
+        // Never written: the pipe stays empty, and the ring cancels the read as it closes.
+        char              byte_ {};
+        std::atomic<int>  result_ {k_running};
+        std::atomic<bool> stop_ {false};
+        std::thread       thread_;
     };
 } // namespace
 
@@ -469,6 +677,150 @@ TEST_CASE("signal_stop sample tells a libc-internal block from an application bl
 }
 #endif
 
+TEST_CASE("signal_stop waits for a thread inside a libc-internal block", "[threads]") {
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    const auto before = bytes_at(code.address(), k_ret43.size());
+
+    std::atomic<bool> blocked {false};
+    std::atomic<bool> unblock {false};
+    std::atomic<bool> unblocked {false};
+    spin_workers      workers;
+    workers.spawn(1, [&](const std::atomic<bool> &stop) -> void {
+        // Every signal, the ones libc reserves for itself included, as only libc blocks them.
+        const std::uint64_t all = ~std::uint64_t {0};
+        std::uint64_t       old = 0;
+        syscall(SYS_rt_sigprocmask, SIG_BLOCK, &all, &old, sizeof(all));
+        blocked.store(true);
+        while (!unblock.load(std::memory_order_relaxed) && !stop.load(std::memory_order_relaxed)) {
+        }
+        syscall(SYS_rt_sigprocmask, SIG_SETMASK, &old, nullptr, sizeof(old));
+        unblocked.store(true);
+        while (!stop.load(std::memory_order_relaxed)) {
+        }
+    });
+    wait_for([&] -> bool { return blocked.load(); });
+
+    const int timeout_ms = 300 * time_scale();
+    options   o;
+    o.freeze_timeout_ms = timeout_ms;
+    const auto start    = std::chrono::steady_clock::now();
+    auto       h        = ret43_hook::create(code.as<int()>(), &seven, o);
+    const auto elapsed  = std::chrono::steady_clock::now() - start;
+
+    REQUIRE_FALSE(h.has_value());
+    CHECK(h.error().code == errc::thread_freeze_failed);
+    // The deadline is counted in whole milliseconds.
+    CHECK(elapsed >= std::chrono::milliseconds {timeout_ms - 1});
+    CHECK(bytes_at(code.address(), k_ret43.size()) == before);
+
+    unblock.store(true);
+    wait_for([&] -> bool { return unblocked.load(); });
+    o.freeze_timeout_ms = 1000 * time_scale();
+    auto again          = ret43_hook::create(code.as<int()>(), &seven, o);
+    INFO("error " << (again ? 0 : static_cast<int>(again.error().code)));
+    CHECK((again.has_value() && code.as<int()>()() == 7));
+    if (again) {
+        again->reset();
+    }
+    workers.stop();
+    CHECK(code.as<int()>()() == 43);
+}
+
+TEST_CASE("signal_stop waits for a blocked thread in an uninterruptible sleep", "[threads]") {
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    const auto before = bytes_at(code.address(), k_ret43.size());
+
+    stalled_thread stalled {true};
+
+    const int timeout_ms = 300 * time_scale();
+    options   o;
+    o.freeze_timeout_ms = timeout_ms;
+    const auto start    = std::chrono::steady_clock::now();
+    auto       h        = ret43_hook::create(code.as<int()>(), &seven, o);
+    const auto elapsed  = std::chrono::steady_clock::now() - start;
+    CHECK(stalled.release());
+
+    REQUIRE_FALSE(h.has_value());
+    CHECK(h.error().code == errc::thread_freeze_failed);
+    // The deadline is counted in whole milliseconds.
+    CHECK(elapsed >= std::chrono::milliseconds {timeout_ms - 1});
+    CHECK(bytes_at(code.address(), k_ret43.size()) == before);
+    CHECK(code.as<int()>()() == 43);
+}
+
+TEST_CASE("signal_stop goes on without a sleeping thread that blocks the signal", "[threads]") {
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    std::array<int, 2> fds {-1, -1};
+    REQUIRE(::pipe2(fds.data(), O_CLOEXEC) == 0);
+    const fd_guard read_end {fds.at(0)};
+
+    std::atomic<pid_t> tid {0};
+    spin_workers       workers;
+    workers.spawn(1, [&](const std::atomic<bool> & /*stop*/) -> void {
+        const sigset_t set = rt_set();
+        pthread_sigmask(SIG_BLOCK, &set, nullptr);
+        tid.store(current_tid());
+        char c = 0;
+        while (::read(fds.at(0), &c, 1) < 0 && errno == EINTR) {
+        }
+    });
+    // Closed first on the way out, so the sleeper reads end of file and can be joined.
+    const fd_guard write_end {fds.at(1)};
+    wait_for([&] -> bool { return tid.load() != 0; });
+    for (int i = 0; i < 5000 && task_state(tid.load()) != 'S'; ++i) {
+        std::this_thread::sleep_for(1ms);
+    }
+    REQUIRE(task_state(tid.load()) == 'S');
+
+    options o;
+    o.freeze_timeout_ms = 1000 * time_scale();
+    auto       h        = ret43_hook::create(code.as<int()>(), &seven, o);
+    const bool hooked   = h.has_value() && code.as<int()>()() == 7;
+    if (h) {
+        h->reset();
+    }
+
+    INFO("error " << (h ? 0 : static_cast<int>(h.error().code)));
+    CHECK(hooked);
+    CHECK(code.as<int()>()() == 43);
+}
+
+TEST_CASE("signal_stop leaves an io_uring worker alone", "[threads]") {
+    utsname u {};
+    REQUIRE(::uname(&u) == 0);
+    if (!release_at_least(u.release, 5, 12)) {
+        SKIP("io-wq workers are kernel threads outside /proc/self/task before Linux 5.12 (release "
+             << u.release << ")");
+    }
+    uring_reader reader;
+    if (reader.result() < 0) {
+        SKIP("io_uring_setup fails with errno " << -reader.result());
+    }
+    REQUIRE(reader.result() == 0);
+    for (int i = 0; i < 5000 && !has_kernel_worker(); ++i) {
+        std::this_thread::sleep_for(1ms);
+    }
+    REQUIRE(has_kernel_worker());
+
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    options o;
+    o.freeze_timeout_ms = 1000 * time_scale();
+    auto       h        = ret43_hook::create(code.as<int()>(), &seven, o);
+    const bool hooked   = h.has_value() && code.as<int()>()() == 7;
+    if (h) {
+        h->reset();
+    }
+    reader.stop();
+
+    INFO("error " << (h ? 0 : static_cast<int>(h.error().code)));
+    CHECK(hooked);
+    CHECK(code.as<int()>()() == 43);
+}
+
 TEST_CASE("signal_stop goes on without a thread that keeps the signal blocked", "[threads]") {
     auto code = test::make_code(k_ret43);
     REQUIRE(code.address() != 0);
@@ -509,7 +861,7 @@ TEST_CASE("signal_stop goes on without a thread that keeps the signal blocked", 
 
     INFO("error " << (h ? 0 : static_cast<int>(h.error().code)));
     CHECK(hooked);
-    // The freeze waited only the settle grace for it, not the freeze timeout.
+    // The freeze left the thread once it had used the CPU threshold, not at the freeze timeout.
     CHECK(elapsed < 500ms * time_scale());
     CHECK(still_spinning);
     CHECK(code.as<int()>()() == 43);

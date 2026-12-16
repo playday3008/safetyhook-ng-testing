@@ -37,41 +37,50 @@ namespace shng::threads {
     /// is restored, with any undelivered instance of the signal discarded, before returning.
     ///
     /// Every thread is sent the signal, and one that has it blocked takes it the moment it unblocks
-    /// it. A thread whose ki_sigmask in the snapshot already had the signal when it was found, and
-    /// still has it, is waited for only briefly: once every thread still awaited is such a thread,
-    /// the freeze waits a grace of a few milliseconds (never past `o.freeze_timeout_ms`) and goes
-    /// on without them, their signal still queued (if one unblocks it while `fn` runs, it parks
-    /// then; otherwise the final SIG_IGN discards it). A thread that blocks the signal only after
-    /// it was sent it is not left behind in that pass, as it may have taken the signal in
-    /// sigwaitinfo. If such a thread is among them once the grace has passed, the freeze gives the
+    /// it. libthr's pthread_create does not block signals around the thr_new call: the new thread
+    /// starts with its creator's mask and can take the signal from its first instruction in user
+    /// mode. libthr defers signals inside its own critical sections (internal locks, the rtld bind
+    /// lock) itself, which ki_sigmask does not show, so a thread inside one is waited for in full
+    /// and parks as it leaves. A thread whose ki_sigmask in the snapshot already had the signal
+    /// when it was found, and has had it at every poll since, cannot have taken it, and each poll
+    /// judges it by that mask:
+    /// - A libc-internal block: the mask holds SIGTHR, which libthr keeps out of every mask an
+    ///   application sets and blocks only itself, for example while it enters a signal handler it
+    ///   wraps. A thread created suspended (pthread_attr_setcreatesuspend_np) is one: its creator
+    ///   blocks every signal but SIGTRAP from just before thr_new until it returns, and the new
+    ///   thread keeps them blocked until thread_start restores its mask, which happens only once
+    ///   the thread is resumed. Such a thread is never left behind: the freeze waits for it to
+    ///   unblock the signal and park, so a freeze fails by timeout while a thread created suspended
+    ///   has not been resumed.
+    /// - Any other block: the thread is left behind once two polls in a row find it asleep (off CPU
+    ///   in an interruptible sleep, or stopped) with no CPU time used since the poll before, or
+    ///   once it has used 10 ms of CPU time since it was found. Until then it is waited for.
+    /// Once every thread still awaited is one these rules leave behind, and a poll finds as many
+    /// threads parked as the poll before, the freeze goes on without them, their signal still
+    /// queued (if one unblocks it while `fn` runs, it parks then; otherwise the final SIG_IGN
+    /// discards it). A thread these rules still wait for at `o.freeze_timeout_ms` fails the freeze.
+    ///
+    /// A thread that blocks the signal only after it was sent it is not left behind in that pass,
+    /// as it may have taken the signal in sigwaitinfo. If such a thread is among the threads still
+    /// awaited and none of them unblocks the signal within a few milliseconds, the freeze gives the
     /// pass up: it lets every parked thread go, discards the signals it sent, leaves every thread
     /// running for about 2 ms and starts over from a fresh snapshot, all within
     /// `o.freeze_timeout_ms`. If the thread still has the signal blocked when the fresh snapshot
-    /// finds it, it reads blocked when found in that pass and the rule above applies to it: once
-    /// the grace ends, the freeze goes on without it and `fn` runs while it runs. The grace before
-    /// a pass is given up doubles with each retry, so a thread that is only slow to take the
+    /// finds it, it reads blocked when found in that pass and the rules above apply to it. The wait
+    /// before a pass is given up doubles with each retry, so a thread that is only slow to take the
     /// signal is waited for longer each time. This frees a thread that waits, with the signal
-    /// blocked, for one the pass parked. libthr's pthread_create does not block signals around the
-    /// thr_new call: the new thread starts with its creator's mask and can take the signal from its
-    /// first instruction in user mode. The exception is a thread created suspended
-    /// (pthread_attr_setcreatesuspend_np): its creator blocks every signal but SIGTRAP from just
-    /// before thr_new until it returns, and the new thread keeps them blocked until thread_start
-    /// restores its mask, which happens only once the thread is resumed. The grace covers the
-    /// creator; the new thread is left behind while it stays suspended, inside libthr, and runs
-    /// freely once resumed after the last pass. libthr defers signals inside its own critical
-    /// sections (internal locks, the rtld bind lock) itself, which ki_sigmask does not show, so a
-    /// thread inside one is waited for in full and parks as it leaves. The remaining risk is a
-    /// thread that was blocked when found and stays blocked past the grace: it is not stopped, so
-    /// if it runs the code being patched meanwhile, it can execute a partly written patch, and any
+    /// blocked, for one the pass parked.
+    ///
+    /// The remaining risk is a thread left behind: it is not stopped. One left asleep can be woken
+    /// while `fn` runs, and one left after it used 10 ms of CPU time runs throughout. If such a
+    /// thread runs the code being patched meanwhile, it can execute a partly written patch, and any
     /// thread it creates after the last pass is never sent the signal and runs freely. That
-    /// includes a thread running a signal handler whose sa_mask includes the stop signal (it reads
-    /// blocked when found and is left behind once the grace ends, though it may run any code from
-    /// the handler meanwhile), a creator that stays inside the suspended-creation window past the
-    /// grace, and threads that block every signal. A thread that waits for real-time signals with
-    /// sigwaitinfo or sigtimedwait while blocking them can receive the stop signal. The wait
-    /// unblocks them, so such a thread can take one instance of the stop signal per pass and the
-    /// pass is given up; the freeze fails by timeout if every pass finds that thread back in the
-    /// wait.
+    /// includes a thread running a signal handler whose sa_mask includes the stop signal, and
+    /// threads that block every signal libthr lets them block. A thread that waits for real-time
+    /// signals with sigwaitinfo or sigtimedwait while blocking them can receive the stop signal.
+    /// The wait unblocks them, so such a thread can take one instance of the stop signal per pass
+    /// and the pass is given up; the freeze fails by timeout if every pass finds that thread back
+    /// in the wait.
     ///
     /// On ARM32, an arm64 kernel cannot return a 32-bit thread to Thumb state from a signal
     /// handler: freebsd32_sigreturn ends the process with exit status 0 instead. So the handler

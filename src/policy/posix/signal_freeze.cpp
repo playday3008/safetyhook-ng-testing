@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <expected>
+#include <limits>
 #include <pthread.h>
 #include <sched.h>
 #include <span>
@@ -32,27 +33,38 @@ namespace shng::detail::freeze {
 
         /// `gone` means reaped, so its tid may be reused; `zombie` still holds its tid (a
         /// thread-group leader that exited while other threads run) but runs no user code;
-        /// `blocked` had the signal blocked from before it was sent it until the settle grace
-        /// ended, so it is no longer waited for.
-        enum class slot_state : std::uint8_t { pending, arrived, gone, zombie, blocked };
+        /// `worker` is a kernel worker of the process, which runs no user code and is never sent
+        /// the signal; `blocked` had the signal blocked from before it was sent it until the
+        /// freeze went on without it, so it is no longer waited for.
+        enum class slot_state : std::uint8_t { pending, arrived, gone, zombie, worker, blocked };
 
-        /// How long a freeze keeps waiting once every slot it still waits for has the signal
-        /// blocked. A thread being created starts with every signal blocked and restores its
-        /// mask as soon as it is scheduled; the grace gives it time to do so.
-        constexpr std::uint64_t k_block_grace_ms = 5;
+        /// How a pending slot's thread has blocked the signal since before it was sent it, as
+        /// last sampled: not, by a libc-internal block, or otherwise.
+        enum class block_class : std::uint8_t { none, internal, other };
+
+        /// The grace retry_grace_ms() starts from.
+        constexpr std::uint64_t k_retry_grace_ms = 5;
+
+        /// CPU time a thread may use with the signal blocked throughout, since it was found,
+        /// before it is taken for one that keeps the signal blocked and is left behind.
+        constexpr std::uint64_t k_block_cpu_ns = 10'000'000;
+
+        /// Consecutive polls that must find a blocked thread asleep, with no CPU time used since
+        /// the poll before, for it to be left behind.
+        constexpr std::uint8_t k_quiet_polls = 2;
 
         /// How long a freeze that gave up a pass leaves every thread running before the next
         /// pass, so a thread the last pass parked can do what another thread is waiting for.
         constexpr std::uint64_t k_retry_backoff_ms = 2;
 
         /// The grace a pass waits before it is given up for a slot that blocked the signal only
-        /// after it was sent it: k_block_grace_ms, doubled for every pass already given up, and
+        /// after it was sent it: k_retry_grace_ms, doubled for every pass already given up, and
         /// never more than `cap_ms`. A thread waiting for one the pass parked is let go by the
         /// first retry, while one that is only slow to take the signal is waited for longer on
         /// every pass, so slow delivery does not fail every pass until the deadline.
         constexpr auto retry_grace_ms(std::uint32_t retries, std::uint64_t cap_ms)
             -> std::uint64_t {
-            std::uint64_t grace = k_block_grace_ms;
+            std::uint64_t grace = k_retry_grace_ms;
             for (std::uint32_t i = 0; i < retries && grace < cap_ms; ++i) {
                 grace *= 2;
             }
@@ -72,10 +84,17 @@ namespace shng::detail::freeze {
         constinit std::array<pid_t, k_max_threads> g_tids {};
         /// slot_state of each slot; the handler of that slot's thread stores `arrived`.
         constinit std::array<std::atomic<slot_state>, k_max_threads> g_states {};
-        /// Whether each slot's thread read blocked when found, before it was sent the signal, and
-        /// at every poll since, which is taken to mean it has not received the signal yet. Only
-        /// such a slot may become `blocked`; cleared once the thread is seen unblocked.
-        constinit std::array<bool, k_max_threads> g_blocked_before {};
+        /// block_class of each slot. Not `none` only while the thread has read blocked when
+        /// found, before it was sent the signal, and at every poll since, which is taken to mean
+        /// it has not received the signal yet. Only such a slot may become `blocked`.
+        constinit std::array<block_class, k_max_threads> g_block_class {};
+        /// CPU time of each slot's thread when it was found.
+        constinit std::array<std::uint64_t, k_max_threads> g_cpu_first {};
+        /// CPU time of each slot's thread at the last poll.
+        constinit std::array<std::uint64_t, k_max_threads> g_cpu_last {};
+        /// Consecutive polls that found each slot's thread asleep with no CPU time used since
+        /// the poll before.
+        constinit std::array<std::uint8_t, k_max_threads> g_quiet {};
         /// Generation in the high 16 bits, number of handlers inside the freeze in the low 16.
         /// A handler joins only while the generation matches the one in its signal value, so a
         /// late signal from an earlier freeze, or one arriving after this freeze has closed,
@@ -243,6 +262,28 @@ namespace shng::detail::freeze {
             return e;
         }
 
+        /// Records the block state of the thread of `slot` from `s`, read before it is sent the
+        /// signal. Returns false if the thread is a kernel worker: the slot is then `worker` and is
+        /// not sent the signal.
+        auto classify(std::size_t slot, const thread_sample &s) -> bool {
+            // Index bounded by the caller.
+            // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+            if (s.worker) {
+                g_states[slot].store(slot_state::worker, std::memory_order_relaxed);
+                return false;
+            }
+            if (!s.blocked) {
+                g_block_class[slot] = block_class::none;
+            } else {
+                g_block_class[slot] = s.internal ? block_class::internal : block_class::other;
+            }
+            g_cpu_first[slot] = s.cpu_ns;
+            g_cpu_last[slot]  = s.cpu_ns;
+            g_quiet[slot]     = 0;
+            // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+            return true;
+        }
+
         struct scan_result {
             /// Threads given a slot and the signal.
             std::size_t added {};
@@ -266,15 +307,15 @@ namespace shng::detail::freeze {
                                   return make_error(errc::thread_freeze_failed);
                               }
                               const std::size_t slot = f.count++;
-                              ++added;
                               // Index bounded by the loop or capacity guard.
                               // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                               g_tids[slot] = tid;
                               // Sampled before the signal is sent: a thread blocking it then cannot
-                              // be taking it, natively or under qemu-user, where a thread that is
-                              // taking it can show every signal blocked.
-                              // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
-                              g_blocked_before[slot] = sample_now().blocked;
+                              // be taking it.
+                              if (!classify(slot, sample_now())) {
+                                  return {};
+                              }
+                              ++added;
                               if (const int e = signal_slot(f, slot); e != 0) {
                                   return make_error(errc::thread_freeze_failed,
                                                     0,
@@ -300,31 +341,80 @@ namespace shng::detail::freeze {
             retry,
         };
 
+        /// What a poll of a slot that has read blocked since it was found concludes.
+        enum class blocked_poll : std::uint8_t {
+            /// The thread unblocked the signal, so it takes it and is waited for.
+            unblocked,
+            /// The freeze keeps waiting for the thread.
+            holding,
+            /// The freeze may go on without the thread.
+            leavable,
+        };
+
+        /// Samples the thread of slot `i`, which has read blocked since it was found, and updates
+        /// the slot's block_class, CPU time and quiet count. A libc-internal block holds the
+        /// freeze; any other block makes the slot leavable once k_quiet_polls polls in a row found
+        /// the thread asleep with no CPU time used since the poll before, or once the thread has
+        /// used k_block_cpu_ns of CPU time since it was found.
+        auto poll_blocked(const session &f, std::size_t i) -> blocked_poll {
+            // Index bounded by the caller.
+            // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+            const thread_sample s = sample(g_tids[i], f.sig);
+            if (!s.blocked) {
+                g_block_class[i] = block_class::none;
+                return blocked_poll::unblocked;
+            }
+            const bool quiet = s.asleep && s.cpu_ns == g_cpu_last[i];
+            g_cpu_last[i]    = s.cpu_ns;
+            if (s.internal) {
+                g_block_class[i] = block_class::internal;
+                g_quiet[i]       = 0;
+                return blocked_poll::holding;
+            }
+            g_block_class[i] = block_class::other;
+            if (!quiet) {
+                g_quiet[i] = 0;
+            } else if (g_quiet[i] < k_quiet_polls) {
+                ++g_quiet[i];
+            }
+            const bool leavable = g_quiet[i] >= k_quiet_polls ||
+                                  s.cpu_ns >= g_cpu_first[i] + k_block_cpu_ns;
+            // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+            return leavable ? blocked_poll::leavable : blocked_poll::holding;
+        }
+
         /// Waits until no slot is pending, checking `deadline` after every slot once the pass
         /// has found one still waiting. A pending slot whose thread has the signal blocked
-        /// cannot take it until it unblocks it. Once every pending slot is such a slot:
-        /// - if each of them read blocked when found and at every poll since (g_blocked_before),
-        ///   it waits k_block_grace_ms more (no longer than `deadline`), then moves them to
-        ///   `blocked` and returns `settled`. Their signal stays queued, so each
-        ///   parks once it unblocks the signal while the freeze is open; the final SIG_IGN
-        ///   discards it otherwise.
-        /// - if any of them blocked the signal only after it was sent it, it waits `retry_grace`
-        ///   more, then returns `retry` (`timed_out` at the deadline). Such a thread may be taking
-        ///   the signal (one under qemu-user that is taking it shows it blocked) or have taken it
-        ///   in sigwaitinfo, so this pass does not leave it behind; it may also be waiting for a
-        ///   thread this pass parked, which only a fresh pass lets go. A fresh pass that finds
-        ///   it still blocking the signal samples it as blocked when found, so the first rule
-        ///   applies to it there.
-        // One poll loop over the slots with the grace state; splitting it would spread them.
+        /// cannot take it until it unblocks it.
+        /// - A slot that read blocked when found and at every poll since (g_block_class not
+        ///   `none`) is polled with poll_blocked() every round. In a round where every pending slot
+        ///   is such a slot and leavable, and as many slots had left `pending` as in the round
+        ///   before, it moves them to `blocked` and returns `settled`. Their signal stays queued,
+        ///   so each parks once it unblocks the signal while the freeze is open; the final SIG_IGN
+        ///   discards it otherwise. The count keeps a reading that a thread parking or exiting
+        ///   later in the same round made stale from leaving a thread: either can first wake a
+        ///   thread sampled asleep on it. A round that still has a holding slot at `deadline`
+        ///   returns `timed_out`.
+        /// - If no slot is waiting and one blocked the signal only after it was sent it, it waits
+        ///   `retry_grace` more, then returns `retry` (`timed_out` at the deadline). Such a thread
+        ///   may be taking the signal or have taken it in sigwaitinfo, so this pass does not leave
+        ///   it behind; it may also be waiting for a thread this pass parked, which only a fresh
+        ///   pass lets go. A fresh pass that finds it still blocking the signal samples it as
+        ///   blocked when found, so the first rule applies to it there.
+        // One poll loop over the slots with the retry state; splitting it would spread them.
         // NOLINTNEXTLINE(readability-function-cognitive-complexity)
         auto wait_arrivals(const session &f, std::uint64_t deadline, std::uint64_t retry_grace)
             -> arrival {
             bool          settling = false;
             std::uint64_t settle_start {};
+            // Matches no round's count, so the first round cannot leave a slot behind.
+            std::size_t last_resolved = std::numeric_limits<std::size_t>::max();
             for (;;) {
-                bool waiting       = false;
-                bool blocking      = false;
-                bool blocked_after = false;
+                bool        waiting       = false;
+                bool        holding       = false;
+                bool        leaving       = false;
+                bool        blocked_after = false;
+                std::size_t resolved      = 0;
                 begin_pass();
                 for (std::size_t i = 0; i < f.count; ++i) {
                     // A waiting slot fails the pass at the deadline, so the rest need no look.
@@ -351,13 +441,21 @@ namespace shng::detail::freeze {
                             st = g_states[i].load(std::memory_order_acquire);
                         }
                     }
-                    if (st == slot_state::pending) {
-                        if (g_blocked_before[i]) {
-                            if (sample(g_tids[i], f.sig).blocked) {
-                                blocking = true;
-                            } else {
-                                g_blocked_before[i] = false;
-                                waiting             = true;
+                    if (st == slot_state::arrived || st == slot_state::gone ||
+                        st == slot_state::zombie) {
+                        ++resolved;
+                    } else if (st == slot_state::pending) {
+                        if (g_block_class[i] != block_class::none) {
+                            switch (poll_blocked(f, i)) {
+                                case blocked_poll::unblocked:
+                                    waiting = true;
+                                    break;
+                                case blocked_poll::holding:
+                                    holding = true;
+                                    break;
+                                case blocked_poll::leavable:
+                                    leaving = true;
+                                    break;
                             }
                         } else if (!waiting) {
                             // Once a slot is waiting the pass cannot settle, so the masks of
@@ -371,7 +469,18 @@ namespace shng::detail::freeze {
                         // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
                     }
                 }
-                if (!waiting && !blocking && !blocked_after) {
+                const bool steady = resolved == last_resolved;
+                last_resolved     = resolved;
+                if (!waiting && !holding && !blocked_after && (!leaving || steady)) {
+                    // Every slot still pending is leavable.
+                    for (std::size_t i = 0; i < f.count; ++i) {
+                        slot_state st = slot_state::pending;
+                        // Index bounded by the loop.
+                        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                        g_states[i].compare_exchange_strong(st,
+                                                            slot_state::blocked,
+                                                            std::memory_order_relaxed);
+                    }
                     return arrival::settled;
                 }
                 const std::uint64_t now = now_ms();
@@ -387,19 +496,8 @@ namespace shng::detail::freeze {
                     if (now - settle_start >= retry_grace) {
                         return arrival::retry;
                     }
-                } else if (now - settle_start >= k_block_grace_ms || now >= deadline) {
-                    // No slot is waiting, so every pending one has g_blocked_before set.
-                    for (std::size_t i = 0; i < f.count; ++i) {
-                        slot_state st = slot_state::pending;
-                        // Index bounded by the loop.
-                        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
-                        g_states[i].compare_exchange_strong(st,
-                                                            slot_state::blocked,
-                                                            std::memory_order_relaxed);
-                    }
-                    return arrival::settled;
                 }
-                if (waiting && now >= deadline) {
+                if ((waiting || holding) && now >= deadline) {
                     return arrival::timed_out;
                 }
                 sched_yield();
@@ -535,7 +633,7 @@ namespace shng::detail::freeze {
         open_pass(f);
 
         // Parked threads cannot start new ones, so a complete pass that finds none ends the
-        // freeze. A thread left blocked after the grace can, and its new thread starts with
+        // freeze. A thread the freeze went on without can, and its new thread starts with
         // nothing pending; that is part of the risk the policy documents for it.
         std::expected<void, error> result {};
         bool                       frozen  = false;

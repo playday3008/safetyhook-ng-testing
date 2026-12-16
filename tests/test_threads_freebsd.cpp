@@ -112,6 +112,7 @@ namespace {
         bool locked_;
         bool mapped_;
     };
+#endif
 
     /// Closes `fd` when it goes out of scope.
     class fd_guard {
@@ -124,7 +125,16 @@ namespace {
       private:
         int fd_;
     };
-#endif
+
+    /// Every real-time signal.
+    auto rt_set() -> sigset_t {
+        sigset_t set;
+        sigemptyset(&set);
+        for (int sig = SIGRTMIN; sig <= SIGRTMAX; ++sig) {
+            sigaddset(&set, sig);
+        }
+        return set;
+    }
 
     /// True if thread `tid` of this process sleeps on the wait channel `wmesg`.
     auto sleeps_on(pid_t tid, std::string_view wmesg) -> bool {
@@ -135,10 +145,11 @@ namespace {
     /// A thread that cannot take the stop signal although signal_stop does not see it block
     /// the signal: the parent side of a vfork, which sleeps uninterruptibly on "ppwait" until
     /// the child, waiting on a pipe, exits on release(). The kernel's vfork wait runs before
-    /// signal delivery on its way back to user mode (TDA_VFORK precedes TDA_SIG).
+    /// signal delivery on its way back to user mode (TDA_VFORK precedes TDA_SIG). With
+    /// `block_rt`, the thread blocks every real-time signal before the vfork.
     class stalled_thread {
       public:
-        stalled_thread() {
+        explicit stalled_thread(bool block_rt = false) : block_rt_(block_rt) {
             REQUIRE(::pipe2(pipe_.data(), O_CLOEXEC) == 0);
             thread_ = std::thread([this] { run(); });
             wait_for([&] { return tid_.load() != 0; });
@@ -166,6 +177,10 @@ namespace {
 
       private:
         void run() {
+            if (block_rt_) {
+                const sigset_t set = rt_set();
+                pthread_sigmask(SIG_BLOCK, &set, nullptr);
+            }
             tid_.store(current_tid());
             // The child only blocks in read and exits, both raw system calls.
             // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.vfork)
@@ -179,21 +194,12 @@ namespace {
             ok_.store(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status));
         }
 
+        bool               block_rt_;
         std::array<int, 2> pipe_ {-1, -1};
         std::atomic<pid_t> tid_ {0};
         std::atomic<bool>  ok_ {false};
         std::thread        thread_;
     };
-
-    /// Every real-time signal.
-    auto rt_set() -> sigset_t {
-        sigset_t set;
-        sigemptyset(&set);
-        for (int sig = SIGRTMIN; sig <= SIGRTMAX; ++sig) {
-            sigaddset(&set, sig);
-        }
-        return set;
-    }
 } // namespace
 
 TEST_CASE("signal_stop is the freebsd default", "[threads]") {
@@ -650,6 +656,119 @@ TEST_CASE("signal_stop sample tells a libc-internal block from an application bl
 }
 #endif
 
+TEST_CASE("signal_stop waits for a thread inside a libc-internal block", "[threads]") {
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    const auto before = bytes_at(code.address(), k_ret43.size());
+
+    std::atomic<bool> blocked {false};
+    std::atomic<bool> unblock {false};
+    std::atomic<bool> unblocked {false};
+    spin_workers      workers;
+    workers.spawn(1, [&](const std::atomic<bool> &stop) -> void {
+        // Past libthr, which keeps SIGTHR out of every mask it is given.
+        sigset_t all;
+        sigfillset(&all);
+        sigset_t old;
+        sigemptyset(&old);
+        syscall(SYS_sigprocmask, SIG_BLOCK, &all, &old);
+        blocked.store(true);
+        while (!unblock.load(std::memory_order_relaxed) && !stop.load(std::memory_order_relaxed)) {
+        }
+        syscall(SYS_sigprocmask, SIG_SETMASK, &old, nullptr);
+        unblocked.store(true);
+        while (!stop.load(std::memory_order_relaxed)) {
+        }
+    });
+    wait_for([&] -> bool { return blocked.load(); });
+
+    const int timeout_ms = 300 * time_scale();
+    options   o;
+    o.freeze_timeout_ms = timeout_ms;
+    const auto start    = std::chrono::steady_clock::now();
+    auto       h        = ret43_hook::create(code.as<int()>(), &seven, o);
+    const auto elapsed  = std::chrono::steady_clock::now() - start;
+
+    REQUIRE_FALSE(h.has_value());
+    CHECK(h.error().code == errc::thread_freeze_failed);
+    // The deadline is counted in whole milliseconds.
+    CHECK(elapsed >= std::chrono::milliseconds {timeout_ms - 1});
+    CHECK(bytes_at(code.address(), k_ret43.size()) == before);
+
+    unblock.store(true);
+    wait_for([&] -> bool { return unblocked.load(); });
+    o.freeze_timeout_ms = 1000 * time_scale();
+    auto again          = ret43_hook::create(code.as<int()>(), &seven, o);
+    INFO("error " << (again ? 0 : static_cast<int>(again.error().code)));
+    CHECK((again.has_value() && code.as<int()>()() == 7));
+    if (again) {
+        again->reset();
+    }
+    workers.stop();
+    CHECK(code.as<int()>()() == 43);
+}
+
+TEST_CASE("signal_stop waits for a blocked thread in an uninterruptible sleep", "[threads]") {
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    const auto before = bytes_at(code.address(), k_ret43.size());
+
+    stalled_thread stalled {true};
+
+    const int timeout_ms = 300 * time_scale();
+    options   o;
+    o.freeze_timeout_ms = timeout_ms;
+    const auto start    = std::chrono::steady_clock::now();
+    auto       h        = ret43_hook::create(code.as<int()>(), &seven, o);
+    const auto elapsed  = std::chrono::steady_clock::now() - start;
+    CHECK(stalled.release());
+
+    REQUIRE_FALSE(h.has_value());
+    CHECK(h.error().code == errc::thread_freeze_failed);
+    // The deadline is counted in whole milliseconds.
+    CHECK(elapsed >= std::chrono::milliseconds {timeout_ms - 1});
+    CHECK(bytes_at(code.address(), k_ret43.size()) == before);
+    CHECK(code.as<int()>()() == 43);
+}
+
+TEST_CASE("signal_stop goes on without a sleeping thread that blocks the signal", "[threads]") {
+    auto code = test::make_code(k_ret43);
+    REQUIRE(code.address() != 0);
+    std::array<int, 2> fds {-1, -1};
+    REQUIRE(::pipe2(fds.data(), O_CLOEXEC) == 0);
+    const fd_guard read_end {fds.at(0)};
+
+    std::atomic<pid_t> tid {0};
+    spin_workers       workers;
+    workers.spawn(1, [&](const std::atomic<bool> & /*stop*/) -> void {
+        const sigset_t set = rt_set();
+        pthread_sigmask(SIG_BLOCK, &set, nullptr);
+        tid.store(current_tid());
+        char c = 0;
+        while (::read(fds.at(0), &c, 1) < 0 && errno == EINTR) {
+        }
+    });
+    // Closed first on the way out, so the sleeper reads end of file and can be joined.
+    const fd_guard write_end {fds.at(1)};
+    wait_for([&] -> bool { return tid.load() != 0; });
+    for (int i = 0; i < 5000 && !sleeps_on(tid.load(), "piperd"); ++i) {
+        std::this_thread::sleep_for(1ms);
+    }
+    REQUIRE(sleeps_on(tid.load(), "piperd"));
+
+    options o;
+    o.freeze_timeout_ms = 1000 * time_scale();
+    auto       h        = ret43_hook::create(code.as<int()>(), &seven, o);
+    const bool hooked   = h.has_value() && code.as<int()>()() == 7;
+    if (h) {
+        h->reset();
+    }
+
+    INFO("error " << (h ? 0 : static_cast<int>(h.error().code)));
+    CHECK(hooked);
+    CHECK(code.as<int()>()() == 43);
+}
+
 TEST_CASE("signal_stop goes on without a thread that keeps the signal blocked", "[threads]") {
     auto code = test::make_code(k_ret43);
     REQUIRE(code.address() != 0);
@@ -686,7 +805,7 @@ TEST_CASE("signal_stop goes on without a thread that keeps the signal blocked", 
 
     INFO("error " << (h ? 0 : static_cast<int>(h.error().code)));
     CHECK(hooked);
-    // The freeze waited only the settle grace for it, not the freeze timeout.
+    // The freeze left the thread once it had used the CPU threshold, not at the freeze timeout.
     CHECK(elapsed < 500ms * time_scale());
     CHECK(still_spinning);
     CHECK(code.as<int()>()() == 43);

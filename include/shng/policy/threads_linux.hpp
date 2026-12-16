@@ -39,43 +39,49 @@ namespace shng::threads {
     /// returning.
     ///
     /// Every thread is sent the signal, and one that has it blocked takes it the moment it unblocks
-    /// it. A thread whose SigBlk mask in /proc/self/task/<tid>/status already had the signal when
-    /// it was found, and still has it, is waited for only briefly: once every thread still awaited
-    /// is such a thread, the freeze waits a grace of a few milliseconds (never past
-    /// `o.freeze_timeout_ms`) and goes on without them, their signal still queued (if one unblocks
-    /// it while `fn` runs, it parks then; otherwise the final SIG_IGN discards it). A thread that
-    /// blocks the signal only after it was sent it is not left behind in that pass, as it may be
-    /// taking the signal (one under qemu-user that is taking it shows it blocked) or have taken it
-    /// in sigwaitinfo. If such a thread is among them once the grace has passed, the freeze gives
-    /// the pass up: it lets every parked thread go, discards the signals it sent, leaves every
-    /// thread running for about 2 ms and starts over from a fresh listing, all within
+    /// it. A kernel worker of the process, a task with PF_IO_WORKER or PF_USER_WORKER in the flags
+    /// of its stat file such as an io_uring or vhost worker, runs no user code and blocks every
+    /// signal: it is neither sent the signal nor waited for. A thread whose SigBlk mask in
+    /// /proc/self/task/<tid>/status already had the signal when it was found, and has had it at
+    /// every poll since, cannot have taken it, and each poll judges it by that mask:
+    /// - A libc-internal block: the mask holds a signal libc reserves for itself and never lets an
+    ///   application block, 33 under glibc and 33 or 34 under musl. glibc blocks every signal while
+    ///   it creates a thread (in the creator, and in the new thread until it restores its mask),
+    ///   and both block every signal inside posix_spawn, system, popen, fork and abort, where a
+    ///   posix_spawn child that shares the address space runs libc code until it execs. Such a
+    ///   thread is never left behind: the freeze waits for it to unblock the signal and park.
+    /// - Any other block: the thread is left behind once two polls in a row find it asleep (state
+    ///   S, T or t) with no CPU time used since the poll before, or once it has used 10 ms of CPU
+    ///   time since it was found. Until then it is waited for.
+    /// Once every thread still awaited is one these rules leave behind, and a poll finds as many
+    /// threads parked as the poll before, the freeze goes on without them, their signal still
+    /// queued (if one unblocks it while `fn` runs, it parks then; otherwise the final SIG_IGN
+    /// discards it). A thread these rules still wait for at `o.freeze_timeout_ms` fails the freeze.
+    ///
+    /// A thread that blocks the signal only after it was sent it is not left behind in that pass,
+    /// as it may have taken the signal in sigwaitinfo. If such a thread is among the threads still
+    /// awaited and none of them unblocks the signal within a few milliseconds, the freeze gives the
+    /// pass up: it lets every parked thread go, discards the signals it sent, leaves every thread
+    /// running for about 2 ms and starts over from a fresh listing, all within
     /// `o.freeze_timeout_ms`. If the thread still has the signal blocked when the fresh listing
-    /// finds it, it reads blocked when found in that pass and the rule above applies to it: once
-    /// the grace ends, the freeze goes on without it and `fn` runs while it runs. The grace before
-    /// a pass is given up doubles with each retry, so a
-    /// thread that is only slow to take the signal is waited for longer each time. This frees a
-    /// thread that waits, with the signal blocked, for one the pass parked. musl's pthread_create
-    /// waits for the thread-list lock with application signals blocked, and a thread exit releases
-    /// that lock with a single wake, which pthread_join's __tl_sync passes on to the next waiter; a
-    /// joiner parked before it does so would leave the creator asleep until the freeze timed out.
-    /// The grace covers threads being created: glibc's pthread_create blocks every signal around
-    /// the clone, and the new thread starts with all of them blocked until it is scheduled and
-    /// restores its mask, at which point it parks; the thread that creates it is inside the same
-    /// window meanwhile. The remaining risk is a thread that was blocked when found and stays
-    /// blocked past the grace: it is not stopped, so if it runs the code being patched meanwhile,
-    /// it can execute a partly written patch, and any thread it creates after the last pass is
-    /// never sent the signal and runs freely. That includes a thread caught inside pthread_create
-    /// past the grace and the thread it is creating, a thread running a signal handler whose
-    /// sa_mask includes the stop signal (it reads blocked when found and is left behind once the
-    /// grace ends, though it may run any code from the handler meanwhile), and threads that block
-    /// every signal (some runtimes' helper threads, the RCU thread of qemu-user). A thread that
-    /// waits for real-time signals with sigwaitinfo or a signalfd while blocking them can receive
-    /// the stop signal. sigwaitinfo unblocks them for the wait, so such a thread can take one
-    /// instance of the stop signal per pass and the pass is given up; the freeze fails by timeout
-    /// if every pass finds that thread back in sigwaitinfo. Under qemu-user the status file shows
-    /// the emulator's host mask, in which the guest's real-time signals have other numbers, so a
-    /// guest thread that blocks the signal is not seen as blocked and fails the freeze by timeout
-    /// as below.
+    /// finds it, it reads blocked when found in that pass and the rules above apply to it. The wait
+    /// before a pass is given up doubles with each retry, so a thread that is only slow to take the
+    /// signal is waited for longer each time. This frees a thread that waits, with the signal
+    /// blocked, for one the pass parked. musl's pthread_create waits for the thread-list lock with
+    /// application signals blocked, and a thread exit releases that lock with a single wake, which
+    /// pthread_join's __tl_sync passes on to the next waiter; a joiner parked before it does so
+    /// would leave the creator asleep until the freeze timed out.
+    ///
+    /// The remaining risk is a thread left behind: it is not stopped. One left asleep can be woken
+    /// while `fn` runs, and one left after it used 10 ms of CPU time runs throughout. If such a
+    /// thread runs the code being patched meanwhile, it can execute a partly written patch, and any
+    /// thread it creates after the last pass is never sent the signal and runs freely. That
+    /// includes a thread running a signal handler whose sa_mask includes the stop signal, and
+    /// threads that block every signal libc lets them block (some runtimes' helper threads). A
+    /// thread that waits for real-time signals with sigwaitinfo or a signalfd while blocking them
+    /// can receive the stop signal. sigwaitinfo unblocks them for the wait, so such a thread can
+    /// take one instance of the stop signal per pass and the pass is given up; the freeze fails by
+    /// timeout if every pass finds that thread back in sigwaitinfo.
     ///
     /// Fails with errc::thread_freeze_failed, without calling `fn` and after releasing every
     /// parked thread, if no signal in the range is free, if some thread has not reached the
