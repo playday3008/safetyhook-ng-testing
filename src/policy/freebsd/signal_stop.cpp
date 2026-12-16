@@ -28,6 +28,7 @@
 #include <shng/policy/threads.hpp>
 
 #include "os/posix/pid.hpp"
+#include "policy/freebsd/signal_stop.hpp"
 #include "policy/posix/signal_freeze.hpp"
 
 namespace shng::detail::freeze {
@@ -52,11 +53,11 @@ namespace shng::detail::freeze {
         constinit pid_t       g_pid = 0;
         /// When send() stops waiting for room in the kernel's signal queue.
         constinit std::uint64_t g_send_deadline = 0;
-        /// Whether blocked() has read the listing for the current pass, and whether that read
+        /// Whether sample() has read the listing for the current pass, and whether that read
         /// succeeded. begin_pass() clears the first.
         constinit bool g_pass_listed = false;
         constinit bool g_pass_ok     = false;
-        /// Record after the one blocked() found last. Slots are polled in the order the listing
+        /// Record after the one sample() found last. Slots are polled in the order the listing
         /// gave them, so the next lookup usually starts at its own record.
         constinit std::size_t g_pass_next = 0;
 
@@ -138,21 +139,39 @@ namespace shng::detail::freeze {
             return sigismember(&kp.ki_sigmask, sig) == 1;
         }
 
-        /// Maps the listing buffer, sized from a probe of the listing plus headroom, and starts
-        /// the send deadline. Returns 0 or an errno value.
-        auto open_listing(std::uint32_t freeze_timeout_ms) -> int {
-            g_pid           = posix::self_pid();
-            const auto  mib = listing_mib();
-            std::size_t len = 0;
-            if (::sysctl(mib.data(), mib.size(), nullptr, &len, nullptr, 0) != 0) {
-                return errno;
-            }
-            const std::size_t size = page_round(
-                std::min(len + (k_headroom_records * k_record), k_max_records * k_record));
-            g_send_deadline = now_ms() + freeze_timeout_ms;
-            return map_buffer(size);
+        /// Reads one record of the listing for `sig`.
+        auto sample_of(const kinfo_proc &kp, int sig) -> thread_sample {
+            // ki_oncpu is NOCPU unless the thread is on a CPU; an uninterruptible SSLEEP is
+            // busy, as SRUN, SLOCK and SWAIT are.
+            const bool off_cpu       = kp.ki_oncpu == NOCPU;
+            const bool interruptible = kp.ki_stat == SSLEEP && (kp.ki_tdflags & TDF_SINTR) != 0;
+            return {
+                .blocked  = has_signal(kp, sig),
+                .internal = sigismember(&kp.ki_sigmask, SIGTHR) == 1,
+                .worker   = false,
+                .asleep   = off_cpu && (kp.ki_stat == SSTOP || interruptible),
+                .cpu_ns   = static_cast<std::uint64_t>(kp.ki_runtime) * 1000U,
+                .valid    = true,
+            };
         }
     } // namespace
+
+    auto open_listing(std::uint32_t freeze_timeout_ms) -> int {
+        g_pid           = posix::self_pid();
+        const auto  mib = listing_mib();
+        std::size_t len = 0;
+        if (::sysctl(mib.data(), mib.size(), nullptr, &len, nullptr, 0) != 0) {
+            return errno;
+        }
+        const std::size_t size =
+            page_round(std::min(len + (k_headroom_records * k_record), k_max_records * k_record));
+        g_send_deadline = now_ms() + freeze_timeout_ms;
+        return map_buffer(size);
+    }
+
+    void close_listing() {
+        unmap_buffer();
+    }
 
     /// Reads one kern.proc.pid snapshot with KERN_PROC_INC_THREAD. The kernel fills it under
     /// the process lock (kern_proc.c kern_proc_out), so it lists every live thread and is
@@ -164,7 +183,7 @@ namespace shng::detail::freeze {
         for (std::size_t i = 0, n = record_count(); i < n; ++i) {
             const kinfo_proc &kp = record(i);
             if (auto r = fn(static_cast<pid_t>(kp.ki_tid),
-                            [&kp, sig]() -> bool { return has_signal(kp, sig); });
+                            [&kp, sig] -> thread_sample { return sample_of(kp, sig); });
                 !r) {
                 return std::unexpected {r.error()};
             }
@@ -196,17 +215,17 @@ namespace shng::detail::freeze {
         }
     }
 
-    /// Reads ki_sigmask, the thread's td_sigmask.
-    /// Answers from one snapshot per pass of the arrival wait. A mask that changes after that
-    /// snapshot is seen on the next pass.
-    auto blocked(pid_t tid, int sig) -> bool {
+    /// Reads the thread's record: ki_sigmask (its td_sigmask), ki_stat, ki_tdflags, ki_oncpu
+    /// and ki_runtime. Answers from one snapshot per pass of the arrival wait. A thread that
+    /// changes after that snapshot is seen so on the next pass.
+    auto sample(pid_t tid, int sig) -> thread_sample {
         if (!g_pass_listed) {
             g_pass_ok     = snapshot() == 0;
             g_pass_listed = true;
             g_pass_next   = 0;
         }
         if (!g_pass_ok) {
-            return false;
+            return {};
         }
         const std::size_t n = record_count();
         for (std::size_t k = 0; k < n; ++k) {
@@ -214,10 +233,10 @@ namespace shng::detail::freeze {
             const kinfo_proc &kp = record(i);
             if (kp.ki_tid == tid) {
                 g_pass_next = i + 1;
-                return has_signal(kp, sig);
+                return sample_of(kp, sig);
             }
         }
-        return false;
+        return {};
     }
 
     void begin_pass() {
@@ -392,7 +411,7 @@ namespace shng::detail {
         } else {
             result = freeze::run(offset, maps, fn, o);
         }
-        freeze::unmap_buffer();
+        freeze::close_listing();
         freeze_lock_release();
         return result;
     }

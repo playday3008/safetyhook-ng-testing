@@ -1,3 +1,4 @@
+#include <cerrno>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
@@ -42,6 +43,10 @@
 #include "support/signal_stop_support.hpp"
 #include "support/time_scale.hpp"
 
+#ifdef SHNG_TEST_INTERNALS
+#    include "policy/posix/signal_freeze.hpp"
+#endif
+
 namespace {
     using namespace shng;
     using namespace std::chrono_literals;
@@ -70,6 +75,18 @@ namespace {
     auto current_tid() -> pid_t {
         return static_cast<pid_t>(syscall(SYS_gettid));
     }
+
+    /// Closes `fd` when it goes out of scope.
+    class fd_guard {
+      public:
+        explicit fd_guard(int fd) : fd_(fd) {}
+        fd_guard(const fd_guard &)                     = delete;
+        auto operator=(const fd_guard &) -> fd_guard & = delete;
+        ~fd_guard() { ::close(fd_); }
+
+      private:
+        int fd_;
+    };
 
     /// True if thread `tid` of this process has `sig` in the SigBlk mask of its status file.
     auto blocks_signal(pid_t tid, int sig) -> bool {
@@ -361,6 +378,96 @@ TEST_CASE("signal_stop no deadlock with malloc-hammering threads", "[threads]") 
     // A deadlock would hang for good; the bound only has to separate that from slow progress.
     CHECK(elapsed < 30s * time_scale());
 }
+
+#ifdef SHNG_TEST_INTERNALS
+TEST_CASE("signal_stop sample tells a libc-internal block from an application block", "[threads]") {
+    namespace fz  = shng::detail::freeze;
+    const int sig = SIGRTMIN;
+    sigset_t  rt;
+    sigemptyset(&rt);
+    for (int s = SIGRTMIN; s <= SIGRTMAX; ++s) {
+        sigaddset(&rt, s);
+    }
+    std::array<int, 2> fds {-1, -1};
+    REQUIRE(::pipe2(fds.data(), O_CLOEXEC) == 0);
+    const fd_guard read_end {fds.at(0)};
+
+    std::atomic<pid_t> free_tid {0};
+    std::atomic<pid_t> app_tid {0};
+    std::atomic<pid_t> sleep_tid {0};
+    std::atomic<pid_t> raw_tid {0};
+    spin_workers       workers;
+    workers.spawn(1, [&](const std::atomic<bool> &stop) -> void {
+        free_tid.store(current_tid());
+        while (!stop.load(std::memory_order_relaxed)) {
+        }
+    });
+    workers.spawn(1, [&](const std::atomic<bool> &stop) -> void {
+        pthread_sigmask(SIG_BLOCK, &rt, nullptr);
+        app_tid.store(current_tid());
+        while (!stop.load(std::memory_order_relaxed)) {
+        }
+    });
+    workers.spawn(1, [&](const std::atomic<bool> & /*stop*/) -> void {
+        pthread_sigmask(SIG_BLOCK, &rt, nullptr);
+        sleep_tid.store(current_tid());
+        char c = 0;
+        while (::read(fds.at(0), &c, 1) < 0 && errno == EINTR) {
+        }
+    });
+    workers.spawn(1, [&](const std::atomic<bool> &stop) -> void {
+        // Every signal, the ones libc reserves for itself included, as only libc blocks them.
+        const std::uint64_t all = ~std::uint64_t {0};
+        syscall(SYS_rt_sigprocmask, SIG_BLOCK, &all, nullptr, sizeof(all));
+        raw_tid.store(current_tid());
+        while (!stop.load(std::memory_order_relaxed)) {
+        }
+    });
+    // Closed first on the way out, so the sleeper reads end of file and can be joined.
+    const fd_guard write_end {fds.at(1)};
+    wait_for([&] -> bool {
+        return free_tid.load() != 0 && app_tid.load() != 0 && sleep_tid.load() != 0 &&
+               raw_tid.load() != 0;
+    });
+    pid_t gone = 0;
+    std::thread([&] -> void { gone = current_tid(); }).join();
+
+    const auto free_s = fz::sample(free_tid.load(), sig);
+    CHECK(free_s.valid);
+    CHECK(!free_s.blocked);
+    CHECK(!free_s.worker);
+
+    const auto app_1 = fz::sample(app_tid.load(), sig);
+    std::this_thread::sleep_for(20ms);
+    const auto app_2 = fz::sample(app_tid.load(), sig);
+    CHECK(app_1.valid);
+    CHECK(app_2.valid);
+    CHECK(app_2.blocked);
+    CHECK(!app_2.internal);
+    CHECK(!app_2.asleep);
+    CHECK(app_2.cpu_ns > app_1.cpu_ns);
+
+    for (int i = 0; i < 5000 && !fz::sample(sleep_tid.load(), sig).asleep; ++i) {
+        std::this_thread::sleep_for(1ms);
+    }
+    const auto sleep_1 = fz::sample(sleep_tid.load(), sig);
+    std::this_thread::sleep_for(20ms);
+    const auto sleep_2 = fz::sample(sleep_tid.load(), sig);
+    CHECK(sleep_1.valid);
+    CHECK(sleep_2.blocked);
+    CHECK(!sleep_2.internal);
+    CHECK(sleep_1.asleep);
+    CHECK(sleep_2.asleep);
+    CHECK(sleep_2.cpu_ns == sleep_1.cpu_ns);
+
+    const auto raw_s = fz::sample(raw_tid.load(), sig);
+    CHECK(raw_s.valid);
+    CHECK(raw_s.blocked);
+    CHECK(raw_s.internal);
+
+    CHECK(!fz::sample(gone, sig).valid);
+}
+#endif
 
 TEST_CASE("signal_stop goes on without a thread that keeps the signal blocked", "[threads]") {
     auto code = test::make_code(k_ret43);

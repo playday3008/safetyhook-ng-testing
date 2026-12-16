@@ -39,7 +39,8 @@
 #include "support/signal_stop_support.hpp"
 #include "support/time_scale.hpp"
 
-#if defined(SHNG_ARCH_ARM32) && defined(SHNG_TEST_INTERNALS)
+#ifdef SHNG_TEST_INTERNALS
+#    include "policy/freebsd/signal_stop.hpp"
 #    include "policy/posix/signal_freeze.hpp"
 #endif
 
@@ -87,6 +88,43 @@ namespace {
         }
         return std::nullopt;
     }
+
+#ifdef SHNG_TEST_INTERNALS
+    /// The freeze lock and the thread listing a freeze holds, which sample() reads, for as long
+    /// as it lives.
+    class held_listing {
+      public:
+        held_listing()
+            : locked_(detail::freeze_lock_try_acquire(10'000)),
+              mapped_(locked_ && detail::freeze::open_listing(10'000) == 0) {}
+        held_listing(const held_listing &)                     = delete;
+        auto operator=(const held_listing &) -> held_listing & = delete;
+        ~held_listing() {
+            if (locked_) {
+                detail::freeze::close_listing();
+                detail::freeze_lock_release();
+            }
+        }
+
+        [[nodiscard]] auto ok() const -> bool { return mapped_; }
+
+      private:
+        bool locked_;
+        bool mapped_;
+    };
+
+    /// Closes `fd` when it goes out of scope.
+    class fd_guard {
+      public:
+        explicit fd_guard(int fd) : fd_(fd) {}
+        fd_guard(const fd_guard &)                     = delete;
+        auto operator=(const fd_guard &) -> fd_guard & = delete;
+        ~fd_guard() { ::close(fd_); }
+
+      private:
+        int fd_;
+    };
+#endif
 
     /// True if thread `tid` of this process sleeps on the wait channel `wmesg`.
     auto sleeps_on(pid_t tid, std::string_view wmesg) -> bool {
@@ -516,6 +554,101 @@ TEST_CASE("signal_stop no deadlock with malloc-hammering threads", "[threads]") 
     CHECK(failures == 0);
     CHECK(elapsed < 30s * time_scale());
 }
+
+#ifdef SHNG_TEST_INTERNALS
+TEST_CASE("signal_stop sample tells a libc-internal block from an application block", "[threads]") {
+    namespace fz           = shng::detail::freeze;
+    const int          sig = SIGRTMIN;
+    const sigset_t     rt  = rt_set();
+    std::array<int, 2> fds {-1, -1};
+    REQUIRE(::pipe2(fds.data(), O_CLOEXEC) == 0);
+    const fd_guard read_end {fds.at(0)};
+
+    std::atomic<pid_t> free_tid {0};
+    std::atomic<pid_t> app_tid {0};
+    std::atomic<pid_t> sleep_tid {0};
+    std::atomic<pid_t> raw_tid {0};
+    spin_workers       workers;
+    workers.spawn(1, [&](const std::atomic<bool> &stop) -> void {
+        free_tid.store(current_tid());
+        while (!stop.load(std::memory_order_relaxed)) {
+        }
+    });
+    workers.spawn(1, [&](const std::atomic<bool> &stop) -> void {
+        pthread_sigmask(SIG_BLOCK, &rt, nullptr);
+        app_tid.store(current_tid());
+        while (!stop.load(std::memory_order_relaxed)) {
+        }
+    });
+    workers.spawn(1, [&](const std::atomic<bool> & /*stop*/) -> void {
+        pthread_sigmask(SIG_BLOCK, &rt, nullptr);
+        sleep_tid.store(current_tid());
+        char c = 0;
+        while (::read(fds.at(0), &c, 1) < 0 && errno == EINTR) {
+        }
+    });
+    workers.spawn(1, [&](const std::atomic<bool> &stop) -> void {
+        // Past libthr, which keeps SIGTHR out of every mask it is given.
+        sigset_t all;
+        sigfillset(&all);
+        syscall(SYS_sigprocmask, SIG_BLOCK, &all, nullptr);
+        raw_tid.store(current_tid());
+        while (!stop.load(std::memory_order_relaxed)) {
+        }
+    });
+    // Closed first on the way out, so the sleeper reads end of file and can be joined.
+    const fd_guard write_end {fds.at(1)};
+    wait_for([&] -> bool {
+        return free_tid.load() != 0 && app_tid.load() != 0 && sleep_tid.load() != 0 &&
+               raw_tid.load() != 0;
+    });
+    pid_t gone = 0;
+    std::thread([&] -> void { gone = current_tid(); }).join();
+
+    const held_listing listing;
+    REQUIRE(listing.ok());
+    // A fresh snapshot for every reading.
+    const auto sample = [&](pid_t tid) -> fz::thread_sample {
+        fz::begin_pass();
+        return fz::sample(tid, sig);
+    };
+
+    const auto free_s = sample(free_tid.load());
+    CHECK(free_s.valid);
+    CHECK(!free_s.blocked);
+    CHECK(!free_s.worker);
+
+    const auto app_1 = sample(app_tid.load());
+    std::this_thread::sleep_for(20ms);
+    const auto app_2 = sample(app_tid.load());
+    CHECK(app_1.valid);
+    CHECK(app_2.valid);
+    CHECK(app_2.blocked);
+    CHECK(!app_2.internal);
+    CHECK(!app_2.asleep);
+    CHECK(app_2.cpu_ns > app_1.cpu_ns);
+
+    for (int i = 0; i < 5000 && !sample(sleep_tid.load()).asleep; ++i) {
+        std::this_thread::sleep_for(1ms);
+    }
+    const auto sleep_1 = sample(sleep_tid.load());
+    std::this_thread::sleep_for(20ms);
+    const auto sleep_2 = sample(sleep_tid.load());
+    CHECK(sleep_1.valid);
+    CHECK(sleep_2.blocked);
+    CHECK(!sleep_2.internal);
+    CHECK(sleep_1.asleep);
+    CHECK(sleep_2.asleep);
+    CHECK(sleep_2.cpu_ns == sleep_1.cpu_ns);
+
+    const auto raw_s = sample(raw_tid.load());
+    CHECK(raw_s.valid);
+    CHECK(raw_s.blocked);
+    CHECK(raw_s.internal);
+
+    CHECK(!sample(gone).valid);
+}
+#endif
 
 TEST_CASE("signal_stop goes on without a thread that keeps the signal blocked", "[threads]") {
     auto code = test::make_code(k_ret43);

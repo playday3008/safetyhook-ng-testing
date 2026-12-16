@@ -22,15 +22,25 @@ namespace shng::detail::freeze {
     /// Most threads one freeze tracks, the freezing thread aside.
     inline constexpr std::size_t k_max_threads = 4096;
 
-    /// Whether the thread just listed has the stop signal blocked now.
-    using blocked_fn = function_ref<bool()>;
+    /// What one reading of a thread says about the stop signal and its scheduling.
+    struct thread_sample {
+        bool          blocked {};  // stop signal in the thread's mask
+        bool          internal {}; // mask shows a libc-internal block
+        bool          worker {};   // kernel worker of the process; runs no user code
+        bool          asleep {};   // in an interruptible sleep or stopped
+        std::uint64_t cpu_ns {};   // CPU time the thread has consumed
+        bool          valid {};    // false if it could not be read
+    };
+
+    /// Reads the thread just listed now.
+    using sample_fn = function_ref<thread_sample()>;
 
     /// Called for each thread a listing reports, the calling thread included. An error stops
     /// the listing.
-    using thread_fn = function_ref<std::expected<void, error>(pid_t tid, blocked_fn blocked)>;
+    using thread_fn = function_ref<std::expected<void, error>(pid_t tid, sample_fn sample)>;
 
-    /// Calls `fn` for every thread of the process; `blocked` reads whether that thread blocks
-    /// `sig`. Returns whether the listing is complete: false if it may have missed a live
+    /// Calls `fn` for every thread of the process; `sample` reads that thread as sample() does
+    /// for `sig`. Returns whether the listing is complete: false if it may have missed a live
     /// thread, so the freeze lists again. Fails with errc::thread_freeze_failed if the threads
     /// cannot be listed, or with the error `fn` returned.
     auto enumerate(int sig, thread_fn fn) -> std::expected<bool, error>;
@@ -43,12 +53,13 @@ namespace shng::detail::freeze {
     /// thread is gone.
     auto send(pid_t tid, const siginfo_t &info) -> int;
 
-    /// True if `tid` has `sig` blocked now, so it cannot take the signal before it unblocks it.
-    /// False if that cannot be read.
-    auto blocked(pid_t tid, int sig) -> bool;
+    /// Reads thread `tid` now: whether it has `sig` blocked, so it cannot take the signal before
+    /// it unblocks it, and how it is scheduled. A sample that cannot be read has `valid` false
+    /// and every other field zero.
+    auto sample(pid_t tid, int sig) -> thread_sample;
 
     /// Starts one pass of the arrival wait over the pending slots. Until the next call,
-    /// blocked() may answer from a single reading of the thread list, so a pass costs at most
+    /// sample() may answer from a single reading of the thread list, so a pass costs at most
     /// one listing.
     void begin_pass();
 

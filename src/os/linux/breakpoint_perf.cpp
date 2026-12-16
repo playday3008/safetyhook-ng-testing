@@ -442,7 +442,7 @@ namespace shng::detail::bp {
 
             const auto first = freeze::enumerate(
                 SIGTRAP,
-                [&](pid_t tid, freeze::blocked_fn /*blocked*/) -> std::expected<void, error> {
+                [&](pid_t tid, freeze::sample_fn /*sample*/) -> std::expected<void, error> {
                     if (entry_of(ev, tid) == nullptr && add_entry(ev, tid, k_unarmed) == nullptr) {
                         return make_error(errc::not_enough_space, r.trap_address);
                     }
@@ -455,7 +455,7 @@ namespace shng::detail::bp {
                 bool       changed  = false;
                 const auto complete = freeze::enumerate(
                     SIGTRAP,
-                    [&](pid_t tid, freeze::blocked_fn /*blocked*/) -> std::expected<void, error> {
+                    [&](pid_t tid, freeze::sample_fn /*sample*/) -> std::expected<void, error> {
                         return arm_thread(r, ev, a, tid, changed);
                     });
                 if (!complete) {

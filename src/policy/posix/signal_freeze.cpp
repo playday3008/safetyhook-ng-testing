@@ -258,7 +258,7 @@ namespace shng::detail::freeze {
             std::size_t added = 0;
             const auto  complete =
                 enumerate(f.sig,
-                          [&](pid_t tid, blocked_fn is_blocked) -> std::expected<void, error> {
+                          [&](pid_t tid, sample_fn sample_now) -> std::expected<void, error> {
                               if (tid == f.self || known(f, tid)) {
                                   return {};
                               }
@@ -274,7 +274,7 @@ namespace shng::detail::freeze {
                               // be taking it, natively or under qemu-user, where a thread that is
                               // taking it can show every signal blocked.
                               // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
-                              g_blocked_before[slot] = is_blocked();
+                              g_blocked_before[slot] = sample_now().blocked;
                               if (const int e = signal_slot(f, slot); e != 0) {
                                   return make_error(errc::thread_freeze_failed,
                                                     0,
@@ -353,7 +353,7 @@ namespace shng::detail::freeze {
                     }
                     if (st == slot_state::pending) {
                         if (g_blocked_before[i]) {
-                            if (blocked(g_tids[i], f.sig)) {
+                            if (sample(g_tids[i], f.sig).blocked) {
                                 blocking = true;
                             } else {
                                 g_blocked_before[i] = false;
@@ -362,7 +362,7 @@ namespace shng::detail::freeze {
                         } else if (!waiting) {
                             // Once a slot is waiting the pass cannot settle, so the masks of
                             // the slots after it need no reading.
-                            if (blocked(g_tids[i], f.sig)) {
+                            if (sample(g_tids[i], f.sig).blocked) {
                                 blocked_after = true;
                             } else {
                                 waiting = true;

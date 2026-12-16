@@ -4,8 +4,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 
 #include <array>
+#include <charconv>
 #include <expected>
 #include <fcntl.h>
 #include <linux/futex.h>
@@ -15,6 +17,7 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/ucontext.h>
+#include <system_error>
 #include <unistd.h>
 #include <utility>
 
@@ -27,6 +30,26 @@
 
 namespace shng::detail::freeze {
     namespace {
+        /// PF_IO_WORKER and PF_USER_WORKER in a task's stat flags: a kernel worker of the
+        /// process, such as an io_uring or vhost worker, which runs no user code.
+        constexpr std::uint32_t k_pf_io_worker   = 0x10;
+        constexpr std::uint32_t k_pf_user_worker = 0x4000;
+
+        /// The SigBlk bits that only libc's own block of every signal sets. glibc's sigaddset and
+        /// sigfillset leave these signals out and its mask calls strip them from any set. musl's
+        /// sigaddset and sigfillset leave them out, but its pthread_sigmask passes a set filled by
+        /// hand to the kernel as it is, and a thread with such a mask reads as inside the block.
+#ifdef __GLIBC__
+        // Signal 33, SIGSETXID. SIGCANCEL (32) is left out: the SIGEV_THREAD helper keeps it
+        // blocked for good.
+        constexpr std::uint64_t k_internal_mask = std::uint64_t {1} << 32U;
+#else
+        // musl: signals 33 and 34, SIGCANCEL and SIGSYNCCALL. SIGTIMER (32) is left out: the
+        // timer helper keeps it blocked for good.
+        constexpr std::uint64_t k_internal_mask = (std::uint64_t {1} << 32U) |
+                                                  (std::uint64_t {1} << 33U);
+#endif
+
         /// Opens /proc/self/task/<tid> followed by `name` read-only; returns the descriptor or
         /// -1.
         auto open_task_file(pid_t tid, std::string_view name) -> int {
@@ -48,28 +71,74 @@ namespace shng::detail::freeze {
             return ::open(path.data(), O_RDONLY | O_CLOEXEC);
         }
 
-        /// True if /proc/self/task/<tid>/stat gives state Z or X. Such a thread accepts signals
-        /// but never takes them, as a leader does after its main thread exits.
-        auto exited(pid_t tid) -> bool {
+        /// The fields of /proc/self/task/<tid>/stat the freeze reads.
+        struct stat_fields {
+            char          state {};
+            std::uint32_t flags {};
+        };
+
+        /// Reads /proc/self/task/<tid>/stat; nothing if it cannot be read.
+        auto task_stat(pid_t tid) -> std::optional<stat_fields> {
             const int fd = open_task_file(tid, "/stat");
             if (fd < 0) {
-                return false;
+                return std::nullopt;
             }
-            // "tid (comm) S ...": comm may hold spaces and parentheses, so the state follows
-            // the last ')'. comm is at most 16 bytes, so the state is well inside the buffer.
+            // "tid (comm) S ppid pgrp session tty_nr tpgid flags ...": comm may hold spaces and
+            // parentheses, so the state follows the last ')'. comm is at most 16 bytes and each
+            // number at most 11, so flags ends well inside the buffer.
             std::array<char, 128> buf {};
             const auto            n = ::read(fd, buf.data(), buf.size());
             ::close(fd);
-            for (auto i = n; i-- > 0;) {
-                // Index bounded by the loop or capacity guard.
-                // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
-                if (buf[static_cast<std::size_t>(i)] == ')') {
-                    const auto at = static_cast<std::size_t>(i) + 2;
-                    return std::cmp_less(at, n) && (buf[at] == 'Z' || buf[at] == 'X');
-                    // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
-                }
+            if (n <= 0) {
+                return std::nullopt;
             }
-            return false;
+            const std::string_view text {buf.data(), static_cast<std::size_t>(n)};
+            const auto             close = text.rfind(')');
+            if (close == std::string_view::npos || close + 2 >= text.size()) {
+                return std::nullopt;
+            }
+            std::string_view rest = text.substr(close + 2);
+            stat_fields      out {.state = rest.front()};
+            // flags is the sixth field after the state.
+            for (int field = 0; field < 6; ++field) {
+                const auto space = rest.find(' ');
+                if (space == std::string_view::npos) {
+                    return std::nullopt;
+                }
+                rest.remove_prefix(space + 1);
+            }
+            const auto end = rest.find(' ');
+            if (end == std::string_view::npos) {
+                return std::nullopt;
+            }
+            const char *const first  = rest.data();
+            const char *const last   = first + end;
+            const auto        parsed = std::from_chars(first, last, out.flags);
+            if (parsed.ec != std::errc {} || parsed.ptr != last) {
+                return std::nullopt;
+            }
+            return out;
+        }
+
+        /// True if /proc/self/task/<tid>/stat gives state Z or X. Such a thread accepts signals
+        /// but never takes them, as a leader does after its main thread exits.
+        auto exited(pid_t tid) -> bool {
+            const auto stat = task_stat(tid);
+            return stat && (stat->state == 'Z' || stat->state == 'X');
+        }
+
+        /// The CPU time thread `tid` of this process has consumed, from its CPU-time clock, or
+        /// nothing once the thread is gone.
+        auto thread_cpu_ns(pid_t tid) -> std::optional<std::uint64_t> {
+            // The kernel's id for a thread's CPU-time clock: CPUCLOCK_SCHED (2) with the
+            // per-thread bit (4), on the bitwise complement of the tid.
+            const auto id = static_cast<clockid_t>((~static_cast<unsigned>(tid) << 3U) | 6U);
+            timespec   ts {};
+            if (clock_gettime(id, &ts) != 0) {
+                return std::nullopt;
+            }
+            return (static_cast<std::uint64_t>(ts.tv_sec) * 1'000'000'000U) +
+                   static_cast<std::uint64_t>(ts.tv_nsec);
         }
 
         /// The value of a lowercase hex digit, or -1.
@@ -188,7 +257,7 @@ namespace shng::detail::freeze {
                 if (tid <= 0) {
                     continue;
                 }
-                if (auto r = fn(tid, [&] -> bool { return blocked(tid, sig); }); !r) {
+                if (auto r = fn(tid, [&] -> thread_sample { return sample(tid, sig); }); !r) {
                     ::close(fd);
                     return std::unexpected {r.error()};
                 }
@@ -212,18 +281,37 @@ namespace shng::detail::freeze {
         return errno;
     }
 
-    /// Reads the SigBlk mask in /proc/self/task/<tid>/status.
-    auto blocked(pid_t tid, int sig) -> bool {
+    /// Reads the thread's CPU-time clock, then its stat file, then the SigBlk mask in its status
+    /// file.
+    auto sample(pid_t tid, int sig) -> thread_sample {
+        const auto cpu_ns = thread_cpu_ns(tid);
+        if (!cpu_ns) {
+            return {};
+        }
+        const auto stat = task_stat(tid);
+        if (!stat) {
+            return {};
+        }
         const int fd = open_task_file(tid, "/status");
         if (fd < 0) {
-            return false;
+            return {};
         }
         // The mask is in hex, the bit for signal n at n - 1.
         const auto mask = status_field(fd, "\nSigBlk:\t", 16);
-        return mask && ((*mask >> (sig - 1)) & 1U) != 0;
+        if (!mask) {
+            return {};
+        }
+        return {
+            .blocked  = ((*mask >> (sig - 1)) & 1U) != 0,
+            .internal = (*mask & k_internal_mask) != 0,
+            .worker   = (stat->flags & (k_pf_io_worker | k_pf_user_worker)) != 0,
+            .asleep   = stat->state == 'S' || stat->state == 'T' || stat->state == 't',
+            .cpu_ns   = *cpu_ns,
+            .valid    = true,
+        };
     }
 
-    /// blocked() reads each thread's own status file, so a pass shares nothing.
+    /// sample() reads each thread's own status file, so a pass shares nothing.
     void begin_pass() {}
 
     /// A thread that is exiting still exists but never takes the signal, so a pending slot is
