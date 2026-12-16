@@ -605,29 +605,45 @@ TEST_CASE("signal_stop freezes more threads than the kernel queues signals for",
     REQUIRE(code.address() != 0);
 
     // Every worker has the signal blocked when it is sent it, so it stays queued until the
-    // worker unblocks it at unblock_at, 50 ms after the install starts.
-    const auto                 count = static_cast<std::size_t>(limit) + 64;
-    std::atomic<std::size_t>   blocked {0};
-    std::atomic<std::int64_t>  unblock_at {0};
-    std::atomic<std::uint64_t> spins {0};
-    spin_workers               workers;
+    // worker unblocks it at unblock_at, 50 ms after the install starts. A worker the freeze
+    // parked takes the signal on unblocking and returns from it only after the write; one the
+    // freeze missed keeps sampling g_writing through the write, until done is set after the
+    // install, and counts a run during it.
+    using marking_hook = inline_hook<int(), with_memory<stop_policies, marking_memory>>;
+    const auto                count = static_cast<std::size_t>(limit) + 64;
+    std::atomic<std::size_t>  blocked {0};
+    std::atomic<std::int64_t> unblock_at {0};
+    std::atomic<std::size_t>  ran_during_write {0};
+    std::atomic<bool>         done {false};
+    spin_workers              workers;
+    // Releases the workers on every exit, so the destructor of workers can join them.
+    struct release_guard {
+        std::atomic<std::int64_t> &unblock_at;
+        std::atomic<bool>         &done;
+        ~release_guard() {
+            std::int64_t unset = 0;
+            unblock_at.compare_exchange_strong(unset, 1);
+            unblock_at.notify_all();
+            done.store(true);
+        }
+    } release {unblock_at, done};
     workers.spawn(count, [&](const std::atomic<bool> &stop) {
         const sigset_t set = rt_set();
         pthread_sigmask(SIG_BLOCK, &set, nullptr);
         blocked.fetch_add(1);
-        for (;;) {
-            const auto at = unblock_at.load();
-            if (stop.load(std::memory_order_relaxed) ||
-                (at != 0 && std::chrono::steady_clock::now().time_since_epoch().count() >= at)) {
-                break;
-            }
-            std::this_thread::sleep_for(1ms);
+        unblock_at.wait(0);
+        using clock = std::chrono::steady_clock;
+        std::this_thread::sleep_until(clock::time_point(clock::duration(unblock_at.load())));
+        if (stop.load(std::memory_order_relaxed)) {
+            return;
         }
         pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
-        while (!stop.load(std::memory_order_relaxed)) {
-            spins.fetch_add(1, std::memory_order_relaxed);
-            std::this_thread::sleep_for(1ms);
+        while (!done.load()) {
+            if (g_writing.load()) {
+                ran_during_write.fetch_add(1);
+            }
         }
+        stop.wait(false);
     });
     wait_for([&] { return blocked.load() == count; });
 
@@ -635,9 +651,11 @@ TEST_CASE("signal_stop freezes more threads than the kernel queues signals for",
     o.freeze_timeout_ms = 5000 * time_scale();
     const auto start    = std::chrono::steady_clock::now();
     unblock_at.store((start + 50ms).time_since_epoch().count());
-    auto       h       = ret43_hook::create(code.as<int()>(), &seven, o);
+    unblock_at.notify_all();
+    auto       h       = marking_hook::create(code.as<int()>(), &seven, o);
     const auto elapsed = std::chrono::steady_clock::now() - start;
-    const bool hooked  = h.has_value() && code.as<int()>()() == 7;
+    done.store(true);
+    const bool hooked = h.has_value() && code.as<int()>()() == 7;
     if (h) {
         h->reset();
     }
@@ -648,7 +666,7 @@ TEST_CASE("signal_stop freezes more threads than the kernel queues signals for",
     CHECK(hooked);
     // The sends waited for the workers to unblock and take their signals, not for the timeout.
     CHECK(elapsed >= 50ms);
-    CHECK(elapsed < 2s * time_scale());
+    CHECK(ran_during_write.load() == 0);
     CHECK(code.as<int()>()() == 43);
 }
 

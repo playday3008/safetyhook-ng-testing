@@ -264,6 +264,7 @@ namespace shng::test {
 
         void stop() {
             stop_.store(true, std::memory_order_relaxed);
+            stop_.notify_all();
             for (auto &t : threads_) {
                 if (t.joinable()) {
                     t.join();
