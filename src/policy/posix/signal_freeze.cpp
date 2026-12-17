@@ -185,6 +185,10 @@ namespace shng::detail::freeze {
         /// The action g_linger_sig replaced.
         // POSIX names the type like the function, so the elaborated specifier is needed.
         constinit struct sigaction g_linger_old {};
+        /// The action the signal of the running or last freeze replaced: claim_signal() writes it
+        /// in the same sigaction call that installs the handler, and take_signal() copies
+        /// g_linger_old here for the kept signal.
+        constinit struct sigaction g_claim_old {};
         constinit std::uint32_t    g_linger_seq = 0;
         /// Passes opened since every queued instance of the signal was last discarded.
         constinit std::uint32_t g_unflushed_passes = 0;
@@ -1076,19 +1080,18 @@ namespace shng::detail::freeze {
         /// that thread or frees it (freeze_lock_after_fork_child()), forgets the kept sets and the
         /// carry, which name threads of the parent, gives back every real-time signal whose
         /// action is still ours (nothing is queued in a new process), and closes any pass with no
-        /// handler inside. A signal can be ours with no record of it: claimed by a freeze whose
-        /// thread is not in the child, or caught inside claim_signal(). claim_signal() replaces
-        /// only a SIG_DFL action, so SIG_DFL is the action each of them had. Async-signal-safe:
-        /// the child of a multithreaded process may call nothing else.
+        /// handler inside. Besides the kept signal, which gets g_linger_old back, a signal can be
+        /// ours that is not kept: claimed by a freeze whose thread is not in the child, or caught
+        /// inside claim_signal(), even while it puts back an action that was not SIG_DFL. Either
+        /// gets g_claim_old back, which claim_signal() filled in the call that installed the
+        /// handler. Async-signal-safe: the child of a multithreaded process may call nothing else.
         void after_fork_child() {
             g_fork_handler.store(k_fork_handler_done, std::memory_order_release);
             freeze_lock_after_fork_child();
-            struct sigaction dfl {};
-            dfl.sa_handler = SIG_DFL;
-            sigemptyset(&dfl.sa_mask);
+            const int kept = g_linger_sig.load(std::memory_order_relaxed);
             for (int s = SIGRTMIN; s <= SIGRTMAX; ++s) {
                 if (handler_is_ours(s)) {
-                    sigaction(s, &dfl, nullptr);
+                    sigaction(s, s == kept ? &g_linger_old : &g_claim_old, nullptr);
                 }
             }
             forget_all();
@@ -1227,8 +1230,9 @@ namespace shng::detail::freeze {
         // A parked thread runs no host handler, which could execute the code being patched.
         sigfillset(&ours.sa_mask);
 
-        struct sigaction old {};
-        const int        sig = take_signal(offset, ours, old);
+        // Global, so that a fork child gives the signal back with the action it replaced.
+        struct sigaction &old = g_claim_old;
+        const int         sig = take_signal(offset, ours, old);
         if (sig == 0) {
             pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
             return make_error(errc::thread_freeze_failed);

@@ -993,6 +993,8 @@ namespace shng::test {
     inline constinit std::atomic<int>  g_fork_wake {-1};
     inline constinit std::atomic<int>  g_fork_verdict {-1};
     inline constinit std::atomic<int>  g_fork_scale {1};
+    /// The stop signal's action before fork_mid_freeze_child's create claimed it.
+    inline constinit struct sigaction g_fork_before {};
 
     /// posix_mprotect, except that the first write once g_fork_armed is set wakes the worker of
     /// fork_mid_freeze_child, which the freeze went on without, and waits, bounded, until that
@@ -1027,10 +1029,17 @@ namespace shng::test {
                sa.sa_handler == SIG_DFL;
     }
 
-    /// A body for fork_mid_freeze_child's grandchild: 0 if the stop signal `sig` has its default
-    /// action there.
+    /// A body for fork_mid_freeze_child's grandchild: 0 if the stop signal `sig` has the handler
+    /// and flags there that it had before the freeze claimed it. Async-signal-safe.
     inline auto stop_signal_given_back(int sig, int /*scale*/) -> int {
-        return at_default(sig) ? 0 : 1;
+        struct sigaction now {};
+        if (sigaction(sig, nullptr, &now) != 0) {
+            return 1;
+        }
+        const bool same = now.sa_handler == g_fork_before.sa_handler &&
+                          (now.sa_flags & ~k_sa_restorer) ==
+                              (g_fork_before.sa_flags & ~k_sa_restorer);
+        return same ? 0 : 1;
     }
 
     /// A body for fork_mid_freeze_child's grandchild: 0 if its first freeze, a `Hook::create`
@@ -1061,7 +1070,8 @@ namespace shng::test {
         const int          sig   = stop_signal();
         auto               code  = make_code(k_ret43);
         std::array<int, 2> fds {-1, -1};
-        if (sig == 0 || code.address() == 0 || ::pipe(fds.data()) != 0) {
+        if (sig == 0 || code.address() == 0 || ::pipe(fds.data()) != 0 ||
+            sigaction(sig, nullptr, &g_fork_before) != 0) {
             _exit(3);
         }
         g_fork_scale.store(scale);
