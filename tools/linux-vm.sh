@@ -632,7 +632,12 @@ boot_vm() {
             -device "virtio-scsi-pci,id=scsi0" -device "scsi-cd,bus=scsi0.0,drive=cd0")
     fi
     log "booting the $guest_name guest (ssh on 127.0.0.1:$port)"
-    rm -f "$ready_stamp" "$serial_log"
+    rm -f "$ready_stamp"
+    # The previous boot's console stays readable when a boot that never became ready is followed
+    # by another.
+    if [[ -f $serial_log ]]; then
+        mv -f "$serial_log" "$state/serial.prev.log"
+    fi
     # qemu outlives this run, so it must not inherit the lock.
     "${qemu[@]}" \
         "${boot[@]}" \
@@ -774,6 +779,8 @@ wait_ready() {
                 kill_qemu "$pid"
                 rm -f "$pidfile"
             fi
+            log "the last lines of $serial_log:"
+            tail -n 40 "$serial_log" 2>/dev/null | tr -cd '\11\12\40-\176' >&2 || true
             die "the guest was not ready after ${boot_timeout}s; see $serial_log"
         fi
         sleep 5
