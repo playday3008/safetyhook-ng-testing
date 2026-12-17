@@ -33,6 +33,7 @@
 #include <shng/policy/patch.hpp>
 
 #include "support/code_buffer.hpp"
+#include "support/time_scale.hpp"
 
 #ifdef SHNG_TEST_INTERNALS
 #    include "policy/posix/signal_freeze.hpp"
@@ -972,11 +973,12 @@ namespace shng::test {
         g_host_calls.fetch_add(1, std::memory_order_relaxed);
     }
 
-    /// Waits for `child` for up to 10 s, killing it after that. Returns its wait status, or -1
-    /// if it had to be killed.
-    inline auto wait_child(pid_t child) -> int {
+    /// Waits for `child` for up to 10 s times `scale`, killing it after that. Returns its wait
+    /// status, or -1 if it had to be killed. time_scale() allocates, so a forked child of a
+    /// multithreaded process passes a `scale` read before it forked.
+    inline auto wait_child(pid_t child, int scale = time_scale()) -> int {
         int status = 0;
-        for (int i = 0; i < 10000; ++i) {
+        for (int i = 0; i < 10000 * scale; ++i) {
             if (waitpid(child, &status, WNOHANG) == child) {
                 return status;
             }
