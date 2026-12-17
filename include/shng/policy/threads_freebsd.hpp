@@ -37,6 +37,12 @@ namespace shng::threads {
     /// is restored, with any undelivered instance of the signal discarded, before returning,
     /// unless a thread left behind still holds the signal (see below).
     ///
+    /// A real-time signal that the host reads with sigwaitinfo, sigtimedwait or a signalfd while
+    /// its action stays SIG_DFL looks free, so the freeze can take it, and giving it back discards
+    /// every instance still pending, those the host has not read yet. Give such a signal a handler,
+    /// or choose `Offset` past it. A signal kept claimed for a thread left behind (see below) stays
+    /// claimed, and exposed to this, for as long as it is kept.
+    ///
     /// Every thread is sent the signal, and one that has it blocked takes it the moment it unblocks
     /// it. libthr's pthread_create does not block signals around the thr_new call: the new thread
     /// starts with its creator's mask and can take the signal from its first instruction in user

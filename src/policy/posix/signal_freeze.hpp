@@ -99,7 +99,9 @@ namespace shng::detail::freeze {
 
     /// Installs `ours` on the first real-time signal in [SIGRTMIN + offset, SIGRTMAX] whose
     /// action is SIG_DFL and returns that signal, with the action it replaced in `old`; 0 if
-    /// none is free. The one rule by which the library takes a signal for itself.
+    /// none is free. The one rule by which the library takes a signal for itself. A signal the
+    /// host consumes with sigwaitinfo or a signalfd while its action stays SIG_DFL is taken like
+    /// any other.
     auto claim_signal(int offset, const struct sigaction &ours, struct sigaction &old) -> int;
 
     /// Gives back a signal claim_signal() returned: discards every instance still pending, on

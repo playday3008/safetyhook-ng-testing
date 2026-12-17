@@ -411,6 +411,12 @@ namespace shng {
     /// combines with a context the handler moved into the slot, and with a return to the target
     /// after the event is gone, is verified on arm64 hardware, not on ARM32.
     ///
+    /// ARM32 kernel limit. The ARM32 kernel runs the breakpoint handler with IRQs enabled
+    /// (arch/arm/kernel/hw_breakpoint.c), so disabling or resetting a hardware hook while a thread
+    /// of the process takes a hit on it can leave that CPU's debug register occupied until reboot
+    /// ("Can't find any breakpoint slot"), and hardware hooks created later may then not be
+    /// schedulable on that CPU. It was not observed on arm64, including AArch32 compat tasks.
+    ///
     /// exec and fork. The events are removed on exec (attr.remove_on_exec, which the kernel
     /// requires with sigtrap), and their descriptors are close-on-exec. A child of fork() gets
     /// none of the events (attr.inherit_thread), so the hook never fires there although it
