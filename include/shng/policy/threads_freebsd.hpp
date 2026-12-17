@@ -31,11 +31,11 @@ namespace shng::threads {
     /// SA_SIGINFO | SA_ONSTACK | SA_RESTART. Every thread in a kern.proc.pid snapshot taken with
     /// KERN_PROC_INC_THREAD is sent the signal with a thread-directed sigqueue and waits in the
     /// handler on a umtx word; the snapshot is taken again after each wave until a pass finds no
-    /// new thread. The kernel fills the snapshot under the process lock, so it never misses a
-    /// live thread. Once `fn` succeeds, a parked thread whose instruction pointer equals some
-    /// `maps[i].from` resumes at `maps[i].to`; if `fn` fails, no thread is moved. The old action
-    /// is restored, with any undelivered instance of the signal discarded, before returning,
-    /// unless a thread left behind still holds the signal (see below).
+    /// new thread. The kernel fills the snapshot under the process lock, so it never misses a live
+    /// thread. Once `fn` succeeds, a parked thread whose instruction pointer equals some
+    /// `maps[i].from` resumes at `maps[i].to`; if `fn` fails, no thread is moved by this freeze's
+    /// maps. The old action is restored, with any undelivered instance of the signal discarded,
+    /// before returning, unless a thread left behind still holds the signal (see below).
     ///
     /// A real-time signal that the host reads with sigwaitinfo, sigtimedwait or a signalfd while
     /// its action stays SIG_DFL looks free, so the freeze can take it, and giving it back discards
@@ -63,9 +63,10 @@ namespace shng::threads {
     ///   in an interruptible sleep, or stopped) with no CPU time used since the poll before, or
     ///   once it has used 10 ms of CPU time since it was found. Until then it is waited for.
     /// Once every thread still awaited is one these rules leave behind, and a poll finds as many
-    /// threads parked as the poll before, the freeze goes on without them, their signal still
-    /// queued (if one unblocks it while `fn` runs, it parks then; for one that unblocks it later,
-    /// see below). A thread these rules still wait for at `o.freeze_timeout_ms` fails the freeze.
+    /// threads parked or exited as the poll before, the freeze goes on without them, their signal
+    /// still queued (if one unblocks it while `fn` runs, it parks then; for one that unblocks it
+    /// later, see below). A thread these rules still wait for at `o.freeze_timeout_ms` fails the
+    /// freeze.
     ///
     /// A thread that blocks the signal only after it was sent it is not left behind in that pass,
     /// as it may have taken the signal in sigwaitinfo. If such a thread is among the threads still
@@ -126,10 +127,12 @@ namespace shng::threads {
     /// the interrupted mask holds SIGSEGV, SIGBUS, SIGILL, SIGFPE or SIGTRAP while that signal's
     /// action is a handler, as it does inside that handler unless it runs with SA_NODEFER. The
     /// freeze then gives the pass up as above, and fails at `o.freeze_timeout_ms` if every pass
-    /// finds such a thread. A freeze with no maps goes on. A thread that parks only once the freeze
-    /// went on, because it unblocked the signal while `fn` runs, is not checked and cannot fail it.
-    /// Not detected, and so a remaining risk: a thread inside another handler that neither runs on
-    /// the alternate stack nor handles one of those signals without SA_NODEFER.
+    /// finds such a thread. A freeze with maps also fails at `o.freeze_timeout_ms` when a parked
+    /// thread runs ordinary code on its registered alternate stack, or blocks a handled fault
+    /// signal outside any handler. A freeze with no maps goes on. A thread that parks only once the
+    /// freeze went on, because it unblocked the signal while `fn` runs, is not checked and cannot
+    /// fail it. Not detected, and so a remaining risk: a thread inside another handler that neither
+    /// runs on the alternate stack nor handles one of those signals without SA_NODEFER.
     ///
     /// On ARM32, an arm64 kernel cannot return a 32-bit thread to Thumb state from a signal
     /// handler: freebsd32_sigreturn ends the process with exit status 0 instead. So the handler
@@ -144,14 +147,17 @@ namespace shng::threads {
     /// take theirs, up to `o.freeze_timeout_ms`. If that many stay pending, for example because
     /// that many threads keep the signal blocked, the freeze fails by timeout.
     ///
-    /// Fails with errc::thread_freeze_failed, without calling `fn` and after releasing every
-    /// parked thread, if no signal in the range is free, if the snapshot cannot be read, if some
-    /// thread has not reached the handler within `o.freeze_timeout_ms` (for example the parent
-    /// side of a vfork, which sleeps uninterruptibly until the child execs or exits), or if the
-    /// process has more than 4096 threads. Holds the freeze lock throughout. The snapshot buffer is
-    /// mapped before the first signal is sent and unmapped after the thaw; a pass that outgrows it
-    /// maps a larger one, with system calls only. Allocates nothing from the heap and takes no
-    /// other lock while any thread is parked.
+    /// Fails with errc::thread_freeze_failed, without calling `fn` and after releasing every parked
+    /// thread, if no signal in the range is free, if the snapshot cannot be read, if some thread
+    /// has not reached the handler within `o.freeze_timeout_ms` (for example the parent side of a
+    /// vfork, which sleeps uninterruptibly until the child execs or exits), or if the process has
+    /// more than 4096 threads. Holds the freeze lock throughout. The snapshot buffer is mapped
+    /// before the first signal is sent and unmapped after the thaw; a pass that outgrows it maps a
+    /// larger one, with system calls only. Allocates nothing from the heap and takes no other lock
+    /// while any thread is parked. Outside that window it may: the first freeze registers its fork
+    /// handlers with pthread_atfork before it takes the freeze lock, and the first freeze that
+    /// keeps a signal registers its teardown with std::atexit after it has released every thread;
+    /// either may allocate from libc and take libc locks.
     /// The calling thread cannot be cancelled while it runs.
     template<int Offset = 0>
     struct freebsd_signal_stop {
