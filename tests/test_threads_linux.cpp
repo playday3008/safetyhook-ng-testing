@@ -1052,6 +1052,15 @@ TEST_CASE("signal_stop moves a late thread through every freeze kept since it wa
 }
 
 namespace {
+    using fork_hook = inline_hook<int(), with_memory<stop_policies, fork_memory>>;
+} // namespace
+
+TEST_CASE("signal_stop gives back the signal it holds in a child forked mid-freeze", "[threads]") {
+    in_children(1,
+                [] { fork_mid_freeze_child<fork_hook>(late_options(), &stop_signal_given_back); });
+}
+
+namespace {
     /// A thread that blocks every real-time signal for good and sleeps on a pipe. drain() has it
     /// take every queued real-time signal with sigtimedwait; wake() ends it.
     class blocked_sleeper {

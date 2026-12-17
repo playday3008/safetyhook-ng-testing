@@ -988,4 +988,104 @@ namespace shng::test {
         waitpid(child, &status, 0);
         return -1;
     }
+
+    inline constinit std::atomic<bool> g_fork_armed {false};
+    inline constinit std::atomic<int>  g_fork_wake {-1};
+    inline constinit std::atomic<int>  g_fork_verdict {-1};
+    inline constinit std::atomic<int>  g_fork_scale {1};
+
+    /// posix_mprotect, except that the first write once g_fork_armed is set wakes the worker of
+    /// fork_mid_freeze_child, which the freeze went on without, and waits, bounded, until that
+    /// worker has stored the verdict of the child it forks.
+    struct fork_memory {
+        static void prepare() { memory::posix_mprotect::prepare(); }
+        static auto protect(std::uintptr_t address, std::size_t size, os::access prot)
+            -> std::expected<memory::restore_token, error> {
+            return memory::posix_mprotect::protect(address, size, prot);
+        }
+        static void restore(const memory::restore_token &token) {
+            memory::posix_mprotect::restore(token);
+        }
+        static auto write(std::uintptr_t address, std::span<const std::uint8_t> bytes)
+            -> std::expected<void, error> {
+            if (g_fork_armed.exchange(false)) {
+                const char                  go   = 1;
+                [[maybe_unused]] const auto sent = ::write(g_fork_wake.load(), &go, 1);
+                for (int i = 0; i < 10000 * g_fork_scale.load() && g_fork_verdict.load() == -1;
+                     ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds {1});
+                }
+            }
+            return memory::posix_mprotect::write(address, bytes);
+        }
+    };
+
+    /// True if real-time signal `sig` has its default action. Async-signal-safe.
+    inline auto at_default(int sig) -> bool {
+        struct sigaction sa {};
+        return sigaction(sig, nullptr, &sa) == 0 && (sa.sa_flags & SA_SIGINFO) == 0 &&
+               sa.sa_handler == SIG_DFL;
+    }
+
+    /// A body for fork_mid_freeze_child's grandchild: 0 if the stop signal `sig` has its default
+    /// action there.
+    inline auto stop_signal_given_back(int sig, int /*scale*/) -> int {
+        return at_default(sig) ? 0 : 1;
+    }
+
+    /// The body of a forked child: a worker blocks every real-time signal and sleeps on a pipe,
+    /// so `Hook::create` with `o` goes on without it; fork_memory's write() wakes it, and it forks
+    /// while the freeze still holds its signal claimed and the freeze lock taken. The grandchild
+    /// exits with what `grandchild` returns for the stop signal. Exits with that status; 2 if the
+    /// signal was not claimed when the worker forked, 3 if the setup failed, 4 if the create
+    /// failed, 5 if no verdict arrived, 6 if the grandchild did not exit by itself.
+    template<class Hook>
+    [[noreturn]] void
+        fork_mid_freeze_child(const options &o, int (*grandchild)(int sig, int scale)) {
+        const int          scale = time_scale();
+        const int          sig   = stop_signal();
+        auto               code  = make_code(k_ret43);
+        std::array<int, 2> fds {-1, -1};
+        if (sig == 0 || code.address() == 0 || ::pipe(fds.data()) != 0) {
+            _exit(3);
+        }
+        g_fork_scale.store(scale);
+        g_fork_wake.store(fds.at(1));
+        std::atomic<bool> blocked {false};
+        std::thread       worker {[&]() -> void {
+            sigset_t rt;
+            sigemptyset(&rt);
+            for (int s = SIGRTMIN; s <= SIGRTMAX; ++s) {
+                sigaddset(&rt, s);
+            }
+            pthread_sigmask(SIG_BLOCK, &rt, nullptr);
+            blocked.store(true);
+            char c = 0;
+            while (::read(fds.at(0), &c, 1) < 0 && errno == EINTR) {
+            }
+            if (c != 1) {
+                return;
+            }
+            if (at_default(sig)) {
+                g_fork_verdict.store(2);
+                return;
+            }
+            const pid_t pid = fork();
+            if (pid == 0) {
+                _exit(grandchild(sig, scale));
+            }
+            const int status = pid < 0 ? -1 : wait_child(pid, scale);
+            g_fork_verdict.store(status != -1 && WIFEXITED(status) ? WEXITSTATUS(status) : 6);
+        }};
+        wait_for([&]() -> bool { return blocked.load(); });
+        g_fork_armed.store(true);
+        const auto h       = Hook::create(code.as<int()>(), &seven, o);
+        const int  verdict = g_fork_verdict.load();
+        ::close(fds.at(1));
+        worker.join();
+        if (!h) {
+            _exit(4);
+        }
+        _exit(verdict == -1 ? 5 : verdict);
+    }
 } // namespace shng::test

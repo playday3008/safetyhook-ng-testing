@@ -180,8 +180,7 @@ namespace shng::detail::freeze {
             std::array<std::uint32_t, k_linger_slots> values;
         };
         constinit std::array<linger_set, k_linger_sets> g_linger {};
-        /// The signal run() keeps claimed while some set is valid, else 0. Stored after
-        /// g_linger_old, which the fork handler reads after it.
+        /// The signal run() keeps claimed while some set is valid, else 0.
         constinit std::atomic<int> g_linger_sig {0};
         /// The action g_linger_sig replaced.
         // POSIX names the type like the function, so the elaborated specifier is needed.
@@ -1074,14 +1073,21 @@ namespace shng::detail::freeze {
         constinit std::atomic<pid_t> g_fork_handler {k_fork_handler_none};
 
         /// In the child of fork(), whose one thread is the forking one: forgets the kept sets and
-        /// the carry, which name threads of the parent, gives the kept signal back if it is still
-        /// ours (nothing is queued in a new process), and closes any pass with no handler inside.
-        /// Async-signal-safe: the child of a multithreaded process may call nothing else.
+        /// the carry, which name threads of the parent, gives back every real-time signal whose
+        /// action is still ours (nothing is queued in a new process), and closes any pass with no
+        /// handler inside. A signal can be ours with no record of it: claimed by a freeze whose
+        /// thread is not in the child, or caught inside claim_signal(). claim_signal() replaces
+        /// only a SIG_DFL action, so SIG_DFL is the action each of them had. Async-signal-safe:
+        /// the child of a multithreaded process may call nothing else.
         void after_fork_child() {
             g_fork_handler.store(k_fork_handler_done, std::memory_order_release);
-            const int sig = g_linger_sig.load(std::memory_order_acquire);
-            if (sig != 0 && handler_is_ours(sig)) {
-                sigaction(sig, &g_linger_old, nullptr);
+            struct sigaction dfl {};
+            dfl.sa_handler = SIG_DFL;
+            sigemptyset(&dfl.sa_mask);
+            for (int s = SIGRTMIN; s <= SIGRTMAX; ++s) {
+                if (handler_is_ours(s)) {
+                    sigaction(s, &dfl, nullptr);
+                }
             }
             forget_all();
             const std::uint32_t gen = g_state.load(std::memory_order_relaxed) >> 16;
@@ -1327,7 +1333,6 @@ namespace shng::detail::freeze {
         carry_pass(f);
 
         if (owned && kept && any_kept() && ensure_teardown()) {
-            // Read by the fork handler after g_linger_sig.
             g_linger_old = old;
             g_linger_sig.store(sig, std::memory_order_release);
         } else {
