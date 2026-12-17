@@ -960,6 +960,12 @@ TEST_CASE("signal_stop gives back the signal it holds in a child forked mid-free
                 [] { fork_mid_freeze_child<fork_hook>(late_options(), &stop_signal_given_back); });
 }
 
+TEST_CASE("signal_stop leaves the freeze lock free in a child forked mid-freeze", "[threads]") {
+    in_children(1, [] {
+        fork_mid_freeze_child<fork_hook>(late_options(), &first_freeze_succeeds<ret43_hook>);
+    });
+}
+
 namespace {
     /// A thread that blocks every real-time signal for good and sleeps on a pipe. drain() has it
     /// take every queued real-time signal with sigtimedwait; wake() ends it.

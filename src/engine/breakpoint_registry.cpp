@@ -345,7 +345,6 @@ namespace shng::detail::bp {
             g_settling.rec.store(nullptr);
             handler_after_fork_child();
 #    endif
-            freeze_lock_after_fork_child(g_forking_tid);
             unlock_writer();
         }
 
@@ -389,6 +388,9 @@ namespace shng::detail::bp {
         }
 #ifndef SHNG_OS_WINDOWS
         if (auto registered = ensure_fork_handlers(); !registered) {
+            return registered;
+        }
+        if (auto registered = freeze::ensure_fork_handler(); !registered) {
             return registered;
         }
 #endif

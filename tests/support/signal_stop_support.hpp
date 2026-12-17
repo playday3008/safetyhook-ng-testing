@@ -1033,6 +1033,21 @@ namespace shng::test {
         return at_default(sig) ? 0 : 1;
     }
 
+    /// A body for fork_mid_freeze_child's grandchild: 0 if its first freeze, a `Hook::create`
+    /// whose freeze lock wait is bounded, succeeds.
+    template<class Hook>
+    auto first_freeze_succeeds(int /*sig*/, int scale) -> int {
+        auto code = make_code(k_ret43);
+        if (code.address() == 0) {
+            return 3;
+        }
+        options o;
+        o.freeze_timeout_ms = 1000 * scale;
+        o.lock_timeout_ms   = 1000 * scale;
+        const auto h        = Hook::create(code.as<int()>(), &seven, o);
+        return h.has_value() && code.as<int()>()() == 7 ? 0 : 1;
+    }
+
     /// The body of a forked child: a worker blocks every real-time signal and sleeps on a pipe,
     /// so `Hook::create` with `o` goes on without it; fork_memory's write() wakes it, and it forks
     /// while the freeze still holds its signal claimed and the freeze lock taken. The grandchild

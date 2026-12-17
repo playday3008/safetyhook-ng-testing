@@ -34,6 +34,12 @@ namespace shng::detail {
         /// Recursion depth of the owner. Only the owner touches it.
         constinit std::atomic<std::uint32_t> g_depth {0};
 
+#ifndef _WIN32
+        /// Thread id of the thread between freeze_lock_before_fork() and the parent or child
+        /// handler of its fork, 0 while none is.
+        constinit std::atomic<std::uint32_t> g_forking {0};
+#endif
+
         static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
 
         /// Spins between yields while waiting for the owner.
@@ -140,12 +146,30 @@ namespace shng::detail {
     }
 
 #ifndef _WIN32
-    void freeze_lock_after_fork_child(std::uint32_t forking_thread) {
+    void freeze_lock_before_fork() {
+        const std::uint32_t self = current_thread();
+        for (std::uint32_t expected = 0;
+             !g_forking.compare_exchange_weak(expected,
+                                              self,
+                                              std::memory_order_acquire,
+                                              std::memory_order_relaxed);
+             expected = 0) {
+            yield_thread();
+        }
+    }
+
+    void freeze_lock_after_fork_parent() {
+        g_forking.store(0, std::memory_order_release);
+    }
+
+    void freeze_lock_after_fork_child() {
+        const std::uint32_t forking = g_forking.load(std::memory_order_relaxed);
+        g_forking.store(0, std::memory_order_relaxed);
         const std::uint32_t owner = g_owner.load(std::memory_order_relaxed);
         if (owner == 0) {
             return;
         }
-        if (owner == forking_thread) {
+        if (owner == forking) {
             g_owner.store(current_thread(), std::memory_order_relaxed);
             return;
         }

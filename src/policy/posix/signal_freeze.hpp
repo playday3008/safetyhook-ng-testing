@@ -112,9 +112,11 @@ namespace shng::detail::freeze {
     /// next freeze with offset 0 uses; 0 if none is kept.
     auto kept_signal() -> int;
 
-    /// Registers, once per process, the fork handler that drops in the child what run() kept
-    /// for threads of the parent. Called before the freeze lock is taken: pthread_atfork takes
-    /// libc's atfork lock, which a forking thread holds while its prepare handlers wait for
+    /// Registers, once per process, the fork handlers that hand the freeze lock to the forking
+    /// thread in the child, or free it there, and drop in the child what run() kept for threads
+    /// of the parent. The freeze calls it, and so does publish() of a breakpoint hook, whose
+    /// settling takes the freeze lock. Called before the freeze lock is taken: pthread_atfork
+    /// takes libc's atfork lock, which a forking thread holds while its prepare handlers wait for
     /// other locks. Fails with errc::bad_allocation or errc::not_supported, with the error of
     /// pthread_atfork in `os_code`.
     auto ensure_fork_handler() -> std::expected<void, error>;

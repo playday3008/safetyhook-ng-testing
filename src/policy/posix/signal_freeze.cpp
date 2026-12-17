@@ -1072,8 +1072,9 @@ namespace shng::detail::freeze {
         /// not in the child.
         constinit std::atomic<pid_t> g_fork_handler {k_fork_handler_none};
 
-        /// In the child of fork(), whose one thread is the forking one: forgets the kept sets and
-        /// the carry, which name threads of the parent, gives back every real-time signal whose
+        /// In the child of fork(), whose one thread is the forking one: hands the freeze lock to
+        /// that thread or frees it (freeze_lock_after_fork_child()), forgets the kept sets and the
+        /// carry, which name threads of the parent, gives back every real-time signal whose
         /// action is still ours (nothing is queued in a new process), and closes any pass with no
         /// handler inside. A signal can be ours with no record of it: claimed by a freeze whose
         /// thread is not in the child, or caught inside claim_signal(). claim_signal() replaces
@@ -1081,6 +1082,7 @@ namespace shng::detail::freeze {
         /// the child of a multithreaded process may call nothing else.
         void after_fork_child() {
             g_fork_handler.store(k_fork_handler_done, std::memory_order_release);
+            freeze_lock_after_fork_child();
             struct sigaction dfl {};
             dfl.sa_handler = SIG_DFL;
             sigemptyset(&dfl.sa_mask);
@@ -1154,7 +1156,10 @@ namespace shng::detail::freeze {
                 break;
             }
         }
-        if (const int e = pthread_atfork(nullptr, nullptr, &after_fork_child); e != 0) {
+        if (const int e = pthread_atfork(&freeze_lock_before_fork,
+                                         &freeze_lock_after_fork_parent,
+                                         &after_fork_child);
+            e != 0) {
             g_fork_handler.store(k_fork_handler_none, std::memory_order_release);
             return make_error(e == ENOMEM ? errc::bad_allocation : errc::not_supported,
                               0,
